@@ -32,6 +32,7 @@ import sys
 import typing
 
 from django.core.management import base
+from django.db import models as db_models
 from django.db import transaction
 
 from src import models
@@ -91,11 +92,21 @@ class Command(base.BaseCommand):
         updates = []
         for group in groups:
             primary = max(group, key=self._completeness)
-            # A readable, stable key: the shared domain where there is one, else the normalised
-            # name. Prefixed so the two kinds can never collide.
+            # The key must identify the GROUP, so it ends with the primary row's id.
+            #
+            # Deriving it from the domain or the name alone does not work, because those are the
+            # very signals the grouping refuses to merge on. linex.com is a franchise portal
+            # shared by 8 independent franchisees and ziebart.com by 17; "line", "peterbilt" and
+            # "rhino linings" are brand-only names that several unrelated shops share. group_leads
+            # keeps those apart on purpose -- that guard is what stopped 82 unrelated dealers
+            # collapsing into one fake "Peterbilt" -- and a domain- or name-only key silently
+            # glued them back together: 23 keys ended up with between 5 and 17 primaries each.
+            #
+            # The domain or name still leads, so the value stays readable.
             site = next((m.get("website") for m in group if (m.get("website") or "").strip()), "")
             domain = domain_of(site)
-            key = "d:{}".format(domain) if domain else "n:{}".format(normalize_name(primary.get("name") or ""))
+            label = "d:{}".format(domain) if domain else "n:{}".format(normalize_name(primary.get("name") or ""))
+            key = "{}:{}".format(label[:400], primary["id"])
             sizes[len(group)] = sizes.get(len(group), 0) + 1
             for member in group:
                 updates.append(
@@ -139,8 +150,25 @@ class Command(base.BaseCommand):
                 )
                 written += len(updates[i : i + _BATCH])
         self.stdout.write(self.style.SUCCESS("\nupdated {:,} rows".format(written)))
-        self.stdout.write(
-            "  is_primary_location=True: {:,}".format(
-                models.RealTruckLead.objects.filter(is_primary_location=True).count()
-            )
+        primaries = models.RealTruckLead.objects.filter(is_primary_location=True).count()
+        self.stdout.write("  is_primary_location=True: {:,}".format(primaries))
+
+        # One primary per key, checked rather than assumed: the first version of this command
+        # keyed on the shared domain and 23 keys came out holding several businesses each.
+        # Anything grouping by business_key would have re-merged exactly the dealers the
+        # union-find guards keep apart.
+        collisions = (
+            models.RealTruckLead.objects.values("business_key")
+            .annotate(primary_rows=db_models.Count("id", filter=db_models.Q(is_primary_location=True)))
+            .exclude(primary_rows=1)
+            .count()
         )
+        if collisions or primaries != len(groups):
+            self.stdout.write(
+                self.style.ERROR(
+                    "  INTEGRITY: {:,} business_key(s) without exactly one primary; "
+                    "{:,} primaries vs {:,} groups".format(collisions, primaries, len(groups))
+                )
+            )
+        else:
+            self.stdout.write("  integrity: one primary per business_key, {:,} keys".format(primaries))
