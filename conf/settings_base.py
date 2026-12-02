@@ -355,7 +355,6 @@ KEYSTONE_FTP_HOST = 'ftp.ekeystone.com'
 KEYSTONE_FTP_PORT = 990
 KEYSTONE_FTP_USER = ''  # Set via env or CompanyProviders.credentials
 KEYSTONE_FTP_PASSWORD = ''
-KEYSTONE_INVENTORY_LOCAL_PATH = '/tmp/keystone_inventory.csv'
 
 # Keystone Electronic Order Web Service (SOAP order placement) — a single fixed endpoint for
 # both test and production use; unlike Turn14, there's no separate host per environment, only a
