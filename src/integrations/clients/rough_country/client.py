@@ -5,6 +5,7 @@ Uses a browser-like User-Agent to avoid 403. Configure ROUGH_COUNTRY_FEED_URL in
 Per-company feed URL is stored in CompanyProviders.credentials as feed_url
 (see src.constants.ROUGH_COUNTRY_CREDENTIALS_FEED_URL).
 """
+import hashlib
 import logging
 import os
 import time
@@ -22,7 +23,6 @@ logger = logging.getLogger(__name__)
 _LOG_PREFIX = "[ROUGH-COUNTRY-CLIENT]"
 
 DEFAULT_FILE_URL = "https://feeds.roughcountry.com/jobber_pc2A.xlsx"
-DEFAULT_LOCAL_FILE_NAME = "jobber_pc2A.xlsx"
 REQUIRED_FEED_URL_PREFIX = "https://feeds.roughcountry.com/jobber_"
 DEFAULT_FILE_MAX_AGE_SECONDS = 6 * 60 * 60  # 6 hours
 
@@ -34,6 +34,18 @@ def _df_to_list_of_dicts(df: pd.DataFrame) -> typing.List[typing.Dict]:
     df = df.copy()
     df.columns = [str(c).strip() for c in df.columns]
     return df.replace({pd.NA: None}).to_dict("records")
+
+
+def _feed_cache_file_name(file_url: str) -> str:
+    """
+    Default name of the cached feed for one feed URL.
+
+    Dealers are on different price classes (jobber_pc1, jobber_pc2A, ...) and the file carries
+    that class's cost, so the name has to identify the URL. A single fixed name made every
+    company's pricing sync read whichever class had been downloaded last.
+    """
+    digest = hashlib.sha256(file_url.encode("utf-8")).hexdigest()[:20]
+    return "rough_country_{}.xlsx".format(digest)
 
 
 class RoughCountryFeedClient:
@@ -59,7 +71,7 @@ class RoughCountryFeedClient:
                     REQUIRED_FEED_URL_PREFIX, self.file_url
                 )
             )
-        self.local_file_name = local_file_name or DEFAULT_LOCAL_FILE_NAME
+        self.local_file_name = local_file_name or _feed_cache_file_name(self.file_url)
         self.local_file_path = local_file_path
 
     def _get_xlsx_path(self) -> str:
