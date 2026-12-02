@@ -1,5 +1,7 @@
 import logging
+import os
 import re
+import tempfile
 import time
 import typing
 from decimal import Decimal
@@ -1112,21 +1114,25 @@ def sync_keystone_catalog_and_company_pricing_for_company_provider(company_provi
 
     company = company_provider.company
 
-    try:
-        ftp_client = keystone_client.KeystoneFTPClient(
-            credentials=credentials_helper.get_feed_credentials(company_provider)
-        )
-    except ValueError as e:
-        logger.error("{} Invalid Keystone credentials company={}: {}.".format(
-            _LOG_PREFIX, company.name, str(e),
-        ))
-        raise
+    # This file becomes this company's cost, so it is always downloaded fresh with this company's
+    # credentials into a directory no other run can see, and removed once it is in memory.
+    with tempfile.TemporaryDirectory(prefix="keystone-pricing-") as work_dir:
+        try:
+            ftp_client = keystone_client.KeystoneFTPClient(
+                credentials=credentials_helper.get_feed_credentials(company_provider),
+                local_file_path=os.path.join(work_dir, "inventory.csv"),
+            )
+        except ValueError as e:
+            logger.error("{} Invalid Keystone credentials company={}: {}.".format(
+                _LOG_PREFIX, company.name, str(e),
+            ))
+            raise
 
-    try:
-        records = ftp_client.get_inventory_records()
-    except keystone_exceptions.KeystoneException as e:
-        logger.error("{} Keystone error company={}: {}.".format(_LOG_PREFIX, company.name, str(e)))
-        raise
+        try:
+            records = ftp_client.get_inventory_records(force_download=True)
+        except keystone_exceptions.KeystoneException as e:
+            logger.error("{} Keystone error company={}: {}.".format(_LOG_PREFIX, company.name, str(e)))
+            raise
 
     if not records:
         logger.warning("{} No inventory records company={}.".format(_LOG_PREFIX, company.name))

@@ -1,9 +1,11 @@
 import csv
 import ftplib
+import hashlib
 import io
 import logging
 import os
 import ssl
+import tempfile
 import time
 import typing
 import zipfile
@@ -30,6 +32,19 @@ DEFAULT_FILE_MAX_AGE_SECONDS = 6 * 60 * 60  # 6 hours
 # networks), most likely a slow reverse-DNS lookup of the client IP on their end. 20s gives
 # headroom above that observed ceiling without leaving the timeout effectively unbounded.
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 20
+
+
+def _account_cache_path(host: str, user: str, password: str) -> str:
+    """
+    Default location of the cached Inventory.csv for one FTP account.
+
+    The file carries that account's negotiated cost, so the path has to identify the account. A
+    single shared path made every company's pricing sync read whichever file was downloaded last,
+    writing one dealer's cost onto another's. The password is part of the key so a cached file is
+    only ever reused by someone holding the same working credentials.
+    """
+    digest = hashlib.sha256("\0".join(map(str, (host, user, password))).encode("utf-8")).hexdigest()[:20]
+    return os.path.join(tempfile.gettempdir(), "keystone_inventory_{}.csv".format(digest))
 
 
 class ImplicitFTP_TLS(ftplib.FTP_TLS):
@@ -80,9 +95,7 @@ class KeystoneFTPClient:
         if not self.ftp_user or not self.ftp_pass:
             raise ValueError("Invalid credentials. Missing ftp_user or ftp_password.")
 
-        self.local_file_path = local_file_path or getattr(
-            settings, "KEYSTONE_INVENTORY_LOCAL_PATH", "/tmp/keystone_inventory.csv"
-        )
+        self.local_file_path = local_file_path or _account_cache_path(self.ftp_host, self.ftp_user, self.ftp_pass)
         self.file_max_age = file_max_age
         self._ftp_client: typing.Optional[ImplicitFTP_TLS] = None
 
