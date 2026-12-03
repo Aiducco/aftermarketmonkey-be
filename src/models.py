@@ -4049,6 +4049,15 @@ class RealTruckLead(django_db_models.Model):
     ai_skip_reason = django_db_models.CharField(max_length=255, null=True, blank=True)
     ai_qualified_at = django_db_models.DateTimeField(null=True, blank=True)
 
+    # Business-level dedupe. One dealer runs several locations, each a row here, so counting rows
+    # overstates the prospect list: 6,495 leads are 4,937 businesses. business_key is the group a
+    # row belongs to (shared registrable domain, or a normalised name when there is no site), and
+    # exactly one row per group carries is_primary_location, so "one row per business" is a filter
+    # rather than a delete -- the sibling rows still hold each branch's own address, phone and
+    # brands. Written by the dedupe_realtruck_businesses command; null until it has run.
+    business_key = django_db_models.TextField(null=True, blank=True)
+    is_primary_location = django_db_models.BooleanField(default=False)
+
     # Scrape metadata
     found_via = django_db_models.TextField(null=True, blank=True)  # the search location that surfaced it
     distance_mi = django_db_models.FloatField(null=True, blank=True)
@@ -4060,6 +4069,8 @@ class RealTruckLead(django_db_models.Model):
         indexes = [
             django_db_models.Index(fields=["state"], name="realtruck_leads_state_idx"),
             django_db_models.Index(fields=["is_preferred"], name="realtruck_leads_preferred_idx"),
+            django_db_models.Index(fields=["business_key"], name="realtruck_leads_bizkey_idx"),
+            django_db_models.Index(fields=["is_primary_location"], name="realtruck_leads_primary_idx"),
         ]
 
     def __str__(self):

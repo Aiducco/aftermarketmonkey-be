@@ -6,6 +6,8 @@ Catalog and fitment use the primary CompanyProvider (or first active); pricing l
 """
 import logging
 import math
+import os
+import tempfile
 import typing
 from datetime import datetime
 from decimal import Decimal
@@ -803,19 +805,24 @@ def sync_rough_country_company_pricing_for_company_provider(
         )
         return
 
-    price_client = _rough_country_feed_client_for_credentials(
-        credentials_helper.get_feed_credentials(cp),
-        file_url,
-        local_file_path,
-        local_file_name,
-    )
-    try:
-        price_data = price_client.get_feed_data(download_if_missing=download)
-    except rough_country_exceptions.RoughCountryException as e:
-        logger.error(
-            "{} Pricing feed error company_provider id={}: {}.".format(_LOG_PREFIX, company_provider_id, str(e))
+    # This file becomes this company's cost, so unless a caller names a file explicitly it is
+    # downloaded fresh from the company's own feed URL into a directory no other run can see.
+    with tempfile.TemporaryDirectory(prefix="rough-country-pricing-") as work_dir:
+        if local_file_path is None and download:
+            local_file_path = os.path.join(work_dir, "feed.xlsx")
+        price_client = _rough_country_feed_client_for_credentials(
+            credentials_helper.get_feed_credentials(cp),
+            file_url,
+            local_file_path,
+            local_file_name,
         )
-        raise
+        try:
+            price_data = price_client.get_feed_data(download_if_missing=download)
+        except rough_country_exceptions.RoughCountryException as e:
+            logger.error(
+                "{} Pricing feed error company_provider id={}: {}.".format(_LOG_PREFIX, company_provider_id, str(e))
+            )
+            raise
 
     g = price_data.get("general") or []
     if not g:
