@@ -964,9 +964,8 @@ def sync_external_orders(
             continue
         if not dry_run and company_provider.provider.kind in _RECHECK_KINDS:
             try:
-                skip = set()
-                if company_provider.provider.kind == src_enums.BrandProviderKind.KEYSTONE.value:
-                    skip = {_normalize_order_number(r.distributor_order_number) for r in results}
+                # Orders the listing just returned are fresh already: only the others are asked about again.
+                skip = {_normalize_order_number(r.distributor_order_number) for r in results}
                 stats["order_rechecks"] += _recheck_external_orders(company_provider, account, reader, now, skip)
             except Exception:
                 logger.exception("{} Re-checks failed for order_account_id={}.".format(_LOG_PREFIX, account.id))
