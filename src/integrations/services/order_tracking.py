@@ -1050,6 +1050,9 @@ def external_status_from_row(
     number = row.distributor_order_number
     if kind == _K.TURN_14.value:
         entry = raw if "attributes" in raw else None
+        if entry is not None and turn_14_orders.invoices_cover_entry(entry, raw.get("invoices") or []):
+            # The stored open entry was last refreshed before the rest shipped: the invoices now cover every line.
+            entry = {**entry, "attributes": {**entry["attributes"], "status": "Closed"}}
         return turn_14_orders.build_distributor_order_status(number, entry, raw.get("invoices") or [])
     if kind == _K.KEYSTONE.value:
         rows = raw.get("rows") if isinstance(raw.get("rows"), list) else []

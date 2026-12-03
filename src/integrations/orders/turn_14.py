@@ -412,6 +412,17 @@ def _invoice_shipped_by_key(
     return shipped
 
 
+def invoices_cover_entry(order_entry: typing.Dict, invoice_entries: typing.Sequence[typing.Dict]) -> bool:
+    """True when the invoices ship at least the ordered quantity of every line of the entry. A stored open entry that
+    later windows no longer refresh is stale once this holds: the order is closed."""
+    raw_lines = (order_entry.get("attributes") or {}).get("lines") or []
+    shipped = _invoice_shipped_by_key(invoice_entries)
+    ordered: typing.Dict[str, int] = {}
+    for line in raw_lines:
+        ordered[_line_key(line)] = ordered.get(_line_key(line), 0) + _int_qty(line.get("quantity"))
+    return bool(ordered) and all(shipped.get(key, (None, 0))[1] >= qty for key, qty in ordered.items())
+
+
 def _entry_fulfillment_lines(
     attrs: typing.Dict, open_entry: bool, invoice_shipped: typing.Dict[str, typing.Tuple[typing.Optional[str], int]]
 ) -> typing.List[base.FulfillmentLine]:
