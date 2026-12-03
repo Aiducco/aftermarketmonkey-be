@@ -1015,7 +1015,7 @@ class Turn14OrderAdapter(base.DistributorOrderAdapter):
             )
         return base.OrderStatusResult(orders=orders)
 
-    def get_orders_by_reference(self, po_reference: str) -> typing.Dict:
+    def get_orders_by_reference(self, po_reference: str, track: bool = False) -> typing.Dict:
         """GET /v1/orders/po/{po_reference} for an arbitrary reference value, not necessarily
         derived from a PurchaseOrder via base.resolve_po_number — used by
         confirmed_purchase_order_sync.refresh_confirmed_purchase_orders, which already has the
@@ -1023,15 +1023,15 @@ class Turn14OrderAdapter(base.DistributorOrderAdapter):
         Turn14 actually recorded the order under at submit time) rather than needing to
         re-derive it from the PurchaseOrder itself."""
         try:
-            return self._client.get_orders_by_po_number(po_reference)
+            return self._client.get_orders_by_po_number(po_reference, track=track)
         except turn14_client_exceptions.Turn14APIBadResponseCodeError as e:
             self._handle_error(e)
 
-    def get_order_detail(self, order_id: str) -> typing.Optional[typing.Dict]:
+    def get_order_detail(self, order_id: str, track: bool = False) -> typing.Optional[typing.Dict]:
         """GET /v1/orders/{order_id}: one order entry (open or closed) by Turn 14's own order id, or None when the
         response holds no order. For the capped one-time lookups of orders known only from an invoice."""
         try:
-            response = self._client.get_order(order_id)
+            response = self._client.get_order(order_id, track=track)
         except turn14_client_exceptions.Turn14APIBadResponseCodeError as e:
             self._handle_error(e)
         data = response.get("data") if isinstance(response, dict) else None
@@ -1044,16 +1044,16 @@ class Turn14OrderAdapter(base.DistributorOrderAdapter):
         """The identity this credential's rate buckets are keyed on (see Turn14OrderApiClient)."""
         return self._client._identity
 
-    def get_orders(self, start_date: str, end_date: str, page: int = 1) -> typing.Dict:
+    def get_orders(self, start_date: str, end_date: str, page: int = 1, track: bool = False) -> typing.Dict:
         """GET /v1/orders?start_date=&end_date=&page= -- bulk order list for this account, used
         by confirmed_purchase_order_sync's Turn14 refresh path instead of one
         GET /v1/orders/po/{ref} call per confirmed PO."""
         try:
-            return self._client.get_orders(start_date=start_date, end_date=end_date, page=page)
+            return self._client.get_orders(start_date=start_date, end_date=end_date, page=page, track=track)
         except turn14_client_exceptions.Turn14APIBadResponseCodeError as e:
             self._handle_error(e)
 
-    def get_invoices_bulk(self, start_date: str, end_date: str, page: int = 1) -> typing.Dict:
+    def get_invoices_bulk(self, start_date: str, end_date: str, page: int = 1, track: bool = False) -> typing.Dict:
         """GET /v1/invoices?start_date=&end_date=&page= -- bulk invoice list for this account.
         Confirmed live: Turn 14's bulk GET /v1/orders never returns a closed order at all (a
         known-Closed, in-range order was completely absent from it), so an invoice match is the
@@ -1062,7 +1062,7 @@ class Turn14OrderAdapter(base.DistributorOrderAdapter):
         to Premier's own per-PO invoice check. Distinct from get_invoices(purchase_order) above,
         which is the older per-PO invoices/po/{ref} lookup."""
         try:
-            return self._client.get_invoices(start_date=start_date, end_date=end_date, page=page)
+            return self._client.get_invoices(start_date=start_date, end_date=end_date, page=page, track=track)
         except turn14_client_exceptions.Turn14APIBadResponseCodeError as e:
             self._handle_error(e)
 

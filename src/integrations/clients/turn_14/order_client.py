@@ -237,30 +237,33 @@ class Turn14OrderApiClient(object):
 
     # -- Status / tracking ----------------------------------------------------------------
 
-    def get_order(self, order_id: str) -> typing.Dict:
+    # ``track=True`` (order tracking's own code paths only) charges the t14:track buckets as well; every other
+    # caller (the legacy sweep, external order sync) reads without spending them.
+
+    def get_order(self, order_id: str, track: bool = False) -> typing.Dict:
         """GET /v1/orders/{order_id}."""
         return self._request(
             endpoint="orders/{}".format(order_id),
             method=common_enums.HttpMethod.GET,
-            track=True,
+            track=track,
         )
 
-    def get_orders_by_po_number(self, po_number: str) -> typing.Dict:
+    def get_orders_by_po_number(self, po_number: str, track: bool = False) -> typing.Dict:
         """GET /v1/orders/po/{purchase_order_number}."""
         return self._request(
             endpoint="orders/po/{}".format(po_number),
             method=common_enums.HttpMethod.GET,
-            track=True,
+            track=track,
         )
 
-    def get_invoices_by_po_number(self, po_number: str) -> typing.Dict:
+    def get_invoices_by_po_number(self, po_number: str, track: bool = False) -> typing.Dict:
         """GET /v1/invoices/po/{purchase_order_number}. Invoices are only created once items
         actually ship, so this can legitimately return an empty ``data`` list for a while
         after an order is placed."""
         return self._request(
             endpoint="invoices/po/{}".format(po_number),
             method=common_enums.HttpMethod.GET,
-            track=True,
+            track=track,
         )
 
     # -- Bulk date-range sweeps ------------------------------------------------------------
@@ -317,7 +320,7 @@ class Turn14OrderApiClient(object):
             params=params or None,
         )
 
-    def get_invoices(self, start_date: str, end_date: str, page: int = 1) -> typing.Dict:
+    def get_invoices(self, start_date: str, end_date: str, page: int = 1, track: bool = False) -> typing.Dict:
         """
         GET /v1/invoices?start_date=&end_date=&page= -- paginated, same JSON:API shape as
         get_orders. Invoices only exist once items ship, and confirmed live that Turn 14's bulk
@@ -330,10 +333,10 @@ class Turn14OrderApiClient(object):
             endpoint="invoices",
             method=common_enums.HttpMethod.GET,
             params={"start_date": start_date, "end_date": end_date, "page": page},
-            track=True,
+            track=track,
         )
 
-    def get_orders(self, start_date: str, end_date: str, page: int = 1) -> typing.Dict:
+    def get_orders(self, start_date: str, end_date: str, page: int = 1, track: bool = False) -> typing.Dict:
         """
         GET /v1/orders?start_date=&end_date=&page= -- every order placed in the range, paginated
         (confirmed live: same JSON:API {data, meta: {total_pages}, links} shape as the catalog
@@ -344,7 +347,7 @@ class Turn14OrderApiClient(object):
             endpoint="orders",
             method=common_enums.HttpMethod.GET,
             params={"start_date": start_date, "end_date": end_date, "page": page},
-            track=True,
+            track=track,
         )
 
     def get_shipping_options(self) -> typing.Dict:

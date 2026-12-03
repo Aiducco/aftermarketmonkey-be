@@ -1681,9 +1681,11 @@ def _tracked_turn14_orders_for_company(
         # Fresh or never-checked POs only: page 1 of both over a narrow recent window.
         start = (now - datetime.timedelta(days=_RECENT_ORDERS_LOOKBACK_DAYS)).date().isoformat()
         run.orders_start = run.invoices_start = start
-        _index_by_po_reference(adapter.get_orders(start_date=start, end_date=end, page=1), orders_index)
+        _index_by_po_reference(adapter.get_orders(start_date=start, end_date=end, page=1, track=True), orders_index)
         run.orders_pages = 1
-        _index_by_po_reference(adapter.get_invoices_bulk(start_date=start, end_date=end, page=1), invoices_index)
+        _index_by_po_reference(
+            adapter.get_invoices_bulk(start_date=start, end_date=end, page=1, track=True), invoices_index
+        )
         run.invoice_pages = 1
     else:
         oldest = min(
@@ -1692,7 +1694,7 @@ def _tracked_turn14_orders_for_company(
         )
         run.orders_start = oldest.date().isoformat()
         for data in _fetch_all_pages(
-            lambda page: adapter.get_orders(start_date=run.orders_start, end_date=end, page=page)
+            lambda page: adapter.get_orders(start_date=run.orders_start, end_date=end, page=page, track=True)
         ):
             _index_by_po_reference(data, orders_index)
             run.orders_pages += 1
@@ -1702,7 +1704,9 @@ def _tracked_turn14_orders_for_company(
         run.invoices_start = invoices_from.isoformat()
         total_pages = 1
         while run.invoice_pages < min(total_pages, T14_INVOICE_MAX_PAGES):
-            data = adapter.get_invoices_bulk(start_date=run.invoices_start, end_date=end, page=run.invoice_pages + 1)
+            data = adapter.get_invoices_bulk(
+                start_date=run.invoices_start, end_date=end, page=run.invoice_pages + 1, track=True
+            )
             _index_by_po_reference(data, invoices_index)
             run.invoice_pages += 1
             total_pages = (data.get("meta") or {}).get("total_pages", 1) or 1
@@ -1752,7 +1756,7 @@ def _tracked_turn14_orders_for_company(
     for _, po, pdo, order_id in candidates[:T14_LOOKUPS_PER_RUN]:
         run.lookups += 1
         try:
-            detail = adapter.get_order_detail(order_id)
+            detail = adapter.get_order_detail(order_id, track=True)
         except rate_limit.RateBudgetExhausted:
             logger.warning(
                 "{} Turn14 lookup budget spent for company_provider_id={}.".format(_LOG_PREFIX, company_provider.id)
@@ -1800,7 +1804,7 @@ def _refresh_tracked_turn14_po(po: src_models.PurchaseOrder) -> RefreshOutcome:
     for pdo in pdos:
         reference = _t14_reference(pdo)
         if reference and str(reference) not in by_reference:
-            response = adapter.get_orders_by_reference(reference)
+            response = adapter.get_orders_by_reference(reference, track=True)
             calls += 1
             entries = response.get("data", [])
             by_reference[str(reference)] = [entries] if isinstance(entries, dict) else list(entries or [])

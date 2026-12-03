@@ -82,8 +82,11 @@ def record_lookup_failure(raw: typing.Any, error: BaseException) -> typing.Tuple
     raw = dict(raw) if isinstance(raw, dict) else {}
     attempts = int(raw.get(LOOKUP_ATTEMPTS_KEY) or 0) + 1
     raw[LOOKUP_ATTEMPTS_KEY] = attempts
-    code = getattr(error, "code", None)
-    refused = isinstance(code, int) and 400 <= code < 500 and code not in (408, 429)
+    try:
+        code = int(getattr(error, "code", None))  # the adapter re-raises Turn 14 errors with the code as a string
+    except (TypeError, ValueError):
+        code = 0
+    refused = 400 <= code < 500 and code not in (408, 429)
     return raw, refused or attempts >= LOOKUP_MAX_ATTEMPTS
 
 
