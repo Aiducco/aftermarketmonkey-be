@@ -48,16 +48,16 @@ _DELIVERY_SIGNAL_WINDOW = datetime.timedelta(days=14)
 _K = src_enums.BrandProviderKind
 
 # Distributors whose status vocabulary was checked against real samples (human-approved). Every other distributor
-# (ATD, AllPro, Motor State, NTW) is "unconfirmed": events, packages and fulfilment lines are recorded, but the PO
-# status is capped at PARTIALLY_FULFILLED, the distributor-order status at PARTIALLY_SHIPPED, line status enums are
-# not written and tracking_state is capped at in_transit. Adding a distributor here is a reviewed one-line change.
+# (ATD, AllPro, Motor State, NTW, and Wheel Pros until its real samples exist) is "unconfirmed": events, packages
+# and fulfilment lines are recorded, but the PO status is capped at PARTIALLY_FULFILLED, the distributor-order status
+# at PARTIALLY_SHIPPED, line status enums are not written and tracking_state is capped at in_transit. Adding a
+# distributor here is a reviewed one-line change.
 _CONFIRMED_STATUS_MAPPINGS = frozenset(
     {
         _K.TURN_14.value,
         _K.KEYSTONE.value,
         _K.MEYER.value,
         _K.PREMIER_PERFORMANCE.value,
-        _K.WHEELPROS.value,
         _K.ROUGH_COUNTRY.value,
     }
 )
