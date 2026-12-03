@@ -60,11 +60,7 @@ class RoughCountryFeedClient:
         local_file_name: typing.Optional[str] = None,
         local_file_path: typing.Optional[str] = None,
     ):
-        self.file_url = (
-            file_url
-            or getattr(settings, "ROUGH_COUNTRY_FEED_URL", None)
-            or DEFAULT_FILE_URL
-        )
+        self.file_url = file_url or getattr(settings, "ROUGH_COUNTRY_FEED_URL", None) or DEFAULT_FILE_URL
         if self.file_url and not self.file_url.startswith(REQUIRED_FEED_URL_PREFIX):
             raise ValueError(
                 "Invalid Rough Country feed URL — must start with '{}'. Got: '{}'.".format(
@@ -79,6 +75,7 @@ class RoughCountryFeedClient:
         if self.local_file_path:
             return self.local_file_path
         import tempfile
+
         return os.path.join(tempfile.gettempdir(), self.local_file_name)
 
     def is_file_outdated(self, path: typing.Optional[str] = None, max_age: int = DEFAULT_FILE_MAX_AGE_SECONDS) -> bool:
