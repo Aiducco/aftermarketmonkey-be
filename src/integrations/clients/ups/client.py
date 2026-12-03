@@ -11,7 +11,8 @@ unconfirmed until the CIE (test) credentials exist.
   - Track: GET {base}/api/track/v1/details/{inquiryNumber} with ``Authorization: Bearer``, and the required headers
     ``transId`` (unique per request) and ``transactionSrc``.
   - ``base_url`` is the host only, from UPS_API_BASE_URL: https://wwwcie.ups.com (CIE test) or
-    https://onlinetools.ups.com (production). A trailing slash or ``/api`` is tolerated.
+    https://onlinetools.ups.com (production). Must be https on an allowed host (ALLOWED_HOSTS); a path, a trailing slash or ``/api`` is
+    dropped. Redirects are never followed (a 3xx is an error), so the credentials and token cannot be sent to another host.
   - Every Track call first takes a slot from ``carrier:ups:day`` and ``carrier:ups:hour`` (rate_limit.acquire raises
     RateBudgetExhausted when one is spent; nothing is sent then). A 401 gets one token refresh and one more call,
     which is charged again. There are no other retries: the poller tries the box again on its next run.
@@ -35,11 +36,32 @@ HOUR_LIMIT = 200  # our own cap (plan: carrier:ups:hour 200); the daily cap is C
 _TOKEN_MARGIN_SECONDS = 300
 _TOKEN_MIN_TTL_SECONDS = 60
 _TOKEN_DEFAULT_TTL_SECONDS = 3600  # used only when UPS sends no usable expires_in
+ALLOWED_HOSTS = ("wwwcie.ups.com", "onlinetools.ups.com")  # the only hosts the credentials may be sent to
 _TIMEOUT = (5, 20)  # connect, read seconds
 _TRANSACTION_SRC = "aftermarketscout"
 # A 400 counts as "UPS does not know this number" only when its message says so; any other 400 is OUR bad request
 # and must never stop a box. Unconfirmed wording until the CIE sandbox (see carrier_tracking/ups.py).
 _NOT_FOUND_400_HINTS = ("tracking number", "no tracking information", "not found")
+
+
+def _checked_base_url(base_url: str) -> str:
+    """``https://<allowed host>`` or UPSNotConfiguredError: the client id and secret go to this host, so a setting
+    that is not https or names another host (typo, hostile override) must never be used."""
+    parsed = urllib.parse.urlparse((base_url or "").strip())
+    try:
+        port = parsed.port
+    except ValueError:
+        port = -1
+    if (
+        parsed.scheme != "https"
+        or (parsed.hostname or "").lower() not in ALLOWED_HOSTS
+        or parsed.username is not None
+        or port not in (None, 443)
+    ):
+        raise exceptions.UPSNotConfiguredError(
+            "UPS_API_BASE_URL must be https on one of: {}.".format(", ".join(ALLOWED_HOSTS))
+        )
+    return "https://" + parsed.hostname.lower()
 
 
 def buckets() -> typing.List[rate_limit.Bucket]:
@@ -68,9 +90,7 @@ class UPSClient:
     ) -> None:
         if not (client_id and client_secret and base_url):
             raise exceptions.UPSNotConfiguredError("UPS client id, secret and base URL must all be set.")
-        base = base_url.strip().rstrip("/")
-        if base.endswith("/api"):
-            base = base[: -len("/api")]
+        base = _checked_base_url(base_url)  # host only: a trailing slash or /api in the setting is dropped
         self._client_id = client_id
         self._client_secret = client_secret
         self._base = base
@@ -100,6 +120,7 @@ class UPSClient:
                 auth=(self._client_id, self._client_secret),
                 headers={"Accept": "application/json"},
                 timeout=_TIMEOUT,
+                allow_redirects=False,
             )
         except requests.RequestException as e:
             raise exceptions.UPSAPIError("UPS token request failed: {}".format(type(e).__name__)) from None
@@ -130,7 +151,14 @@ class UPSClient:
         return token
 
     def _token(self) -> str:
-        return self._cached_token() or self._fetch_token()
+        cached = self._cached_token()
+        if cached:
+            return cached
+        try:
+            return self._fetch_token()
+        except exceptions.UPSException as e:
+            e.token_stage = True  # no Track call was made
+            raise
 
     # -- track ------------------------------------------------------------------------------------------------
 
@@ -160,6 +188,7 @@ class UPSClient:
                         "Accept": "application/json",
                     },
                     timeout=_TIMEOUT,
+                    allow_redirects=False,
                 )
             except requests.RequestException as e:
                 raise exceptions.UPSAPIError("UPS track request failed: {}".format(type(e).__name__)) from None

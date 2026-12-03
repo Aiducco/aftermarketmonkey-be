@@ -1,6 +1,8 @@
 class UPSException(Exception):
     """Base for every UPS client failure. Messages never contain a token or a secret."""
 
+    token_stage = False  # True when it was raised while fetching the OAuth token: no Track call was made
+
 
 class UPSNotConfiguredError(UPSException):
     """UPS_CLIENT_ID, UPS_CLIENT_SECRET or UPS_API_BASE_URL is empty."""

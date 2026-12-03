@@ -1,6 +1,8 @@
 class FedExException(Exception):
     """Base for every FedEx client failure. Messages never contain a token or a secret."""
 
+    token_stage = False  # True when it was raised while fetching the OAuth token: no Track call was made
+
 
 class FedExNotConfiguredError(FedExException):
     """FEDEX_CLIENT_ID, FEDEX_CLIENT_SECRET or FEDEX_API_BASE_URL is empty."""

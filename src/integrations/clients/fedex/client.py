@@ -12,13 +12,15 @@ src/integrations/carrier_tracking/fedex.py for the fields that stay unconfirmed 
     [{"trackingNumberInfo": {"trackingNumber": ".."}}, ...]}`` (at most 30 entries), ``Authorization: Bearer``,
     ``X-locale: en_US``.
   - ``base_url`` is the host only, from FEDEX_API_BASE_URL: https://apis-sandbox.fedex.com (sandbox) or
-    https://apis.fedex.com (production).
+    https://apis.fedex.com (production); any other scheme or host is refused (ALLOWED_HOSTS), and redirects are
+    never followed (a 3xx is an error).
   - Every Track request, whatever its batch size, first takes a slot from ``carrier:fedex:day`` and
     ``carrier:fedex:minute`` (RateBudgetExhausted when the daily cap is spent; nothing is sent then). A 401 gets one
     token refresh and one more request, charged again. No other retries.
 """
 import logging
 import typing
+import urllib.parse
 
 import requests
 from django.conf import settings
@@ -35,7 +37,28 @@ MINUTE_LIMIT = 300  # our own cap (plan: carrier:fedex:minute 300); the daily ca
 _TOKEN_MARGIN_SECONDS = 300
 _TOKEN_MIN_TTL_SECONDS = 60
 _TOKEN_DEFAULT_TTL_SECONDS = 3600
+ALLOWED_HOSTS = ("apis-sandbox.fedex.com", "apis.fedex.com")  # the only hosts the credentials may be sent to
 _TIMEOUT = (5, 30)  # connect, read seconds
+
+
+def _checked_base_url(base_url: str) -> str:
+    """``https://<allowed host>`` or FedExNotConfiguredError: the client id and secret go to this host, so a setting
+    that is not https or names another host (typo, hostile override) must never be used."""
+    parsed = urllib.parse.urlparse((base_url or "").strip())
+    try:
+        port = parsed.port
+    except ValueError:
+        port = -1
+    if (
+        parsed.scheme != "https"
+        or (parsed.hostname or "").lower() not in ALLOWED_HOSTS
+        or parsed.username is not None
+        or port not in (None, 443)
+    ):
+        raise exceptions.FedExNotConfiguredError(
+            "FEDEX_API_BASE_URL must be https on one of: {}.".format(", ".join(ALLOWED_HOSTS))
+        )
+    return "https://" + parsed.hostname.lower()
 
 
 def buckets() -> typing.List[rate_limit.Bucket]:
@@ -64,7 +87,7 @@ class FedExClient:
             raise exceptions.FedExNotConfiguredError("FedEx client id, secret and base URL must all be set.")
         self._client_id = client_id
         self._client_secret = client_secret
-        self._base = base_url.strip().rstrip("/")
+        self._base = _checked_base_url(base_url)
         self._session = session or requests.Session()
         self._cache_key = "carrier:fedex:token:{}".format(rate_limit.identity_for(client_id + "|" + self._base))
 
@@ -91,6 +114,7 @@ class FedExClient:
                 },
                 headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
                 timeout=_TIMEOUT,
+                allow_redirects=False,
             )
         except requests.RequestException as e:
             raise exceptions.FedExAPIError("FedEx token request failed: {}".format(type(e).__name__)) from None
@@ -122,7 +146,14 @@ class FedExClient:
         return token
 
     def _token(self) -> str:
-        return self._cached_token() or self._fetch_token()
+        cached = self._cached_token()
+        if cached:
+            return cached
+        try:
+            return self._fetch_token()
+        except exceptions.FedExException as e:
+            e.token_stage = True  # no Track call was made
+            raise
 
     def track(self, tracking_numbers: typing.Sequence[str]) -> typing.Dict[str, typing.Any]:
         """ONE Track request for up to 30 numbers; returns the decoded body. Per-number errors (not found) are inside
@@ -152,6 +183,7 @@ class FedExClient:
                         "Accept": "application/json",
                     },
                     timeout=_TIMEOUT,
+                    allow_redirects=False,
                 )
             except requests.RequestException as e:
                 raise exceptions.FedExAPIError("FedEx track request failed: {}".format(type(e).__name__)) from None
