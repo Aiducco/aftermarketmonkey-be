@@ -34,6 +34,11 @@ def _to_decimal(value: typing.Any) -> typing.Optional[decimal.Decimal]:
         return None
 
 
+def _to_float(value: typing.Any) -> typing.Optional[float]:
+    parsed = _to_decimal(value)
+    return float(parsed) if parsed is not None else None
+
+
 def _parse_turn14_date(value: typing.Optional[str]) -> typing.Optional[datetime.date]:
     """attributes.date is "YYYY-MM-DD HH:MM:SS" (confirmed live -- the time component observed
     was always "00:00:00", same as Meyer's DocDate) -- only the date part is ever meaningful,
@@ -118,8 +123,8 @@ def _invoice_entries(invoices: typing.List[typing.Dict]) -> typing.List[typing.D
                         "part_number": line.get("part_number"),
                         "description": line.get("part_description"),
                         "quantity": line.get("quantity"),
-                        "unit_price": line.get("unit_price"),
-                        "total_price": line.get("total_price"),
+                        "unit_price": _to_float(line.get("unit_price")),
+                        "total_price": _to_float(line.get("total_price")),
                         "warehouse_code": line.get("location_id"),
                     }
                     for line in (attrs.get("lines") or [])

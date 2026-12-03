@@ -432,6 +432,14 @@ def _union_by(
     return merged
 
 
+def _number(value: typing.Any) -> float:
+    """A stored invoice amount as a number: invoices stored before the Turn 14 reader converted prices hold strings."""
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _lines_from_invoices(
     invoices: typing.List[typing.Dict], warehouse_names: typing.Dict[typing.Any, typing.Any]
 ) -> typing.List[typing.Dict]:
@@ -446,13 +454,13 @@ def _lines_from_invoices(
                     "part_number": line.get("part_number"),
                     "description": line.get("description"),
                     "quantity": 0,
-                    "unit_price": line.get("unit_price"),
+                    "unit_price": None if line.get("unit_price") is None else _number(line.get("unit_price")),
                     "line_total": 0,
                     "warehouse_code": line.get("warehouse_code"),
                     "warehouse_name": warehouse_names.get(line.get("warehouse_code")),
                 }
             row["quantity"] += line.get("quantity") or 0
-            row["line_total"] = round(row["line_total"] + (line.get("total_price") or 0), 2)
+            row["line_total"] = round(row["line_total"] + _number(line.get("total_price")), 2)
             row["description"] = row["description"] or line.get("description")
     return list(lines.values())
 
