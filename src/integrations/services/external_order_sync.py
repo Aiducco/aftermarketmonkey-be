@@ -20,13 +20,14 @@ import json
 import logging
 import typing
 
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 
 from src import enums as src_enums
 from src import models as src_models
 from src.api.services import spaces as spaces_services
 from src.integrations.orders import history, history_registry
+from src.integrations.services import order_tracking
 
 logger = logging.getLogger(__name__)
 _LOG_PREFIX = "[EXTERNAL-ORDER-SYNC]"
@@ -553,6 +554,11 @@ def _apply_results(
     dry_run: bool,
 ) -> typing.Tuple[int, int, int]:
     discovered = updated = healed = 0
+    now = timezone.now()
+    kind = company_provider.provider.kind
+    evidence_kind = (
+        kind if not dry_run and kind in order_tracking.EXTERNAL_TRACKED_KINDS and _tracked(company_provider) else None
+    )
     is_meyer = company_provider.provider.kind == src_enums.BrandProviderKind.MEYER.value
 
     # Collapse to one result per distinct (normalized) order before anything else -- Premier's
@@ -652,6 +658,8 @@ def _apply_results(
             distributor_order_number=normalized_number,
             defaults=defaults,
         )
+        if evidence_kind is not None:
+            _apply_evidence(row, evidence_kind, now)
         if created and sorter is not None:
             # Set after the upsert, and only while still unset, so a hand Move between two polls is never
             # overwritten. A later poll (an update) never touches the space.
@@ -668,6 +676,87 @@ def _apply_results(
             updated += 1
 
     return discovered, updated, healed
+
+
+# Re-checks of stored, non-terminal Keystone/Meyer/Premier orders younger than this, at most this many per account per
+# run (Keystone 1 call each, Meyer 2, Premier 1), charged to the connection's hour cap.
+EXTERNAL_RECHECKS_PER_RUN = 20
+EXTERNAL_RECHECK_MAX_AGE_DAYS = 30
+_RECHECK_KINDS = (
+    src_enums.BrandProviderKind.KEYSTONE.value,
+    src_enums.BrandProviderKind.MEYER.value,
+    src_enums.BrandProviderKind.PREMIER_PERFORMANCE.value,
+)
+
+
+def _tracked(company_provider: src_models.CompanyProviders) -> bool:
+    from src.api.services import billing
+
+    return billing.has_order_tracking(company_provider.company.customer_company.id)
+
+
+def _apply_evidence(row: src_models.ExternalPurchaseOrder, kind: int, now: datetime.datetime) -> None:
+    """Fulfilment, packages, events and rollup of a tracked company's external order. A failure is logged and never
+    stops the sync (the row keeps what the listing wrote)."""
+    try:
+        order_tracking.apply_external_evidence(row, kind, now)
+    except Exception:
+        logger.exception("{} Order tracking evidence failed for external order id={}.".format(_LOG_PREFIX, row.id))
+
+
+def _recheck_external_orders(
+    company_provider: src_models.CompanyProviders,
+    account: src_models.CompanyProviderOrderAccount,
+    reader: typing.Any,
+    now: datetime.datetime,
+    skip_numbers: typing.Set[str],
+) -> int:
+    """Asks the distributor again about stored orders the listing did not just refresh (tracked plans; Keystone, Meyer
+    and Premier; not resolved; younger than 30 days). Least recently re-checked first, at most
+    EXTERNAL_RECHECKS_PER_RUN per account. Returns the distributor calls made."""
+    from src.integrations import rate_limit
+    from src.integrations.services import confirmed_purchase_order_sync
+
+    kind = company_provider.provider.kind
+    if kind not in _RECHECK_KINDS or not _tracked(company_provider):
+        return 0
+    cutoff = now - datetime.timedelta(days=EXTERNAL_RECHECK_MAX_AGE_DAYS)
+    rows = (
+        src_models.ExternalPurchaseOrder.objects.filter(
+            company_provider=company_provider, order_account=account, tracking_resolved_at__isnull=True
+        )
+        .filter(Q(order_date__gte=cutoff.date()) | Q(order_date__isnull=True, discovered_at__gte=cutoff))
+        .exclude(distributor_order_number__in=skip_numbers)
+        .order_by(F("distributor_rechecked_at").asc(nulls_first=True), "id")[:EXTERNAL_RECHECKS_PER_RUN]
+    )
+    calls = 0
+    for row in rows:
+        try:
+            confirmed_purchase_order_sync._charge_connection(company_provider, reader.RECHECK_CALLS)
+        except rate_limit.RateBudgetExhausted:
+            logger.warning(
+                "{} Connection cap spent for company_provider_id={}.".format(_LOG_PREFIX, company_provider.id)
+            )
+            break
+        calls += reader.RECHECK_CALLS
+        try:
+            rechecked = reader.recheck_order(row)
+        except Exception:
+            logger.exception("{} Re-check failed for external order id={}.".format(_LOG_PREFIX, row.id))
+            rechecked = None
+        if rechecked is not None:
+            defaults = _result_to_defaults(
+                rechecked, company_provider, src_enums.ExternalOrderOriginSignal(row.origin_signal)
+            )
+            defaults["invoices"] = rechecked.invoices or None
+            merged = _merge_with_existing(row, defaults, rechecked, kind == src_enums.BrandProviderKind.MEYER.value)
+            for name, value in merged.items():
+                setattr(row, name, value)
+        # Stamped on every attempt so one failing order cannot take the same slot every run.
+        row.distributor_rechecked_at = now
+        row.save()
+        _apply_evidence(row, kind, now)
+    return calls
 
 
 # One-time GET /v1/orders/{id} per Turn 14 row known only from an invoice (tracked plans), newest first, per account per run.
@@ -722,6 +811,7 @@ def _lookup_turn14_orders(
                 setattr(row, name, value)
         row.distributor_detail_fetched_at = now
         row.save()
+        _apply_evidence(row, src_enums.BrandProviderKind.TURN_14.value, now)
     return calls
 
 
@@ -807,6 +897,7 @@ def sync_external_orders(
         "orders_updated": 0,
         "orders_healed": 0,
         "order_lookups": 0,
+        "order_rechecks": 0,
     }
 
     for account in accounts:
@@ -857,6 +948,14 @@ def sync_external_orders(
             if not dry_run:
                 _record_watermark_failure(account, now, str(e))
             continue
+        if not dry_run and company_provider.provider.kind in _RECHECK_KINDS:
+            try:
+                skip = set()
+                if company_provider.provider.kind == src_enums.BrandProviderKind.KEYSTONE.value:
+                    skip = {_normalize_order_number(r.distributor_order_number) for r in results}
+                stats["order_rechecks"] += _recheck_external_orders(company_provider, account, reader, now, skip)
+            except Exception:
+                logger.exception("{} Re-checks failed for order_account_id={}.".format(_LOG_PREFIX, account.id))
         if not dry_run and company_provider.provider.kind == src_enums.BrandProviderKind.TURN_14.value:
             try:
                 stats["order_lookups"] += _lookup_turn14_orders(company_provider, account, reader, now)

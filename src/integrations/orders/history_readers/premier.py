@@ -440,3 +440,29 @@ class PremierOrderHistoryReader(history.OrderHistoryReader):
             raw_response={"tracking": result.raw_response, "order": full_order},
             api_order_flag=result.api_order_flag,
         )
+
+    #: GET /tracking by PO; the sales order and invoices are not re-read.
+    RECHECK_CALLS = 1
+
+    def recheck_order(self, row: src_models.ExternalPurchaseOrder) -> typing.Optional[history.ExternalOrderResult]:
+        """One GET /tracking by the customer PO: the current boxes of this sales order. None without a PO number or
+        when Premier lists nothing for the order."""
+        if not row.customer_po_number:
+            return None
+        entries = self._client.get_tracking_by_purchase_order_number(row.customer_po_number)
+        mine = [
+            e
+            for e in entries
+            if e
+            and _normalize_so(e.get("salesOrderNumber") or row.distributor_order_number)
+            == _normalize_so(row.distributor_order_number)
+        ]
+        if not mine:
+            return None
+        return _build_order_result(
+            {
+                "salesOrderNumber": row.distributor_order_number,
+                "customerPurchaseOrderNumber": row.customer_po_number,
+                "tracking": mine,
+            }
+        )

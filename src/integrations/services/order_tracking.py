@@ -20,6 +20,7 @@ delivered, an invoice existing, Keystone's order status) never decide for per-li
 """
 import dataclasses
 import datetime
+import decimal
 import logging
 import re
 import typing
@@ -451,20 +452,25 @@ def _advance_po_status(po_id: int, target: _PO, now: datetime.datetime) -> bool:
 
 
 def upsert_packages(
-    po: src_models.PurchaseOrder,
-    pdo: src_models.PurchaseOrderDistributorOrder,
+    po: typing.Optional[src_models.PurchaseOrder],
+    pdo: typing.Optional[src_models.PurchaseOrderDistributorOrder],
     packages: typing.Sequence[order_base.PackageInfo],
     distributor_name: str,
+    external: typing.Optional[src_models.ExternalPurchaseOrder] = None,
 ) -> typing.Dict[str, src_models.OrderPackage]:
     """Create or update one OrderPackage per box, keyed by tracking number (else ``truck:<distributor order>``).
-    Only non-empty new values overwrite stored ones, so a thinner later report never erases data."""
+    Only non-empty new values overwrite stored ones, so a thinner later report never erases data. For an external
+    order pass ``external`` (and no ``po`` or ``pdo``)."""
     result: typing.Dict[str, src_models.OrderPackage] = {}
+    owner_kw = {"external_purchase_order": external} if external is not None else {"purchase_order": po}
+    owner = external if external is not None else po
+    order_number = pdo.distributor_order_number if pdo is not None else external.distributor_order_number
     for info in packages:
         number = (info.tracking_number or "").strip() or None
         if number:
             key = number
         elif info.is_distributor_truck:
-            key = "truck:{}".format(pdo.distributor_order_number)
+            key = "truck:{}".format(order_number)
         else:
             continue  # nothing to key a box on
         raw = (info.carrier_raw or "").strip() or None
@@ -473,7 +479,6 @@ def upsert_packages(
         carrier = carriers.normalize_carrier(raw, number)
         delivered = info.delivered_at if info.delivered_at is None else _naive_utc(info.delivered_at)
         values = {
-            "distributor_order": pdo,
             "tracking_number": number,
             "carrier_code": carrier.code,
             "carrier_raw": raw[:128] if raw else None,
@@ -482,10 +487,12 @@ def upsert_packages(
             "distributor_status": info.delivery_status,
             "distributor_delivered_at": delivered,
         }
+        if pdo is not None:
+            values["distributor_order"] = pdo
         package, created = src_models.OrderPackage.objects.get_or_create(
-            purchase_order=po,
             package_key=key,
-            defaults={"company_id": po.company_id, "items": info.items or [], **values},
+            defaults={"company_id": owner.company_id, "items": info.items or [], **values},
+            **owner_kw,
         )
         if not created:
             changed = []
@@ -522,8 +529,8 @@ def _event_times(
 
 
 def _record_events(
-    po: src_models.PurchaseOrder,
-    pdo: src_models.PurchaseOrderDistributorOrder,
+    po: typing.Optional[src_models.PurchaseOrder],
+    pdo: typing.Optional[src_models.PurchaseOrderDistributorOrder],
     events: typing.Sequence[order_base.StatusEvent],
     source_name: str,
     packages: typing.Dict[str, src_models.OrderPackage],
@@ -531,6 +538,7 @@ def _record_events(
     cutoff: typing.Optional[datetime.datetime],
     previously_processed: bool,
     baseline: typing.Set[str],
+    external: typing.Optional[src_models.ExternalPurchaseOrder] = None,
 ) -> int:
     """Write the events idempotently; returns how many rows were created.
 
@@ -538,9 +546,13 @@ def _record_events(
     written only when the order was submitted after the deploy cutoff, or the fact was absent from the order's
     previously processed state. Facts already present before the feature never get a seen time: the first
     processing of an older order records them in ``baseline`` instead. With no cutoff configured, no seen events."""
+    owner_kw = {"external_purchase_order": external} if external is not None else {"purchase_order": po}
+    owner = external if external is not None else po
+    order_number = pdo.distributor_order_number if pdo is not None else external.distributor_order_number
+    submitted_at = external.discovered_at if external is not None else po.submitted_at
     candidates: typing.List[typing.Tuple[str, str, order_base.StatusEvent]] = []  # (dedup_key, seen_key, event)
     for event in events:
-        token = event.dedup_token or pdo.distributor_order_number
+        token = event.dedup_token or order_number
         stem = "{}:{}:{}".format(event.kind.name, src_enums.OrderEventSource.DISTRIBUTOR.value, token)
         seen_key = stem + ":seen"
         if event.occurred_at is None:
@@ -552,9 +564,9 @@ def _record_events(
     if not candidates:
         return 0
     keys = [c[0] for c in candidates] + [c[1] for c in candidates]
-    existing = {e.dedup_key: e for e in src_models.OrderEvent.objects.filter(purchase_order=po, dedup_key__in=keys)}
+    existing = {e.dedup_key: e for e in src_models.OrderEvent.objects.filter(dedup_key__in=keys, **owner_kw)}
 
-    seen_allowed_always = bool(cutoff and po.submitted_at and po.submitted_at > cutoff)
+    seen_allowed_always = bool(cutoff and submitted_at and submitted_at > cutoff)
     new_rows: typing.List[src_models.OrderEvent] = []
     created_keys: typing.Set[str] = set()
     for dedup_key, seen_key, event in candidates:
@@ -581,8 +593,7 @@ def _record_events(
         created_keys.add(dedup_key)
         new_rows.append(
             src_models.OrderEvent(
-                company_id=po.company_id,
-                purchase_order=po,
+                company_id=owner.company_id,
                 distributor_order=pdo,
                 package=package,
                 kind=event.kind.value,
@@ -597,6 +608,7 @@ def _record_events(
                 seen=seen,
                 seen_at=now if seen else None,
                 dedup_key=dedup_key,
+                **owner_kw,
             )
         )
     if new_rows:
@@ -971,3 +983,239 @@ def _apply_locked(
 
 def _package_delivered(pkg: src_models.OrderPackage) -> bool:
     return pkg.distributor_delivered_at is not None or pkg.distributor_status == "delivered"
+
+
+# ---------------------------------------------------------------------------
+# External orders (placed outside the app): evidence -> fulfillment_state, packages, events, rollup
+# ---------------------------------------------------------------------------
+
+EXTERNAL_TRACKED_KINDS = frozenset({_K.TURN_14.value, _K.KEYSTONE.value, _K.MEYER.value, _K.PREMIER_PERFORMANCE.value})
+
+
+def _meyer_order_entry(row: src_models.ExternalPurchaseOrder, raw: typing.Dict) -> typing.Dict:
+    """The SalesOrderDetail-shaped dict ``meyer.build_tracked_status`` reads: the stored detail when the order was
+    enriched, else rebuilt from the listing header; the stored status adds Delivered and Invoiced."""
+    detail = raw.get("sales_order_detail")
+    if isinstance(detail, dict):
+        order = dict(detail)
+    else:
+        header = ((raw.get("rows") or [{}])[0]) if isinstance(raw.get("rows"), list) else {}
+        order = {
+            "ShipMethod": header.get("ShipMethod") or row.ship_method,
+            "CreateDate": header.get("CreateDate"),
+            "Tracking": [t.get("tracking_number") for t in row.tracking or []],
+        }
+    order["OrderNumber"] = row.distributor_order_number
+    status = (row.distributor_status or "").strip().lower()
+    if status in ("invoiced", "delivered"):
+        order["Invoiced"] = "Yes"
+    if status == "delivered":
+        order["DeliveryETA"] = "Delivered"
+    return order
+
+
+def _meyer_invoices_cover_order(raw: typing.Dict) -> bool:
+    """Meyer's listing rows of an invoiced order carry the invoiced lines (ItemNumber, Quantity); SalesOrderDetail
+    Items carry the ordered ones. Covered: every ordered item is invoiced at least as many times as ordered. Without
+    the detail, the invoiced lines are the order."""
+    invoiced: typing.Dict[str, decimal.Decimal] = {}
+    for line in raw.get("rows") if isinstance(raw.get("rows"), list) else []:
+        item = (line.get("ItemNumber") or "").strip()
+        if item:
+            invoiced[item] = invoiced.get(item, decimal.Decimal(0)) + decimal.Decimal(str(line.get("Quantity") or 0))
+    if not invoiced:
+        return False
+    detail = raw.get("sales_order_detail")
+    ordered: typing.Dict[str, decimal.Decimal] = {}
+    for item in (detail.get("Items") if isinstance(detail, dict) else None) or []:
+        number = (item.get("ItemNumber") or "").strip()
+        if number:
+            ordered[number] = ordered.get(number, decimal.Decimal(0)) + decimal.Decimal(str(item.get("Quantity") or 0))
+    return all(invoiced.get(number, decimal.Decimal(0)) >= quantity for number, quantity in ordered.items())
+
+
+def external_status_from_row(
+    row: src_models.ExternalPurchaseOrder, kind: int
+) -> typing.Optional[order_base.DistributorOrderStatus]:
+    """The same ``DistributorOrderStatus`` the app-placed path builds, from what the external row stored
+    (``raw_response``, ``tracking``). None when the stored data has no evidence; no distributor call is made."""
+    from src.integrations.orders import keystone as keystone_orders
+    from src.integrations.orders import meyer as meyer_orders
+    from src.integrations.orders import premier as premier_orders
+    from src.integrations.orders import turn_14 as turn_14_orders
+
+    raw = row.raw_response if isinstance(row.raw_response, dict) else {}
+    number = row.distributor_order_number
+    if kind == _K.TURN_14.value:
+        entry = raw if "attributes" in raw else None
+        return turn_14_orders.build_distributor_order_status(number, entry, raw.get("invoices") or [])
+    if kind == _K.KEYSTONE.value:
+        rows = raw.get("rows") if isinstance(raw.get("rows"), list) else []
+        return keystone_orders.build_tracked_status(rows[0].get("EKORD#"), rows) if rows else None
+    if kind == _K.MEYER.value:
+        if not raw:
+            return None
+        status = meyer_orders.build_tracked_status(
+            _meyer_order_entry(row, raw),
+            raw.get("sales_tracking") if isinstance(raw.get("sales_tracking"), list) else [],
+        )
+        status.fully_invoiced = _meyer_invoices_cover_order(raw)
+        return status
+    if kind == _K.PREMIER_PERFORMANCE.value:
+        if raw.get("invoices"):
+            # Built from invoices: the invoiced lines are the order (an invoice is raised at shipment).
+            invoices = [premier_orders.PremierOrderAdapter._parse_invoice(i) for i in raw["invoices"]]
+            shipped: typing.Dict[str, int] = {}
+            for invoice in invoices:
+                for item in invoice.line_items:
+                    if item.part_number:
+                        shipped[item.part_number] = shipped.get(item.part_number, 0) + _int(item.quantity)
+            lines = [
+                order_base.FulfillmentLine(part_key=k, part_number=k, quantity=q, quantity_shipped=q)
+                for k, q in shipped.items()
+                if q > 0
+            ]
+            packages = [
+                order_base.PackageInfo(
+                    tracking_number=t.get("tracking_number"), carrier_raw=t.get("carrier"), delivery_status="in_transit"
+                )
+                for t in row.tracking or []
+            ]
+            return order_base.DistributorOrderStatus(
+                distributor_order_number=number,
+                status_code=row.distributor_status or "Invoice",
+                tracking_numbers=[p.tracking_number for p in packages],
+                raw_response=None,
+                lines=lines,
+                packages=packages,
+                events=order_base.invoice_events(invoices),
+                closed=True,
+                fully_invoiced=bool(lines) or None,
+            )
+        entries = raw.get("tracking")
+        if isinstance(entries, dict):  # an enriched row stores the tracking row itself under "tracking"
+            entries = entries.get("tracking")
+        full_order = raw.get("order") if isinstance(raw.get("order"), dict) else None
+        status = premier_orders.build_tracked_status(
+            number, entries if isinstance(entries, list) else [], full_order, None
+        )
+        status.fully_invoiced = None
+        return status
+    return None
+
+
+def external_fulfillment_state(
+    kind: int, status: order_base.DistributorOrderStatus, row: src_models.ExternalPurchaseOrder
+) -> typing.Optional[str]:
+    """confirmed | partially_shipped | shipped | cancelled | None (unknown evidence), per the external mapping table
+    (plan, Status vocabulary). Per-line distributors (Turn 14, Keystone, Premier) decide on line quantities; Meyer
+    (no line detail) on tracking, invoices and Delivered."""
+    raw_status = (row.distributor_status or "").strip().lower()
+    if raw_status in ("cancelled", "canceled"):
+        return ts.FULFILMENT_CANCELLED
+    if kind == _K.MEYER.value:
+        if status.delivery_status == "delivered" or raw_status == "delivered" or status.fully_invoiced:
+            return ts.FULFILMENT_SHIPPED
+        if status.tracking_numbers or status.closed:
+            return ts.FULFILMENT_PARTIALLY_SHIPPED
+        return ts.FULFILMENT_CONFIRMED if raw_status in ("open", "invoiced", "") and row.raw_response else None
+    lines = list(status.lines or [])
+    if kind == _K.PREMIER_PERFORMANCE.value and not lines and not status.tracking_numbers:
+        return None
+    if kind == _K.PREMIER_PERFORMANCE.value and not (row.raw_response or {}).get("invoices"):
+        if not isinstance(row.raw_response.get("order"), dict) or not row.raw_response["order"].get("salesOrderLines"):
+            # Shipments without the sales order: the ordered quantities are unknown.
+            return ts.FULFILMENT_PARTIALLY_SHIPPED if status.tracking_numbers else None
+    if not lines:
+        return None
+    live = [line for line in lines if _int(line.quantity) - _int(line.quantity_cancelled) > 0]
+    if not live:
+        return ts.FULFILMENT_CANCELLED
+    shipped = [_int(line.quantity_shipped) for line in live]
+    if all(s >= _int(line.quantity) - _int(line.quantity_cancelled) for s, line in zip(shipped, live)) and any(shipped):
+        return ts.FULFILMENT_SHIPPED
+    return ts.FULFILMENT_PARTIALLY_SHIPPED if any(shipped) else ts.FULFILMENT_CONFIRMED
+
+
+def apply_external_evidence(
+    row: src_models.ExternalPurchaseOrder, kind: int, now: datetime.datetime
+) -> typing.Optional[str]:
+    """Derive and store the fulfilment, packages, events and rollup of one external order from its stored evidence
+    (tracked plans only; the caller checks the plan). Idempotent: events and packages are keyed. Returns the
+    ``fulfillment_state`` written (None when the evidence is unknown; the other columns are then left as they are)."""
+    status = external_status_from_row(row, kind)
+    if status is None:
+        return None
+    state = external_fulfillment_state(kind, status, row)
+    distributor_name = row.company_provider.provider.name
+    summary_before = row.tracking_summary if isinstance(row.tracking_summary, dict) else {}
+    baseline: typing.Set[str] = set(summary_before.get(_BASELINE_KEY) or [])
+    with transaction.atomic():
+        packages = upsert_packages(None, None, status.packages, distributor_name, external=row)
+        _record_events(
+            None,
+            None,
+            status.events,
+            distributor_name,
+            packages,
+            now,
+            seen_events_cutoff(),
+            row.tracking_updated_at is not None,
+            baseline,
+            external=row,
+        )
+        today = now.date()
+        package_facts = [
+            ts.PackageFacts(
+                state=ts.package_state(
+                    signal="in_transit" if pkg.distributor_status == "in_transit" else None,
+                    delivered=_package_delivered(pkg),
+                    carrier_tracked=False,
+                    ship_date=pkg.ship_date,
+                    polling_stopped=False,
+                    today=today,
+                ),
+                eta=status.estimated_delivery_date,
+                delivered_at=pkg.distributor_delivered_at,
+            )
+            for pkg in packages.values()
+        ]
+        line_facts = [
+            ts.LineFacts(
+                ordered=_int(line.quantity),
+                shipped=_int(line.quantity_shipped),
+                backordered=_int(line.quantity_backordered),
+                cancelled=_int(line.quantity_cancelled),
+                estimated_ship_date=line.estimated_ship_date,
+                has_quantities=True,
+            )
+            for line in status.lines or []
+        ]
+        rollup = ts.tracking_rollup(state, line_facts, package_facts)
+        summary = dict(rollup.summary)
+        if baseline:
+            summary[_BASELINE_KEY] = sorted(baseline)[:_BASELINE_MAX]
+        # No delivery signal exists for Turn 14 and Premier, and an order is complete once shipped; the others stop
+        # being re-checked when delivered (or after the age window, applied by the caller's selection).
+        resolved = state == ts.FULFILMENT_CANCELLED or (
+            state == ts.FULFILMENT_SHIPPED
+            and (
+                kind in (_K.TURN_14.value, _K.PREMIER_PERFORMANCE.value)
+                or rollup.state in (ts.STATE_DELIVERED, ts.STATE_DELIVERY_NOT_TRACKED)
+            )
+        )
+        update = {
+            "fulfillment_state": state,
+            "tracking_state": rollup.state,
+            "has_backorder": rollup.has_backorder,
+            "tracking_eta": rollup.eta,
+            "tracking_delivered_at": rollup.delivered_at if rollup.state == ts.STATE_DELIVERED else None,
+            "tracking_summary": summary,
+            "tracking_updated_at": now,
+        }
+        if resolved and row.tracking_resolved_at is None:
+            update["tracking_resolved_at"] = now
+        src_models.ExternalPurchaseOrder.objects.filter(pk=row.pk).update(**update)
+        for name, value in update.items():
+            setattr(row, name, value)
+    return state

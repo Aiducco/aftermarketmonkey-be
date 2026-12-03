@@ -415,3 +415,38 @@ class MeyerOrderHistoryReader(history.OrderHistoryReader):
             _build_order_result(order_number, order_rows, "Open", warehouse_names)
             for order_number, order_rows in _group_rows_by_order(rows).items()
         ]
+
+    #: SalesOrderDetail + SalesTracking.
+    RECHECK_CALLS = 2
+
+    def recheck_order(self, row: src_models.ExternalPurchaseOrder) -> typing.Optional[history.ExternalOrderResult]:
+        """Two calls for a stored order: SalesOrderDetail (status, ETA, lines, freight; the same read a new order
+        gets) and SalesTracking (per-shipment ETA and delivery). Carries only what these return; the sync keeps the
+        rest of the stored row."""
+        result = history.ExternalOrderResult(
+            distributor_order_number=row.distributor_order_number,
+            customer_po_number=None,
+            order_date=None,
+            status=None,
+            ship_to=None,
+            subtotal=None,
+            freight=None,
+            total=None,
+            line_items=[],
+            raw_response={},
+        )
+        result = self._apply_order_detail(result)
+        try:
+            tracking_rows = self._client.get_sales_tracking(
+                self._client.customer_number, order_number=row.distributor_order_number
+            )
+        except meyer_client_exceptions.MeyerException:
+            tracking_rows = []
+        if tracking_rows:
+            result.raw_response = dict(result.raw_response or {}, sales_tracking=tracking_rows)
+            result.tracking = [
+                {"tracking_number": str(r.get("TrackingNumber")).strip(), "carrier": (r.get("ShipMethod") or None)}
+                for r in tracking_rows
+                if str(r.get("TrackingNumber") or "").strip()
+            ]
+        return result if result.raw_response else None
