@@ -1579,10 +1579,11 @@ def list_purchase_order_tracking(
         qs = qs.filter(purchase_order__space_id__in=scope.list_space_ids)
     if company_provider_id is not None:
         qs = qs.filter(purchase_order__company_provider_id=company_provider_id)
-    if delivery_status:
+    tracked = _tracking_access(company_id)
+    if delivery_status and tracked:
+        # Untracked plans ignore the filter so it cannot reveal tracking state (AC-20).
         qs = qs.filter(delivery_status=delivery_status)
 
-    tracked = _tracking_access(company_id)
     rows: typing.List[typing.Dict] = []
     for pdo in qs[:500]:
         po = pdo.purchase_order
