@@ -357,7 +357,7 @@ class Turn14OrderHistoryReader(history.OrderHistoryReader):
         """GET /v1/orders/{order_id} (one call, charged to the tracking cap by the client): the order entry, open or
         closed, as a result with the placed date; None when the response holds no order. For the capped one-time
         lookup of a row known only from an invoice. Raises on a transport or budget error."""
-        response = self._client.get_order(order_id)
+        response = self._client.get_order(order_id, track=True)
         data = response.get("data") if isinstance(response, dict) else None
         if isinstance(data, list):
             data = data[0] if data else None
