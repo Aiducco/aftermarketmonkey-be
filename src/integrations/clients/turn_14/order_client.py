@@ -114,10 +114,17 @@ class Turn14OrderApiClient(object):
         params: typing.Optional[dict] = None,
         retry_on_401: bool = True,
         buckets: typing.Optional[typing.List[rate_limit_base.Bucket]] = None,
+        track: bool = False,
     ) -> typing.Dict:
         # This client had no rate limiting at all, while spending the same per-credential
         # allowance as the catalog client. ``buckets`` lets create_quote substitute Turn 14's
         # tighter 2/second quote limit for the ordinary 5/second one.
+        #
+        # ``track`` marks an order read (orders, invoices, order lookups). Those take a slot from order tracking's
+        # own t14:track buckets FIRST: if that cap is spent this raises before anything is charged to the shared
+        # t14:get buckets, so tracking can never eat the budget the rest of the platform needs.
+        if track:
+            rate_limit_base.acquire(turn14_rate_limit.order_tracking_buckets(self._identity), meter_key="t14:track")
         rate_limit_base.acquire(
             buckets or turn14_rate_limit.get_buckets(self._identity), meter_key="t14:get"
         )
@@ -147,7 +154,7 @@ class Turn14OrderApiClient(object):
         if response.status_code == 401 and retry_on_401:
             self._clear_token_cache()
             return self._request(
-                endpoint, method, payload=payload, params=params, retry_on_401=False, buckets=buckets
+                endpoint, method, payload=payload, params=params, retry_on_401=False, buckets=buckets, track=track
             )
 
         # See client.py's _request for why a 429 shuts the local bucket and defers, and for why
@@ -235,6 +242,7 @@ class Turn14OrderApiClient(object):
         return self._request(
             endpoint="orders/{}".format(order_id),
             method=common_enums.HttpMethod.GET,
+            track=True,
         )
 
     def get_orders_by_po_number(self, po_number: str) -> typing.Dict:
@@ -242,6 +250,7 @@ class Turn14OrderApiClient(object):
         return self._request(
             endpoint="orders/po/{}".format(po_number),
             method=common_enums.HttpMethod.GET,
+            track=True,
         )
 
     def get_invoices_by_po_number(self, po_number: str) -> typing.Dict:
@@ -251,6 +260,7 @@ class Turn14OrderApiClient(object):
         return self._request(
             endpoint="invoices/po/{}".format(po_number),
             method=common_enums.HttpMethod.GET,
+            track=True,
         )
 
     # -- Bulk date-range sweeps ------------------------------------------------------------
@@ -320,6 +330,7 @@ class Turn14OrderApiClient(object):
             endpoint="invoices",
             method=common_enums.HttpMethod.GET,
             params={"start_date": start_date, "end_date": end_date, "page": page},
+            track=True,
         )
 
     def get_orders(self, start_date: str, end_date: str, page: int = 1) -> typing.Dict:
@@ -333,6 +344,7 @@ class Turn14OrderApiClient(object):
             endpoint="orders",
             method=common_enums.HttpMethod.GET,
             params={"start_date": start_date, "end_date": end_date, "page": page},
+            track=True,
         )
 
     def get_shipping_options(self) -> typing.Dict:
