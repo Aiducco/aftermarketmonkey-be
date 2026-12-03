@@ -427,21 +427,24 @@ def _entry_fulfillment_lines(
     attrs: typing.Dict, open_entry: bool, invoice_shipped: typing.Dict[str, typing.Tuple[typing.Optional[str], int]]
 ) -> typing.List[base.FulfillmentLine]:
     """Lines of an order entry. Shipped = ``delivered_quantity`` (``total_fulfilled_quantity`` when that is 0). On an
-    OPEN entry the open quantity is backordered only when something says it will ship later: the line has already
-    shipped part of its quantity, it has an estimated ship date, or another line of the order has shipped. A fresh
-    order has every unit open and nothing shipped: those lines are simply confirmed, not backordered. A closed entry
+    OPEN entry the open quantity is backordered only on a distributor signal: an estimated ship date after the order
+    date, or an explicit backorder quantity on the line. Another line shipping, or part of the line shipping, is no
+    signal (two warehouses ship on their own days): the open quantity stays confirmed. A closed entry
     has no backorder (nothing more will ship). Without an open entry the invoices are shipped evidence as well: a
     line's shipped quantity is the larger of the two."""
     raw_lines = attrs.get("lines") or []
     shipped_per_line = [
         _int_qty(line.get("delivered_quantity")) or _int_qty(line.get("total_fulfilled_quantity")) for line in raw_lines
     ]
-    order_has_shipped = any(qty > 0 for qty in shipped_per_line)
+    order_date = _entry_date(attrs.get("date"))
     lines: typing.List[base.FulfillmentLine] = []
     for line, shipped in zip(raw_lines, shipped_per_line):
         open_qty = _int_qty(line.get("open_quantity"))
         est = _esd_date(line.get("esd"))
-        backordered = open_qty if (open_entry and open_qty > 0 and (shipped > 0 or est or order_has_shipped)) else 0
+        est_signal = est is not None and (order_date is None or est > order_date)
+        explicit = _int_qty(line.get("backordered_quantity") or line.get("backorder_quantity"))
+        backordered = min(open_qty, explicit) if explicit > 0 else (open_qty if est_signal else 0)
+        backordered = backordered if (open_entry and open_qty > 0) else 0
         lines.append(
             base.FulfillmentLine(
                 part_key=_line_key(line),
