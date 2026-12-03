@@ -588,6 +588,74 @@ class NtwOrderAdapter(base.DistributorOrderAdapter):
 
         return base.OrderStatusResult(orders=statuses)
 
+    @staticmethod
+    def _tracked_status(order_number: str, payload: typing.Dict) -> base.DistributorOrderStatus:
+        """One order payload as a tracked status. UNCONFIRMED (H-1b): TBC's three words (see _TBC_DELIVERY_STATUS)
+        are read as Processing = confirmed, Rejected = cancelled, Delivered = TBC is done with it (invoiced, shipped
+        or delivered, so a box is only ever "in transit" here, never "delivered", and the writer caps the order).
+        No line detail, so no lines. TBC gives no times: events are "seen" events."""
+        raw_status = str(payload.get("status") or "").strip()
+        word = raw_status.upper()
+        tracking = str(payload.get("trackingNumber") or "").strip()
+        events: typing.List[base.StatusEvent] = []
+        if word == "REJECTED":
+            events.append(base.StatusEvent(kind=src_enums.OrderEventKind.CANCELLED, dedup_token="rejected"))
+        elif word in ("PROCESSING", "DELIVERED"):
+            events.append(base.StatusEvent(kind=src_enums.OrderEventKind.CONFIRMED, dedup_token="confirmed"))
+        packages = []
+        if tracking:
+            packages.append(base.PackageInfo(tracking_number=tracking, delivery_status="in_transit"))
+            events.append(
+                base.StatusEvent(
+                    kind=src_enums.OrderEventKind.PACKAGE_SHIPPED,
+                    detail="Tracking {}".format(tracking),
+                    dedup_token=tracking,
+                    tracking_number=tracking,
+                )
+            )
+        return base.DistributorOrderStatus(
+            distributor_order_number=order_number,
+            status_code=raw_status,
+            tracking_numbers=[tracking] if tracking else [],
+            carrier=None,
+            raw_response=payload,
+            estimated_delivery_date=_date(payload.get("estDelivery")),
+            delivery_status=_delivery_status(raw_status),
+            packages=packages,
+            events=events,
+        )
+
+    def get_status_and_invoices(
+        self,
+        purchase_order: src_models.PurchaseOrder,
+        before_call: typing.Optional[typing.Callable[[], None]] = None,
+        invoices_due: typing.Optional[typing.Callable[[typing.List[base.DistributorOrderStatus]], bool]] = None,
+    ) -> base.StatusAndInvoices:
+        """Order tracking: ONE GET /v1/order/{id} per distributor order, and the status AND the synthesized invoice
+        built from that same payload (get_order_status and get_invoices would each fetch it again)."""
+        statuses: typing.List[base.DistributorOrderStatus] = []
+        invoices: typing.List[base.DistributorInvoice] = []
+        calls = 0
+        for distributor_order in purchase_order.distributor_orders.all():
+            order_number = distributor_order.distributor_order_number
+            if before_call is not None:
+                before_call()
+            calls += 1
+            try:
+                payload = self._client.get_order(order_number)
+            except ntw_exceptions.NtwException as e:
+                logger.error("{} Status lookup failed for order {}: {}".format(_LOG_PREFIX, order_number, str(e)))
+                raise order_exceptions.OrderAdapterError(str(e)) from e
+            # The only response shape that carries a branch name rather than just an address.
+            ntw_services.record_ntw_locations([payload.get("location") or {}])
+            status = self._tracked_status(order_number, payload)
+            invoice = self._invoice_from_payload(order_number, payload)
+            if invoice is not None:
+                invoices.append(invoice)
+                status.events.extend(base.invoice_events([invoice]))
+            statuses.append(status)
+        return base.StatusAndInvoices(statuses=statuses, invoices=invoices, calls=calls)
+
     # -- capabilities --------------------------------------------------------
 
     def cancel_order(self, purchase_order: src_models.PurchaseOrder) -> bool:
@@ -613,6 +681,48 @@ class NtwOrderAdapter(base.DistributorOrderAdapter):
 
     def supports_invoices(self) -> bool:
         return True
+
+    @staticmethod
+    def _invoice_from_payload(order_number: str, payload: typing.Dict) -> typing.Optional[base.DistributorInvoice]:
+        """The synthesized invoice of ONE order status payload (see get_invoices), or None while the order is not
+        billed ("Processing") or never will be ("Rejected")."""
+        if _delivery_status(str(payload.get("status") or "")) != "delivered":
+            return None
+
+        location = payload.get("location") or {}
+        ntw_services.record_ntw_locations([location])
+        warehouse_code = str(location.get("id") or "") or None
+        items = payload.get("items") or []
+        if isinstance(items, dict):
+            items = [items]
+
+        line_items = [
+            base.InvoiceLineItem(
+                part_number=str(item.get("partNo") or "") or None,
+                description=str(item.get("brandName") or "") or None,
+                quantity=int(item["qty"]) if isinstance(item.get("qty"), (int, float)) else None,
+                warehouse_code=warehouse_code,
+            )
+            for item in items
+        ]
+        tracking_number = str(payload.get("trackingNumber") or "").strip()
+
+        return base.DistributorInvoice(
+            invoice_number=order_number,
+            distributor_order_number=order_number,
+            tracking=([base.InvoiceTrackingEntry(tracking_number=tracking_number)] if tracking_number else []),
+            line_items=line_items,
+            comments=(
+                "Synthesized from NTW order status, not a real invoice document. TBC "
+                "exposes no invoice endpoint, and their status 'Delivered' covers "
+                "invoiced, shipped and delivered alike -- so this records that the order "
+                "has been billed, not what was billed. The invoice number shown is TBC's "
+                "ORDER id: they issue no invoice number through this API. Amounts and "
+                "the invoice date are unavailable and are deliberately left blank rather "
+                "than filled from our own quote."
+            ),
+            raw_response=payload,
+        )
 
     def get_invoices(self, purchase_order: src_models.PurchaseOrder) -> typing.List[base.DistributorInvoice]:
         """
@@ -656,49 +766,9 @@ class NtwOrderAdapter(base.DistributorOrderAdapter):
                 )
                 raise order_exceptions.OrderAdapterError(str(e)) from e
 
-            if _delivery_status(str(payload.get("status") or "")) != "delivered":
-                # Not billed yet (Processing), or never will be (Rejected).
-                continue
-
-            location = payload.get("location") or {}
-            ntw_services.record_ntw_locations([location])
-            warehouse_code = str(location.get("id") or "") or None
-            items = payload.get("items") or []
-            if isinstance(items, dict):
-                items = [items]
-
-            line_items = [
-                base.InvoiceLineItem(
-                    part_number=str(item.get("partNo") or "") or None,
-                    description=str(item.get("brandName") or "") or None,
-                    quantity=int(item["qty"]) if isinstance(item.get("qty"), (int, float)) else None,
-                    warehouse_code=warehouse_code,
-                )
-                for item in items
-            ]
-            tracking_number = str(payload.get("trackingNumber") or "").strip()
-
-            invoices.append(
-                base.DistributorInvoice(
-                    invoice_number=order_number,
-                    distributor_order_number=order_number,
-                    tracking=(
-                        [base.InvoiceTrackingEntry(tracking_number=tracking_number)]
-                        if tracking_number else []
-                    ),
-                    line_items=line_items,
-                    comments=(
-                        "Synthesized from NTW order status, not a real invoice document. TBC "
-                        "exposes no invoice endpoint, and their status 'Delivered' covers "
-                        "invoiced, shipped and delivered alike -- so this records that the order "
-                        "has been billed, not what was billed. The invoice number shown is TBC's "
-                        "ORDER id: they issue no invoice number through this API. Amounts and "
-                        "the invoice date are unavailable and are deliberately left blank rather "
-                        "than filled from our own quote."
-                    ),
-                    raw_response=payload,
-                )
-            )
+            invoice = self._invoice_from_payload(order_number, payload)
+            if invoice is not None:
+                invoices.append(invoice)
 
         return invoices
 

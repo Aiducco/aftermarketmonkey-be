@@ -357,6 +357,111 @@ class AllProOrderAdapter(base.DistributorOrderAdapter):
             return _SHIPPED
         return "new"
 
+    @staticmethod
+    def _tracked_status(distributor_order_number: str, entry: typing.Dict) -> base.DistributorOrderStatus:
+        """The gettracking entry of one PO as a tracked status. UNCONFIRMED (H-1b): AllPro's item words are read from
+        its spec (shipped, new, cancel, returned): "shipped" = the item's quantity shipped, "cancel" = cancelled,
+        anything else = still open. Items carry the part as ``sku`` (the writer matches it against the part number
+        inside provider_external_id) and a tracking number per item; a box = one tracking number."""
+        items = entry.get("items") or []
+        by_part: typing.Dict[str, base.FulfillmentLine] = {}
+        boxes: typing.Dict[str, typing.Dict] = {}
+        for item in items:
+            sku = (item.get("sku") or "").strip()
+            quantity = _int(item.get("qty"))
+            word = (item.get("status") or "").strip().lower()
+            if sku:
+                line = by_part.setdefault(
+                    sku, base.FulfillmentLine(part_key=sku, part_number=sku, quantity=0, status=word or None)
+                )
+                line.quantity += quantity
+                if word == _SHIPPED:
+                    line.quantity_shipped += quantity
+                elif word == _CANCELLED:
+                    line.quantity_cancelled += quantity
+            number = (item.get("trackingnumber") or "").strip()
+            if number:
+                box = boxes.setdefault(number, {"items": [], "service": None, "ship_date": None})
+                box["items"].append({"part_number": sku or None, "quantity": quantity})
+                box["service"] = box["service"] or item.get("service")
+                box["ship_date"] = box["ship_date"] or item.get("ship_date")
+        packages = []
+        events = []
+        for number, box in boxes.items():
+            ship_day = box["ship_date"]
+            packages.append(
+                base.PackageInfo(
+                    tracking_number=number,
+                    carrier_raw=box["service"] or None,
+                    ship_date=ship_day,
+                    items=box["items"],
+                    delivery_status="in_transit",
+                )
+            )
+            events.append(
+                base.StatusEvent(
+                    kind=src_enums.OrderEventKind.PACKAGE_SHIPPED,
+                    occurred_at=datetime.datetime.combine(ship_day, datetime.time(0, 0)) if ship_day else None,
+                    time_basis="date",
+                    detail="Tracking {}".format(number),
+                    dedup_token=number,
+                    tracking_number=number,
+                )
+            )
+        statuses_seen = {(i.get("status") or "").strip().lower() for i in items}
+        ship_dates = [i.get("ship_date") for i in items if i.get("ship_date")]
+        carrier = next((i.get("service") for i in items if i.get("service")), None) or entry.get("service")
+        return base.DistributorOrderStatus(
+            distributor_order_number=distributor_order_number,
+            status_code=AllProOrderAdapter._roll_up(statuses_seen, entry.get("status")),
+            tracking_numbers=sorted(boxes),
+            carrier=carrier,
+            raw_response=entry,
+            ship_date=min(ship_dates) if ship_dates else None,
+            delivery_status="in_transit" if boxes else None,
+            lines=list(by_part.values()),
+            packages=packages,
+            events=events,
+        )
+
+    def get_status_and_invoices(
+        self,
+        purchase_order: src_models.PurchaseOrder,
+        before_call: typing.Optional[typing.Callable[[], None]] = None,
+        invoices_due: typing.Optional[typing.Callable[[typing.List[base.DistributorOrderStatus]], bool]] = None,
+    ) -> base.StatusAndInvoices:
+        """Order tracking: ONE gettracking call for the PO (it is keyed by our PO number, so every item of every
+        distributor order comes back together and is read once, on the PO's first distributor order). The billing
+        call is the one extra: made only when ``invoices_due(statuses)`` says so (the handler: once a day, after the
+        order shipped; the callback charges the budget for it)."""
+        po_number = base.resolve_po_number(purchase_order)
+        if before_call is not None:
+            before_call()
+        try:
+            tracking = self._client.get_tracking([po_number])
+        except Exception as e:
+            self._handle(e)
+        calls = 1
+        entry = tracking.get(po_number) or {}
+        distributor_orders = list(purchase_order.distributor_orders.all())
+        statuses = (
+            [self._tracked_status(distributor_orders[0].distributor_order_number, entry)] if distributor_orders else []
+        )
+        invoices: typing.Optional[typing.List[base.DistributorInvoice]] = None
+        extra: typing.Dict[str, typing.Any] = {}
+        # invoices_due also charges the budget for the billing call when it answers yes; a billing failure must not
+        # lose the tracking that was just fetched, so it is logged and retried at the next check.
+        if statuses and invoices_due is not None and invoices_due(statuses):
+            calls += 1
+            try:
+                rows = self._client.get_billing(customer_po=po_number)
+                invoices = self._invoices_from_billing(rows, po_number)
+                statuses[0].events.extend(base.invoice_events(invoices))
+                extra["billing_checked"] = True
+            except Exception as e:
+                logger.warning("{} billing failed for PO {}: {}".format(_LOG_PREFIX, po_number, e))
+        return base.StatusAndInvoices(statuses=statuses, invoices=invoices, calls=calls, extra=extra)
+
     # -- cancel --------------------------------------------------------------
 
     def supports_cancel(self) -> bool:
@@ -423,6 +528,10 @@ class AllProOrderAdapter(base.DistributorOrderAdapter):
         except Exception as e:
             self._handle(e)
 
+        return self._invoices_from_billing(rows, po_number)
+
+    @staticmethod
+    def _invoices_from_billing(rows: typing.List[typing.Dict], po_number: str) -> typing.List[base.DistributorInvoice]:
         grouped: typing.Dict[str, typing.List[typing.Dict]] = {}
         for row in rows or []:
             grouped.setdefault(str(row.get("invoice_number") or "").strip() or po_number, []).append(row)

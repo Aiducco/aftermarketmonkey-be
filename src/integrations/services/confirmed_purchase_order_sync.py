@@ -137,10 +137,14 @@ from src import enums as src_enums
 from src import models as src_models
 from src.integrations import rate_limit
 from src.integrations.clients.turn_14 import rate_limit as turn14_rate_limit
+from src.integrations.orders import allpro as allpro_adapter
+from src.integrations.orders import atd as atd_adapter
 from src.integrations.orders import base as order_base
 from src.integrations.orders import exceptions as order_exceptions
 from src.integrations.orders import keystone as keystone_adapter
 from src.integrations.orders import meyer as meyer_adapter
+from src.integrations.orders import motorstate as motorstate_adapter
+from src.integrations.orders import ntw as ntw_adapter
 from src.integrations.orders import premier as premier_adapter
 from src.integrations.orders import registry as order_registry
 from src.integrations.orders import turn_14 as turn_14_adapter
@@ -1489,6 +1493,10 @@ _TRACKED_HANDLERS.update(
         meyer_adapter.MeyerOrderAdapter: _refresh_tracked_meyer_po,
         premier_adapter.PremierOrderAdapter: _refresh_tracked_premier_po,
         wheelpros_adapter.WheelProsOrderAdapter: _adapter_handler(_K.WHEELPROS.value),
+        atd_adapter.ATDOrderAdapter: _adapter_handler(_K.ATD.value),
+        allpro_adapter.AllProOrderAdapter: _adapter_handler(_K.ALLPRO_DISTRIBUTING.value, _allpro_billing_due),
+        motorstate_adapter.MotorStateOrderAdapter: _adapter_handler(_K.MOTOR_STATE_DISTRIBUTING.value),
+        ntw_adapter.NtwOrderAdapter: _adapter_handler(_K.NTW.value),
     }
 )
 

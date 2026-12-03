@@ -81,6 +81,35 @@ def _ships_now(status: typing.Optional[str]) -> bool:
     return (status or "").strip().lower() not in _BACKORDER_STATUSES
 
 
+# Order tracking (docs/plans/order-tracking.md, BE-8). UNCONFIRMED (H-1b): ATD's fulfillment status words are not
+# documented anywhere we have; this mapping is built from the words seen in the schema and tests ("Shipped",
+# "Backordered") plus the obvious cancellation spellings. It decides line quantities only; until a human approves it
+# from real samples the writer caps ATD (PO at "Partially shipped", no line status enums written).
+_ATD_STATUS_WORDS = {
+    "shipped": "shipped",
+    "delivered": "shipped",
+    "backordered": "backordered",
+    "backorder": "backordered",
+    "cancelled": "cancelled",
+    "canceled": "cancelled",
+}
+
+
+def _fulfillment_word(status: typing.Optional[str]) -> typing.Optional[str]:
+    return _ATD_STATUS_WORDS.get((status or "").strip().lower())
+
+
+def _datetime(value: typing.Any) -> typing.Optional[datetime.datetime]:
+    text = str(value).strip() if value is not None else ""
+    if not text:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        day = _date(text)
+        return datetime.datetime.combine(day, datetime.time(0, 0)) if day else None
+
+
 class ATDOrderAdapter(base.DistributorOrderAdapter):
     provider_kind = src_enums.BrandProviderKind.ATD.value
     fulfillment_channel_name = "api"
@@ -373,10 +402,208 @@ class ATDOrderAdapter(base.DistributorOrderAdapter):
             )
         return base.OrderStatusResult(orders=statuses)
 
+    @staticmethod
+    def _tracked_status(detail: typing.Dict, distributor_order_number: str) -> base.DistributorOrderStatus:
+        """One getOrderDetail payload as a tracked status: a fulfilment line per product line (shipped / backordered /
+        cancelled quantities summed over its fulfillments, keyed by the ATD product number = provider_external_id),
+        a box per tracking number, events. Word mapping: _ATD_STATUS_WORDS (UNCONFIRMED)."""
+        lines: typing.List[base.FulfillmentLine] = []
+        boxes: typing.Dict[str, typing.Dict] = {}
+        events: typing.List[base.StatusEvent] = []
+        all_fulfillments: typing.List[typing.Dict] = []
+        for line in detail.get("lines") or []:
+            shipped = backordered = cancelled = 0
+            word_seen = None
+            for f in line.get("fulfillments") or []:
+                all_fulfillments.append(f)
+                word = _fulfillment_word(f.get("status"))
+                word_seen = word_seen or (f.get("status") or "").strip().lower() or None
+                qty = _int(f.get("quantity"))
+                if word == "backordered":
+                    backordered += _int(f.get("quantity_backordered")) or qty
+                elif word == "cancelled":
+                    cancelled += qty
+                else:
+                    sent = _int(f.get("quantity_shipped")) or (qty if word == "shipped" else 0)
+                    shipped += sent
+                    backordered += _int(f.get("quantity_backordered"))
+                number = (f.get("tracking_number") or "").strip()
+                if number:
+                    box = boxes.setdefault(number, {"fulfillments": [], "items": []})
+                    box["fulfillments"].append(f)
+                    box["items"].append(
+                        {
+                            "part_number": line.get("atd_product_number"),
+                            "quantity": _int(f.get("quantity_shipped")) or qty,
+                        }
+                    )
+            key = line.get("atd_product_number") or ""
+            lines.append(
+                base.FulfillmentLine(
+                    part_key=key,
+                    part_number=key or None,
+                    quantity=_int(line.get("quantity")) or (shipped + backordered + cancelled),
+                    quantity_shipped=shipped,
+                    quantity_backordered=backordered,
+                    quantity_cancelled=cancelled,
+                    status=word_seen,
+                )
+            )
+            if backordered:
+                events.append(
+                    base.StatusEvent(
+                        kind=src_enums.OrderEventKind.BACKORDERED,
+                        detail="{} x {} backordered".format(backordered, key),
+                        dedup_token=key,
+                    )
+                )
+        if all_fulfillments:
+            events.append(base.StatusEvent(kind=src_enums.OrderEventKind.CONFIRMED, dedup_token="confirmed"))
+
+        packages: typing.List[base.PackageInfo] = []
+        for number, box in boxes.items():
+            fs = box["fulfillments"]
+            shipped_at = min([d for d in (_datetime(f.get("shipped_date")) for f in fs) if d], default=None)
+            delivered_at = max([d for d in (_datetime(f.get("actual_delivery_date")) for f in fs) if d], default=None)
+            delivered = all(f.get("actual_delivery_date") for f in fs)
+            packages.append(
+                base.PackageInfo(
+                    tracking_number=number,
+                    carrier_raw=next((f.get("carrier_name") for f in fs if f.get("carrier_name")), None),
+                    service=next((f.get("ship_method") for f in fs if f.get("ship_method")), None),
+                    ship_date=shipped_at.date() if shipped_at else None,
+                    items=box["items"],
+                    delivered_at=delivered_at if delivered else None,
+                    delivery_status="delivered" if delivered else "in_transit",
+                )
+            )
+            events.append(
+                base.StatusEvent(
+                    kind=src_enums.OrderEventKind.PACKAGE_SHIPPED,
+                    occurred_at=shipped_at,
+                    time_basis="local" if shipped_at and shipped_at.time() != datetime.time(0, 0) else "date",
+                    detail="Tracking {}".format(number),
+                    dedup_token=number,
+                    tracking_number=number,
+                )
+            )
+            if delivered and delivered_at:
+                events.append(
+                    base.StatusEvent(
+                        kind=src_enums.OrderEventKind.PACKAGE_DELIVERED,
+                        occurred_at=delivered_at,
+                        time_basis="local" if delivered_at.time() != datetime.time(0, 0) else "date",
+                        dedup_token=number,
+                        tracking_number=number,
+                    )
+                )
+
+        tracking = sorted(boxes)
+        carrier = next((f.get("carrier_name") for f in all_fulfillments if f.get("carrier_name")), None)
+        shipped_dates = [_date(f.get("shipped_date")) for f in all_fulfillments if f.get("shipped_date")]
+        etas = [_date(f.get("estimated_delivery_date")) for f in all_fulfillments if f.get("estimated_delivery_date")]
+        delivered_all = bool(all_fulfillments) and all(f.get("actual_delivery_date") for f in all_fulfillments)
+        if delivered_all:
+            delivery_status = "delivered"
+        elif tracking or shipped_dates:
+            delivery_status = "in_transit"
+        else:
+            delivery_status = None
+        return base.DistributorOrderStatus(
+            distributor_order_number=distributor_order_number,
+            status_code=(all_fulfillments[0].get("status") if all_fulfillments else "") or "",
+            tracking_numbers=tracking,
+            carrier=carrier,
+            raw_response=detail,
+            ship_date=min([d for d in shipped_dates if d], default=None),
+            estimated_delivery_date=max([d for d in etas if d], default=None),
+            delivery_status=delivery_status,
+            lines=lines,
+            packages=packages,
+            events=events,
+        )
+
+    def get_status_and_invoices(
+        self,
+        purchase_order: src_models.PurchaseOrder,
+        before_call: typing.Optional[typing.Callable[[], None]] = None,
+        invoices_due: typing.Optional[typing.Callable[[typing.List[base.DistributorOrderStatus]], bool]] = None,
+    ) -> base.StatusAndInvoices:
+        """Order tracking: ONE getOrderDetail per distributor order (not one per distributor order for each of them),
+        and the statuses AND the invoices built from those same payloads, so invoices cost no extra call."""
+        statuses: typing.List[base.DistributorOrderStatus] = []
+        invoices: typing.List[base.DistributorInvoice] = []
+        calls = 0
+        for distributor_order in purchase_order.distributor_orders.all():
+            if before_call is not None:
+                before_call()
+            calls += 1
+            try:
+                detail = self._client.get_order_detail(distributor_order.distributor_order_number)
+            except Exception as e:
+                self._handle(e)
+            order_invoices = self._invoices_from_detail(detail)
+            invoices.extend(order_invoices)
+            status = self._tracked_status(
+                detail, detail.get("confirmation_number") or distributor_order.distributor_order_number
+            )
+            status.events.extend(base.invoice_events(order_invoices))
+            statuses.append(status)
+        return base.StatusAndInvoices(statuses=statuses, invoices=invoices, calls=calls)
+
     # -- invoices ------------------------------------------------------------
 
     def supports_invoices(self) -> bool:
         return True
+
+    @staticmethod
+    def _invoices_from_detail(detail: typing.Dict) -> typing.List[base.DistributorInvoice]:
+        """The invoices (fulfillments grouped by invoice number) of ONE getOrderDetail payload."""
+        invoices: typing.List[base.DistributorInvoice] = []
+        by_invoice: typing.Dict[str, typing.List[typing.Dict]] = {}
+        for line in detail["lines"]:
+            for f in line["fulfillments"]:
+                number = f.get("invoice_number")
+                if number:
+                    by_invoice.setdefault(number, []).append({**f, "_line": line})
+
+        freight_applied = False
+        for number, entries in by_invoice.items():
+            line_items = [
+                base.InvoiceLineItem(
+                    part_number=e["_line"].get("atd_product_number"),
+                    description=e["_line"].get("product_name"),
+                    quantity=_int(e.get("quantity_shipped")) or _int(e.get("quantity")) or None,
+                    total_price=_decimal(e.get("line_total")),
+                    warehouse_code=e.get("source_dc"),
+                )
+                for e in entries
+            ]
+            totals = [li.total_price for li in line_items if li.total_price is not None]
+            invoices.append(
+                base.DistributorInvoice(
+                    invoice_number=number,
+                    distributor_order_number=detail.get("confirmation_number"),
+                    total_price=(sum(totals, Decimal("0")) if totals else None),
+                    freight=(None if freight_applied else _decimal(detail.get("freight"))),
+                    tracking=[
+                        base.InvoiceTrackingEntry(
+                            ship_method=e.get("ship_method"), tracking_number=e.get("tracking_number")
+                        )
+                        for e in entries
+                        if e.get("tracking_number")
+                    ],
+                    line_items=line_items,
+                    comments=(
+                        "Synthesized from ATD getOrderDetail fulfillments, not an invoice "
+                        "document -- ATD exposes none. Amounts are ATD's own line totals; "
+                        "invoice date and amount due are not reported by this API."
+                    ),
+                    raw_response={"invoice_number": number, "fulfillments": entries},
+                )
+            )
+            freight_applied = True
+        return invoices
 
     def get_invoices(self, purchase_order: src_models.PurchaseOrder) -> typing.List[base.DistributorInvoice]:
         """
@@ -390,48 +617,7 @@ class ATDOrderAdapter(base.DistributorOrderAdapter):
         """
         invoices: typing.List[base.DistributorInvoice] = []
         for detail in self._details_for(purchase_order):
-            by_invoice: typing.Dict[str, typing.List[typing.Dict]] = {}
-            for line in detail["lines"]:
-                for f in line["fulfillments"]:
-                    number = f.get("invoice_number")
-                    if number:
-                        by_invoice.setdefault(number, []).append({**f, "_line": line})
-
-            freight_applied = False
-            for number, entries in by_invoice.items():
-                line_items = [
-                    base.InvoiceLineItem(
-                        part_number=e["_line"].get("atd_product_number"),
-                        description=e["_line"].get("product_name"),
-                        quantity=_int(e.get("quantity_shipped")) or _int(e.get("quantity")) or None,
-                        total_price=_decimal(e.get("line_total")),
-                        warehouse_code=e.get("source_dc"),
-                    )
-                    for e in entries
-                ]
-                totals = [li.total_price for li in line_items if li.total_price is not None]
-                invoices.append(
-                    base.DistributorInvoice(
-                        invoice_number=number,
-                        distributor_order_number=detail.get("confirmation_number"),
-                        total_price=(sum(totals, Decimal("0")) if totals else None),
-                        freight=(None if freight_applied else _decimal(detail.get("freight"))),
-                        tracking=[
-                            base.InvoiceTrackingEntry(
-                                ship_method=e.get("ship_method"), tracking_number=e.get("tracking_number")
-                            )
-                            for e in entries if e.get("tracking_number")
-                        ],
-                        line_items=line_items,
-                        comments=(
-                            "Synthesized from ATD getOrderDetail fulfillments, not an invoice "
-                            "document -- ATD exposes none. Amounts are ATD's own line totals; "
-                            "invoice date and amount due are not reported by this API."
-                        ),
-                        raw_response={"invoice_number": number, "fulfillments": entries},
-                    )
-                )
-                freight_applied = True
+            invoices.extend(self._invoices_from_detail(detail))
         return invoices
 
     # -- capabilities --------------------------------------------------------
