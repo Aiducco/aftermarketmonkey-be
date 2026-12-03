@@ -210,6 +210,11 @@ PURCHASE_ORDER_INTERNAL_CC_EMAIL = os.environ.get("PURCHASE_ORDER_INTERNAL_CC_EM
 # Frontend app base URL, used to build links in transactional emails.
 FRONTEND_BASE_URL = os.environ.get("FRONTEND_BASE_URL", "https://app.aftermarketscout.com")
 
+# Order tracking: "seen" timeline events (first time we saw a fact, no time reported by the distributor) are written
+# only for orders submitted after this naive-UTC ISO datetime (set to the Phase 1 deploy time, e.g.
+# 2026-12-10T03:00:00). Unset or empty -> no "seen" events at all (fail safe). Parsed by the tracking writer.
+ORDER_TRACKING_SEEN_EVENTS_FROM = os.environ.get("ORDER_TRACKING_SEEN_EVENTS_FROM", "").strip() or None
+
 TURN14_BASE_URL = "https://api.turn14.com/v1"
 
 # Base URL for the shared/global Turn 14 client (get_global_client() -- brands, items,
@@ -448,6 +453,9 @@ PLANS = {
             "inventory_management": True,
             "saved_parts_lists": False,
             "spend_reporting": False,
+            # Order tracking (distributor + carrier status, packages, timeline): Hunter and Pack only. The key is
+            # deliberately ABSENT from scout/tracker so their /api/billing/usage/ features dict is unchanged.
+            "order_tracking": True,
         },
     },
     "pack": {
@@ -474,6 +482,9 @@ PLANS = {
             "inventory_management": True,
             "saved_parts_lists": False,
             "spend_reporting": False,
+            # Order tracking (distributor + carrier status, packages, timeline): Hunter and Pack only. The key is
+            # deliberately ABSENT from scout/tracker so their /api/billing/usage/ features dict is unchanged.
+            "order_tracking": True,
         },
     },
 }
