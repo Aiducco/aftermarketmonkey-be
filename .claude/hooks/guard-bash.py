@@ -39,7 +39,9 @@ def common_dir(path):
     try:
         out = subprocess.run(
             ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True,
+            text=True,
+            timeout=5,
         )
     except Exception:
         return None

@@ -52,9 +52,7 @@ def _rc_setting_int(name: str, default: int) -> int:
 
 
 # Excel parsing is CPU-heavy so keep lower than CSV providers.
-ROUGH_COUNTRY_COMPANY_PRICING_SYNC_MAX_WORKERS = _rc_setting_int(
-    "ROUGH_COUNTRY_COMPANY_PRICING_SYNC_MAX_WORKERS", 4
-)
+ROUGH_COUNTRY_COMPANY_PRICING_SYNC_MAX_WORKERS = _rc_setting_int("ROUGH_COUNTRY_COMPANY_PRICING_SYNC_MAX_WORKERS", 4)
 
 
 def _normalize_rc_manufacturer_external_id(raw: typing.Optional[str]) -> str:
@@ -257,21 +255,15 @@ def sync_unmapped_rough_country_brands_to_brands() -> typing.List[src_models.Rou
         logger.info("{} Created CompanyProviders for TICK_PERFORMANCE + Rough Country.".format(_LOG_PREFIX))
 
     mapped_rc_ids = set(
-        src_models.BrandRoughCountryBrandMapping.objects.values_list(
-            "rough_country_brand_id", flat=True
-        ).distinct()
+        src_models.BrandRoughCountryBrandMapping.objects.values_list("rough_country_brand_id", flat=True).distinct()
     )
-    unmapped_rc_brands = list(
-        src_models.RoughCountryBrand.objects.exclude(id__in=mapped_rc_ids).order_by("id")
-    )
+    unmapped_rc_brands = list(src_models.RoughCountryBrand.objects.exclude(id__in=mapped_rc_ids).order_by("id"))
 
     if not unmapped_rc_brands:
         logger.info("{} No unmapped Rough Country brands. Nothing to sync.".format(_LOG_PREFIX))
         return []
 
-    logger.info(
-        "{} Found {} unmapped Rough Country brands.".format(_LOG_PREFIX, len(unmapped_rc_brands))
-    )
+    logger.info("{} Found {} unmapped Rough Country brands.".format(_LOG_PREFIX, len(unmapped_rc_brands)))
 
     all_aaia: typing.Set[str] = set()
     for rb in unmapped_rc_brands:
@@ -293,9 +285,7 @@ def sync_unmapped_rough_country_brands_to_brands() -> typing.List[src_models.Rou
     brands_by_upper_name: typing.Dict[str, src_models.Brands] = {}
     if name_upper_keys:
         for b in (
-            src_models.Brands.objects.annotate(_name_u=Upper("name"))
-            .filter(_name_u__in=name_upper_keys)
-            .order_by("id")
+            src_models.Brands.objects.annotate(_name_u=Upper("name")).filter(_name_u__in=name_upper_keys).order_by("id")
         ):
             key = (b.name or "").strip().upper()
             if key not in brands_by_upper_name:
@@ -342,9 +332,7 @@ def sync_unmapped_rough_country_brands_to_brands() -> typing.List[src_models.Rou
             candidates = list(brands_first_index.get(parts[0], ()))
         if not candidates:
             if all_brands_fallback is None:
-                all_brands_fallback = list(
-                    src_models.Brands.objects.only("id", "name", "aaia_code").order_by("id")
-                )
+                all_brands_fallback = list(src_models.Brands.objects.only("id", "name", "aaia_code").order_by("id"))
             candidates = all_brands_fallback
         brand = best_fuzzy_brand_match(rb.name or "", candidates)
         if brand:
@@ -371,9 +359,7 @@ def sync_unmapped_rough_country_brands_to_brands() -> typing.List[src_models.Rou
     created_brands = 0
     if new_brand_specs:
         existing_names = set(
-            src_models.Brands.objects.filter(name__in=list(new_brand_specs.keys())).values_list(
-                "name", flat=True
-            )
+            src_models.Brands.objects.filter(name__in=list(new_brand_specs.keys())).values_list("name", flat=True)
         )
         new_brand_rows = [
             src_models.Brands(
@@ -388,10 +374,7 @@ def sync_unmapped_rough_country_brands_to_brands() -> typing.List[src_models.Rou
         if new_brand_rows:
             src_models.Brands.objects.bulk_create(new_brand_rows, ignore_conflicts=True)
             created_brands = len(new_brand_rows)
-        by_name = {
-            b.name: b
-            for b in src_models.Brands.objects.filter(name__in=list(new_brand_specs.keys()))
-        }
+        by_name = {b.name: b for b in src_models.Brands.objects.filter(name__in=list(new_brand_specs.keys()))}
         for rb in unmapped_rc_brands:
             if rb.id not in resolved_by_rc_id:
                 nu = _rc_brand_name_upper_for_sync(rb)
@@ -525,7 +508,9 @@ def fetch_and_save_rough_country(
     if catalog_cp:
         logger.info(
             "{} Catalog feed using company_id={} (primary={}).".format(
-                _LOG_PREFIX, catalog_cp.company_id, catalog_cp.primary,
+                _LOG_PREFIX,
+                catalog_cp.company_id,
+                catalog_cp.primary,
             )
         )
     catalog_client = _rough_country_feed_client_for_credentials(
@@ -573,9 +558,7 @@ def fetch_and_save_rough_country(
     part_instances = list(seen_by_sku.values())
     if len(general) > len(part_instances):
         logger.info(
-            "{} Deduped General rows from {} to {} by sku.".format(
-                _LOG_PREFIX, len(general), len(part_instances)
-            )
+            "{} Deduped General rows from {} to {} by sku.".format(_LOG_PREFIX, len(general), len(part_instances))
         )
 
     if not part_instances:
@@ -633,9 +616,7 @@ def fetch_and_save_rough_country(
         skus_in_general = {p.sku for p in part_instances}
         skus_to_mark = set(discontinued_by_sku.keys()) - skus_in_general
         if skus_to_mark:
-            parts_to_update = list(
-                src_models.RoughCountryPart.objects.filter(sku__in=skus_to_mark)
-            )
+            parts_to_update = list(src_models.RoughCountryPart.objects.filter(sku__in=skus_to_mark))
             _disc_now = timezone.now()
             for part in parts_to_update:
                 disc = discontinued_by_sku.get(part.sku)
@@ -652,12 +633,7 @@ def fetch_and_save_rough_country(
 
     # Fitment: need part_id by sku; load parts we have (after upsert, all RC brands)
     rc_brands = list(manufacturer_to_brand.values())
-    sku_to_part = {
-        p.sku: p
-        for p in src_models.RoughCountryPart.objects.filter(
-            brand__in=rc_brands
-        ).only("id", "sku")
-    }
+    sku_to_part = {p.sku: p for p in src_models.RoughCountryPart.objects.filter(brand__in=rc_brands).only("id", "sku")}
     fitment_instances = []
     for row in fitment:
         sku = _row_key(row, "Sku", "sku")
@@ -873,8 +849,7 @@ def sync_rough_country_company_pricing_for_company_provider(
         # via IS DISTINCT FROM -- see Meyer's _flush_buf for the full rationale.
         now = timezone.now()
         rows = [
-            (p.part_id, p.company_id, p.price, p.sale_price, p.cost, p.cnd_map, p.cnd_price, now, now)
-            for p in batch
+            (p.part_id, p.company_id, p.price, p.sale_price, p.cost, p.cnd_map, p.cnd_price, now, now) for p in batch
         ]
         placeholders = ", ".join(["(%s, %s, %s, %s, %s, %s, %s, %s, %s)"] * len(rows))
         params = [v for row in rows for v in row]
@@ -898,7 +873,9 @@ def sync_rough_country_company_pricing_for_company_provider(
                     IS DISTINCT FROM
                       (EXCLUDED.price, EXCLUDED.sale_price, EXCLUDED.cost, EXCLUDED.cnd_map,
                        EXCLUDED.cnd_price)
-                """.format(placeholders),
+                """.format(
+                    placeholders
+                ),
                 params,
             )
             n_written = cur.rowcount
@@ -907,6 +884,8 @@ def sync_rough_country_company_pricing_for_company_provider(
     logger.info(
         "{} RoughCountryCompanyPricing actually wrote {} rows (unchanged skipped) for "
         "company_provider id={}.".format(
-            _LOG_PREFIX, total_cp, company_provider_id,
+            _LOG_PREFIX,
+            total_cp,
+            company_provider_id,
         )
     )
