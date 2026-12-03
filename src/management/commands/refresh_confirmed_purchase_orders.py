@@ -15,7 +15,7 @@ _LOCK_KEY = "lock:refresh_confirmed_purchase_orders"
 # Above the worst run (a full pass over every tracked connection, capped per connection), short enough that a crashed
 # run does not block the next ones for long. The lock holds a token, so a run that outlives it never frees the lock
 # of the run that took over.
-_LOCK_SECONDS = 3600
+_LOCK_SECONDS = 1200
 
 
 class Command(BaseCommand):
