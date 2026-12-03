@@ -1192,6 +1192,10 @@ def apply_external_evidence(
             for line in status.lines or []
         ]
         rollup = ts.tracking_rollup(state, line_facts, package_facts)
+        if kind == _K.MEYER.value and state == ts.FULFILMENT_SHIPPED and not packages:
+            if rollup.state == ts.STATE_AWAITING_SHIPMENT:
+                # Shipped by invoice with no box and no truck: nothing will ever report delivery.
+                rollup = dataclasses.replace(rollup, state=ts.STATE_DELIVERY_NOT_TRACKED)
         summary = dict(rollup.summary)
         if baseline:
             summary[_BASELINE_KEY] = sorted(baseline)[:_BASELINE_MAX]
