@@ -1302,10 +1302,33 @@ def _refresh_tracked_keystone_po(
     return _apply(po, statuses, list(invoices.values()) if statuses else None, now, _K.KEYSTONE.value, calls)
 
 
+def _meyer_stored_invoices_cover(
+    po: src_models.PurchaseOrder, number: str, detail: typing.Optional[typing.Dict[str, typing.Any]]
+) -> bool:
+    """True when the stored invoices of Meyer order ``number`` carry at least the ordered quantity of every
+    SalesOrderDetail item; without items the order's size is unknown, so any stored invoice counts."""
+    stored = [i for i in po.invoices.all() if i.distributor_order_number == number]
+    if not stored:
+        return False
+    ordered: typing.Dict[str, int] = {}
+    for item in (detail.get("Items") if isinstance(detail, dict) else None) or []:
+        part = (item.get("ItemNumber") or "").strip()
+        if part:
+            ordered[part] = ordered.get(part, 0) + order_tracking._int(item.get("Quantity"))
+    if not ordered:
+        return True
+    invoiced: typing.Dict[str, int] = {}
+    for invoice in stored:
+        for line in invoice.line_items or []:
+            part = (line.get("part_number") or "").strip()
+            invoiced[part] = invoiced.get(part, 0) + order_tracking._int(line.get("quantity"))
+    return all(invoiced.get(part, 0) >= quantity for part, quantity in ordered.items())
+
+
 def _refresh_tracked_meyer_po(adapter: meyer_adapter.MeyerOrderAdapter, po: src_models.PurchaseOrder) -> RefreshOutcome:
     """SalesOrderDetail + SalesTracking per distributor order, each Meyer order number once. GET /Invoice for an order
-    at most once a day after it shipped, until an invoice is stored (once an hour while the order itself says
-    Invoiced: Yes and none is stored yet)."""
+    at most once a day after it shipped, until the stored invoices cover the ordered quantities (a second shipment
+    raises a second invoice); once an hour while the order itself says Invoiced: Yes and none is stored yet."""
     now = timezone.now()
     stored_invoiced = {i.distributor_order_number for i in po.invoices.all()}
     statuses: typing.List[order_base.DistributorOrderStatus] = []
@@ -1329,10 +1352,11 @@ def _refresh_tracked_meyer_po(adapter: meyer_adapter.MeyerOrderAdapter, po: src_
         checked_at = previous.get("_invoice_checked_at")
         raw = dict(status.raw_response or {})
         shipped = bool(status.tracking_numbers or status.packages or status.delivery_status or status.closed)
-        interval = _MEYER_INVOICED_RECHECK_INTERVAL if status.closed else _EXTRA_CALL_INTERVAL
+        first_invoice_due = status.closed and number not in stored_invoiced
+        interval = _MEYER_INVOICED_RECHECK_INTERVAL if first_invoice_due else _EXTRA_CALL_INTERVAL
         if (
             shipped
-            and number not in stored_invoiced
+            and not _meyer_stored_invoices_cover(po, number, status.raw_response)
             and _older_than(checked_at, interval, now)
             and _try_charge(adapter)
         ):
