@@ -6,6 +6,7 @@ stable carrier code, a display label and a public tracking URL. The raw spelling
 nothing usable does the number format decide. Public URLs are a table below, changed by code review.
 """
 import re
+import urllib.parse
 from typing import NamedTuple, Optional
 
 UPS = "UPS"
@@ -48,6 +49,9 @@ class Carrier(NamedTuple):
     code: str
     label: str
     tracking_url: Optional[str]
+
+
+_SAFE_NUMBER = re.compile(r"^[A-Z0-9]{6,40}$")
 
 
 def _clean_number(tracking_number: Optional[str]) -> str:
@@ -103,5 +107,8 @@ def normalize_carrier(raw: Optional[str], tracking_number: Optional[str]) -> Car
         return Carrier(UNKNOWN, _LABELS[UNKNOWN], None)
     if code == DISTRIBUTOR_TRUCK:
         return Carrier(code, _truck_label(text), None)
-    url = _TRACKING_URLS[code].format(number=number) if number else None
+    # A number is put in a URL only when it looks like one (a stray character could redirect or inject), quoted.
+    url = (
+        _TRACKING_URLS[code].format(number=urllib.parse.quote(number, safe="")) if _SAFE_NUMBER.match(number) else None
+    )
     return Carrier(code, _LABELS[code], url)

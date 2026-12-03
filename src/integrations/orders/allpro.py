@@ -459,7 +459,11 @@ class AllProOrderAdapter(base.DistributorOrderAdapter):
                 statuses[0].events.extend(base.invoice_events(invoices))
                 extra["billing_checked"] = True
             except Exception as e:
-                logger.warning("{} billing failed for PO {}: {}".format(_LOG_PREFIX, po_number, e))
+                logger.warning(
+                    "{} billing failed for PO {}: {} (HTTP status {})".format(
+                        _LOG_PREFIX, po_number, type(e).__name__, getattr(e, "status_code", None)
+                    )
+                )
         return base.StatusAndInvoices(statuses=statuses, invoices=invoices, calls=calls, extra=extra)
 
     # -- cancel --------------------------------------------------------------

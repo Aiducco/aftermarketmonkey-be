@@ -14,6 +14,7 @@ Dry run by default: nothing is written without --apply. A wrong FULFILLED is fix
 (cancel_purchase_order refuses FULFILLED but accepts the corrected status). Setting CANCELLED here only changes the
 local status; it never calls the distributor.
 """
+import getpass
 import typing
 
 from django.core.management.base import BaseCommand, CommandError
@@ -129,7 +130,8 @@ class Command(BaseCommand):
                     source=src_enums.OrderEventSource.AFTERMARKETSCOUT.value,
                     source_name="AftermarketScout",
                     label="Status corrected",
-                    detail="{} -> {}: {}".format(old.name, target.name, reason),
+                    detail="Status corrected to {}".format(target.name),
+                    data={"from": old.name, "to": target.name, "reason": reason, "operator": getpass.getuser()},
                     occurred_at=now,
                     time_basis="utc",
                     sort_at=now,
