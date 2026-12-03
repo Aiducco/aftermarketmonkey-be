@@ -954,7 +954,14 @@ def _apply_locked(
     # An unconfirmed mapping caps the stored status, but the rollup still sees the evidence; its state is then capped
     # at in_transit below.
     rollup_fulfilment = ts.FULFILMENT_SHIPPED if capped and uncapped_target == _PO.FULFILLED else fulfilment
-    rollup = ts.tracking_rollup(rollup_fulfilment, list(facts.values()), package_facts)
+    rollup = ts.tracking_rollup(
+        rollup_fulfilment,
+        list(facts.values()),
+        package_facts,
+        shipped_on=po.fulfilled_at.date() if po.fulfilled_at else None,
+        polling_stopped=resolved,
+        today=today,
+    )
     state = rollup.state
     if capped and state in (ts.STATE_DELIVERED, ts.STATE_DELIVERY_NOT_TRACKED):
         state = ts.STATE_IN_TRANSIT
@@ -1212,7 +1219,17 @@ def apply_external_evidence(
             )
             for line in status.lines or []
         ]
-        rollup = ts.tracking_rollup(state, line_facts, package_facts)
+        invoiced = [
+            e.occurred_at for e in status.events or [] if e.kind == src_enums.OrderEventKind.INVOICED and e.occurred_at
+        ]
+        rollup = ts.tracking_rollup(
+            state,
+            line_facts,
+            package_facts,
+            shipped_on=max(invoiced).date() if invoiced else row.discovered_at.date() if row.discovered_at else None,
+            polling_stopped=state == ts.FULFILMENT_SHIPPED and kind in (_K.TURN_14.value, _K.PREMIER_PERFORMANCE.value),
+            today=today,
+        )
         summary = dict(rollup.summary)
         if baseline:
             summary[_BASELINE_KEY] = sorted(baseline)[:_BASELINE_MAX]

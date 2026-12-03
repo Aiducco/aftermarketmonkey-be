@@ -235,11 +235,17 @@ def tracking_rollup(
     fulfilment: Optional[str],
     lines: Sequence[LineFacts],
     packages: Sequence[PackageFacts],
+    *,
+    shipped_on: Optional[date] = None,
+    polling_stopped: bool = False,
+    today: Optional[date] = None,
 ) -> TrackingRollup:
     """Delivery rollup of one order. Precedence: cancelled order, not yet confirmed, or every line cancelled -> None;
     any exception -> exception; any out for delivery -> out_for_delivery; any box still on its way -> in_transit; any
     shipped box nobody reports on -> delivery_not_tracked; fully shipped with no box at all (shipped by invoice, nothing
-    will ever report delivery) -> delivery_not_tracked; open quantity remaining -> awaiting_shipment;
+    will ever report delivery) -> in_transit until the OQ-10 window ends, then delivery_not_tracked (the window: no
+    delivered signal DELIVERY_NOT_TRACKED_AFTER_DAYS after `shipped_on`, or `polling_stopped`; the box rule of
+    `package_state`); open quantity remaining -> awaiting_shipment;
     fulfilment shipped and every box delivered -> delivered; else awaiting_shipment. So a partly delivered order with
     a backorder is awaiting_shipment plus has_backorder, never delivered.
 
@@ -274,7 +280,10 @@ def tracking_rollup(
     elif PACKAGE_DELIVERY_NOT_TRACKED in boxes:
         state = STATE_DELIVERY_NOT_TRACKED
     elif fulfilment == FULFILMENT_SHIPPED and not boxes:
-        state = STATE_DELIVERY_NOT_TRACKED
+        window_over = shipped_on is not None and (today or date.today()) - shipped_on >= timedelta(
+            days=DELIVERY_NOT_TRACKED_AFTER_DAYS
+        )
+        state = STATE_DELIVERY_NOT_TRACKED if polling_stopped or window_over else STATE_IN_TRANSIT
     elif any(_line_has_open_quantity(line) for line in live_lines):
         state = STATE_AWAITING_SHIPMENT
     elif fulfilment == FULFILMENT_SHIPPED and boxes and all(s == PACKAGE_DELIVERED for s in boxes):
