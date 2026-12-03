@@ -8,7 +8,8 @@ This parses the command instead: it finds each real `git` invocation, its subcom
 Blocked:
   - `git push`, anywhere (a push to main or staging deploys).
   - `git stash|reset|clean|checkout|switch|restore|merge|rebase|pull` in a protected repo: the workspace, be, fe and
-    their worktrees (same git common dir). Other repos (scratch, /tmp) are allowed.
+    their worktrees (same git common dir), including a worktree an earlier `git worktree add` in the same command
+    creates. Other repos (scratch, /tmp) are allowed.
   - `gh pr merge`.
   - `manage.py migrate|flush|shell|dbshell` unless the command names --settings=conf.settings_{test,dev,staging}
     (default settings are the PRODUCTION database; settings_staging refuses the production host itself).
@@ -104,9 +105,27 @@ def resolve(base, path, shell_vars):
     return os.path.normpath(os.path.join(base, expand(path, shell_vars)))
 
 
+WORKTREE_ADD_OPTS_WITH_ARG = {"-b", "-B", "--reason"}
+
+
+def worktree_add_path(args):
+    """The <path> of `git worktree add [options] <path> [<commit-ish>]`."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            return args[i + 1] if i + 1 < len(args) else None
+        if a.startswith("-"):
+            i += 2 if (a in WORKTREE_ADD_OPTS_WITH_ARG and "=" not in a) else 1
+            continue
+        return a
+    return None
+
+
 def check(cmd, cwd):
     protected = None
     shell_vars = {}
+    new_worktrees = []  # (path, repo it was added from) for `git worktree add` earlier in this command
     for argv in simple_commands(cmd):
         if argv and argv[0] == "export":
             argv = argv[1:]
@@ -145,9 +164,22 @@ def check(cmd, cwd):
         sub = argv[i] if i < len(argv) else ""
         if sub == "push":
             return "git push is not allowed: a push to main or staging deploys. The human pushes."
+        if sub == "worktree" and argv[i + 1 : i + 2] == ["add"]:
+            # The new worktree does not exist yet when this hook runs, so a later `git merge` in it would be judged
+            # by its parent folder (not a repo) and let through. Remember it, with the repo it belongs to.
+            path = worktree_add_path(argv[i + 2 :])
+            if path:
+                new_worktrees.append((resolve(target, path, shell_vars), target))  # git resolves it against -C
+            continue
         if sub in PROTECTED_SUBCOMMANDS:
             if protected is None:
                 protected = protected_common_dirs()
+            for wt_path, source in new_worktrees:
+                if (target == wt_path or target.startswith(wt_path + os.sep)) and common_dir(source) in protected:
+                    return (
+                        f"git {sub} is not allowed in a worktree of the workspace, be or fe repos, including one this "
+                        "command creates (other sessions keep uncommitted work there). Scratch repos are fine."
+                    )
             # A repo the same command creates (git init) does not exist yet: judge by its nearest existing parent.
             probe = target
             while not os.path.isdir(probe) and os.path.dirname(probe) != probe:
