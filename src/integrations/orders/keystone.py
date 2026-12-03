@@ -32,7 +32,10 @@ from src import enums as src_enums
 from src import models as src_models
 from src.integrations import credentials as credentials_helper
 from src.integrations.clients.keystone import exceptions as keystone_client_exceptions
-from src.integrations.clients.keystone.order_client import KeystoneOrderApiClient, VCPN_REGEX
+from src.integrations.clients.keystone.order_client import (
+    VCPN_REGEX,
+    KeystoneOrderApiClient,
+)
 from src.integrations.orders import base
 from src.integrations.orders import exceptions as order_exceptions
 
@@ -508,6 +511,320 @@ def parse_processed_order(processed_order: typing.Optional[typing.List[typing.Di
     }
 
 
+# -- Order tracking (docs/plans/order-tracking.md, BE-7) ------------------------------------------
+# GetOrderHistory returns one row per (line, status transition), each with EKDATE/EKTIME (local to Keystone, no zone
+# given). One fetch per check yields the lines, boxes, events and invoices below; nothing here calls the API.
+
+_STAGE_RANK = {
+    "RCV ORD": 0,
+    "ORDER": 1,
+    "PICK": 2,
+    "PACKAGE": 3,
+    "XDOCK": 4,
+    "OUT4DLV": 5,
+    "INVOICE": 6,
+    "DELIVRD": 7,
+    "CANCEL": 8,
+}
+# A line counts as shipped once its latest row is one of these (the order-level status, which is just the latest row of
+# any one line, never decides).
+_LINE_SHIPPED_STAGES = {"PACKAGE", "XDOCK", "OUT4DLV", "INVOICE", "DELIVRD"}
+# EKSVIA 6 = Keystone Truck Run: no carrier tracking number, the distributor's own truck.
+_TRUCK_SHIP_VIA = "6"
+
+
+def _stage(row: typing.Dict[str, str]) -> str:
+    return (row.get("EKSTAT") or "").strip().upper()
+
+
+def _row_sort_key(row: typing.Dict[str, str]) -> typing.Tuple[str, str, int]:
+    return (row.get("EKDATE") or "", (row.get("EKTIME") or "").zfill(6), _STAGE_RANK.get(_stage(row), 99))
+
+
+def _row_time(row: typing.Dict[str, str]) -> typing.Optional[datetime.datetime]:
+    """EKDATE + EKTIME as a naive datetime exactly as Keystone reports it (no time zone is known)."""
+    text = _decode_order_history_timestamp(row.get("EKDATE"), row.get("EKTIME"))
+    if not text:
+        return None
+    try:
+        return datetime.datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _vcpn(row: typing.Dict[str, str]) -> str:
+    return "{}{}".format((row.get("EKVEND") or "").strip(), (row.get("EKPART") or "").strip())
+
+
+def _line_key(row: typing.Dict[str, str]) -> typing.Tuple[str, str]:
+    return (_vcpn(row), (row.get("EKSWHS") or "").strip())
+
+
+def _usable_rows(rows: typing.List[typing.Dict[str, str]]) -> typing.List[typing.Dict[str, str]]:
+    return [r for r in rows if r.get("EKORD#") not in _ORDER_HISTORY_ERROR_VALUES]
+
+
+def _invoices_from_rows(rows: typing.List[typing.Dict[str, str]]) -> typing.List[base.DistributorInvoice]:
+    """Invoices synthesized from the rows that carry a real EKINV#. Rows with EKINV# 0 (every stage before billing) are
+    not an invoice and never create one. Each line appears once per invoice: the row of its INVOICE stage, or the
+    latest row carrying that number (later stages repeat it)."""
+    sorted_rows = sorted(rows, key=_row_sort_key)
+    boxes_by_line: typing.Dict[typing.Tuple[str, str], typing.List[str]] = {}
+    for r in sorted_rows:
+        number = (r.get("EKTRCK") or "").strip()
+        if number and number not in boxes_by_line.setdefault(_line_key(r), []):
+            boxes_by_line[_line_key(r)].append(number)
+
+    by_invoice: typing.Dict[str, typing.List[typing.Dict[str, str]]] = {}
+    for r in sorted_rows:
+        invoice_number = _none_if_zero((r.get("EKINV#") or "").strip())
+        if invoice_number:
+            by_invoice.setdefault(invoice_number, []).append(r)
+
+    invoices: typing.List[base.DistributorInvoice] = []
+    for invoice_number, inv_rows in by_invoice.items():
+        per_line: typing.Dict[typing.Tuple[str, str], typing.Dict[str, str]] = {}
+        for r in inv_rows:
+            key = _line_key(r)
+            if key not in per_line or _stage(per_line[key]) != "INVOICE" or _stage(r) == "INVOICE":
+                per_line[key] = r
+        chosen = list(per_line.values())
+        line_items = [
+            base.InvoiceLineItem(
+                part_number=_vcpn(r),
+                quantity=_parse_int(r.get("EKXQTY")),
+                unit_price=_parse_decimal(r.get("EKPRIC")),
+                total_price=_parse_decimal(r.get("EKEXTD")),
+                warehouse_code=r.get("EKSWHS") or None,
+            )
+            for r in chosen
+        ]
+        line_totals = [li.total_price for li in line_items if li.total_price is not None]
+        freight_values = [_parse_decimal(r.get("EKFRTD")) for r in chosen]
+        boxes = sorted({n for r in chosen for n in boxes_by_line.get(_line_key(r), [])})
+        invoice_row = next((r for r in inv_rows if _stage(r) == "INVOICE"), inv_rows[0])
+        invoices.append(
+            base.DistributorInvoice(
+                invoice_number=invoice_number,
+                invoice_date=_parse_keystone_date(
+                    _decode_order_history_timestamp(invoice_row.get("EKDATE"), invoice_row.get("EKTIME"))
+                ),
+                distributor_order_number=inv_rows[0].get("EKORD#") or None,
+                total_price=(sum(line_totals, decimal.Decimal("0")) if line_totals else None),
+                freight=next((f for f in freight_values if f is not None), None),
+                tracking=[base.InvoiceTrackingEntry(tracking_number=t) for t in boxes],
+                line_items=line_items,
+                comments=(
+                    "Synthesized from Keystone GetOrderHistory transaction rows, not a "
+                    "real invoice document — paid_amount/amount_due aren't available in this feed."
+                ),
+                raw_response={"rows": inv_rows},
+            )
+        )
+    return invoices
+
+
+def build_tracked_status(
+    order_number: str, rows: typing.List[typing.Dict[str, str]]
+) -> typing.Optional[base.DistributorOrderStatus]:
+    """One distributor order's status for the order tracking writer, from its GetOrderHistory rows: fulfilment lines
+    (the latest row of each line and warehouse decides), boxes (a tracking number, or a distributor truck), events with
+    Keystone's local times, and the order-level signals. None when there are no rows."""
+    rows = sorted([r for r in rows if r.get("EKORD#") == order_number], key=_row_sort_key)
+    if not rows:
+        return None
+
+    groups: typing.Dict[typing.Tuple[str, str], typing.List[typing.Dict[str, str]]] = {}
+    for r in rows:
+        groups.setdefault(_line_key(r), []).append(r)
+
+    lines: typing.List[base.FulfillmentLine] = []
+    latest_stage: typing.Dict[typing.Tuple[str, str], str] = {}
+    for key, group in groups.items():
+        latest = group[-1]
+        stage = _stage(latest)
+        if stage != "CANCEL" and any(_stage(r) == "DELIVRD" for r in group):
+            stage = "DELIVRD"  # delivered stays delivered, even if a later row (e.g. the invoice) follows it
+        latest_stage[key] = stage
+        quantity = _parse_int(latest.get("EKXQTY"))
+        lines.append(
+            base.FulfillmentLine(
+                part_key=key[0],
+                part_number=(latest.get("EKPART") or "").strip() or None,
+                quantity=quantity,
+                quantity_shipped=quantity if stage in _LINE_SHIPPED_STAGES else 0,
+                quantity_cancelled=quantity if stage == "CANCEL" else 0,
+                status=stage.lower() or None,
+            )
+        )
+
+    # Boxes: the tracking number is only on a line's PACKAGE row, so it is carried to the line's later rows.
+    box_lines: typing.Dict[str, typing.List[typing.Tuple[typing.Tuple[str, str], typing.List[typing.Dict[str, str]]]]]
+    box_lines = {}
+    box_truck: typing.Dict[str, bool] = {}
+    box_via: typing.Dict[str, typing.Optional[str]] = {}
+    for key, group in groups.items():
+        shipped_rows = [r for r in group if _stage(r) in _LINE_SHIPPED_STAGES]
+        if not shipped_rows:
+            continue
+        tracking = next(
+            ((r.get("EKTRCK") or "").strip() for r in reversed(group) if (r.get("EKTRCK") or "").strip()), ""
+        )
+        via = next(((r.get("EKSVIA") or "").strip() for r in reversed(group) if (r.get("EKSVIA") or "").strip()), None)
+        if tracking:
+            box = tracking
+        elif via == _TRUCK_SHIP_VIA:
+            box = "truck:{}".format(order_number)
+        else:
+            continue  # shipped by a carrier with no tracking number reported yet: no box to show
+        box_lines.setdefault(box, []).append((key, group))
+        box_truck[box] = not tracking
+        box_via[box] = via
+
+    packages: typing.List[base.PackageInfo] = []
+    events: typing.List[base.StatusEvent] = []
+    in_transit = False
+
+    def first_time(
+        group_rows: typing.Iterable[typing.Dict[str, str]], stage: str
+    ) -> typing.Optional[datetime.datetime]:
+        times = [_row_time(r) for r in group_rows if _stage(r) == stage]
+        times = [t for t in times if t]
+        return min(times) if times else None
+
+    for box, members in box_lines.items():
+        member_rows = [r for _, group in members for r in group]
+        shipped_times = [_row_time(r) for r in member_rows if _stage(r) in _LINE_SHIPPED_STAGES]
+        shipped_times = [t for t in shipped_times if t]
+        ship_time = (
+            first_time(member_rows, "PACKAGE")
+            or first_time(member_rows, "XDOCK")
+            or first_time(member_rows, "OUT4DLV")
+            or (min(shipped_times) if shipped_times else None)
+        )
+        delivered = all(latest_stage[key] == "DELIVRD" for key, _ in members)
+        delivered_times = [_row_time(r) for r in member_rows if _stage(r) == "DELIVRD"]
+        delivered_times = [t for t in delivered_times if t]
+        delivered_at = max(delivered_times) if (delivered and delivered_times) else None
+        in_transit = in_transit or not delivered
+        packages.append(
+            base.PackageInfo(
+                tracking_number=None if box_truck[box] else box,
+                carrier_raw=decode_ship_method(box_via[box]),
+                ship_date=ship_time.date() if ship_time else None,
+                items=[
+                    {
+                        "part_number": "{}-{}".format(
+                            (group[-1].get("EKVEND") or "").strip(), (group[-1].get("EKPART") or "").strip()
+                        ),
+                        "quantity": _parse_int(group[-1].get("EKXQTY")),
+                    }
+                    for _, group in members
+                ],
+                delivered_at=delivered_at,
+                delivery_status="delivered" if delivered else "in_transit",
+                is_distributor_truck=box_truck[box],
+            )
+        )
+        events.append(
+            base.StatusEvent(
+                kind=src_enums.OrderEventKind.PACKAGE_SHIPPED,
+                occurred_at=ship_time,
+                time_basis="local",
+                detail="Distributor truck" if box_truck[box] else "Tracking {}".format(box),
+                dedup_token=box,
+                tracking_number=box,
+            )
+        )
+        for stage, kind, detail in (
+            ("XDOCK", src_enums.OrderEventKind.IN_TRANSIT, "Arrived at the cross dock"),
+            ("OUT4DLV", src_enums.OrderEventKind.OUT_FOR_DELIVERY, "On a Keystone truck for delivery"),
+        ):
+            when = first_time(member_rows, stage)
+            if when:
+                events.append(
+                    base.StatusEvent(
+                        kind=kind,
+                        occurred_at=when,
+                        time_basis="local",
+                        detail=detail,
+                        dedup_token=box,
+                        tracking_number=box,
+                    )
+                )
+        if delivered_at:
+            events.append(
+                base.StatusEvent(
+                    kind=src_enums.OrderEventKind.PACKAGE_DELIVERED,
+                    occurred_at=delivered_at,
+                    time_basis="local",
+                    dedup_token=box,
+                    tracking_number=box,
+                )
+            )
+
+    for stage, kind in (
+        ("RCV ORD", src_enums.OrderEventKind.ORDERED),
+        ("ORDER", src_enums.OrderEventKind.CONFIRMED),
+        ("PICK", src_enums.OrderEventKind.PICKED),
+    ):
+        when = first_time(rows, stage)
+        if when:
+            events.append(base.StatusEvent(kind=kind, occurred_at=when, time_basis="local", dedup_token=stage))
+    for invoice_number in sorted({n for n in (_none_if_zero((r.get("EKINV#") or "").strip()) for r in rows) if n}):
+        invoice_rows = [r for r in rows if (r.get("EKINV#") or "").strip() == invoice_number]
+        when = first_time(invoice_rows, "INVOICE") or _row_time(invoice_rows[0])
+        events.append(
+            base.StatusEvent(
+                kind=src_enums.OrderEventKind.INVOICED,
+                occurred_at=when,
+                time_basis="local",
+                detail="Invoice {}".format(invoice_number),
+                dedup_token=invoice_number,
+            )
+        )
+    for key, group in groups.items():
+        when = first_time(group, "CANCEL")
+        if when:
+            events.append(
+                base.StatusEvent(
+                    kind=src_enums.OrderEventKind.CANCELLED,
+                    occurred_at=when,
+                    time_basis="local",
+                    detail="Cancelled {}".format(key[0]),
+                    dedup_token="{}:{}".format(*key),
+                )
+            )
+
+    live_stages = [s for s in latest_stage.values() if s != "CANCEL"]
+    if not live_stages:
+        delivery_status: typing.Optional[str] = "cancelled"
+    elif all(s == "DELIVRD" for s in live_stages):
+        delivery_status = "delivered"
+    elif in_transit:
+        delivery_status = "in_transit"
+    else:
+        delivery_status = None
+    order_ship_times = [_row_time(r) for r in rows if _stage(r) in _LINE_SHIPPED_STAGES]
+    order_ship_times = [t for t in order_ship_times if t]
+    order_placed = first_time(rows, "RCV ORD") or _row_time(rows[0])
+    carriers_seen = sorted({decode_ship_method(v) for v in box_via.values() if v})
+    return base.DistributorOrderStatus(
+        distributor_order_number=order_number,
+        status_code=_stage(rows[-1]),
+        tracking_numbers=sorted(b for b in box_lines if not box_truck[b]),
+        carrier=", ".join(carriers_seen) or None,
+        raw_response={"rows": rows},
+        ship_date=min(order_ship_times).date() if order_ship_times else None,
+        delivery_status=delivery_status,
+        lines=lines,
+        packages=packages,
+        events=events,
+        order_date=order_placed.date() if order_placed else None,
+        closed=all(s in {"INVOICE", "DELIVRD", "CANCEL"} for s in latest_stage.values()),
+    )
+
+
 class KeystoneOrderAdapter(base.DistributorOrderAdapter):
     provider_kind = src_enums.BrandProviderKind.KEYSTONE.value
 
@@ -857,6 +1174,28 @@ class KeystoneOrderAdapter(base.DistributorOrderAdapter):
             request_payload=request_payload,
         )
 
+    def get_order_snapshot(
+        self, po_number: str, before_call: typing.Optional[typing.Callable[[], None]] = None
+    ) -> typing.Tuple[typing.Optional[base.DistributorOrderStatus], typing.List[base.DistributorInvoice]]:
+        """Order tracking: ONE GetOrderHistory call for the PONumber actually submitted (not re-derived from the PO's
+        current name, see get_order_status_by_reference) -> that order's tracked status and its invoices, both built
+        from the same rows. (None, []) when Keystone has no such order."""
+        if before_call is not None:
+            before_call()
+        try:
+            tables = self._client.get_order_history(po_number=po_number)
+        except keystone_client_exceptions.KeystoneException as e:
+            self._handle_error(e)
+        try:
+            rows = [r for r in _usable_rows(self._find_order_history_rows(tables)) if r.get("EKORD#") == po_number]
+            return build_tracked_status(po_number, rows), _invoices_from_rows(rows)
+        except (AttributeError, TypeError, KeyError, IndexError) as e:
+            raise order_exceptions.OrderValidationError(
+                "Unexpected order-history response shape from Keystone ({}: {}). Raw tables: {}".format(
+                    type(e).__name__, e, repr(tables)[:2000]
+                )
+            )
+
     def get_order_status(self, purchase_order: src_models.PurchaseOrder) -> base.OrderStatusResult:
         return self.get_order_status_by_reference(base.resolve_po_number(purchase_order))
 
@@ -940,8 +1279,9 @@ class KeystoneOrderAdapter(base.DistributorOrderAdapter):
         Keystone has no dedicated invoice endpoint — GetOrderHistory's own transaction rows
         carry an EKINV# once a line has actually invoiced, so an invoice here is synthesized by
         grouping rows by that field, not fetched as a real invoice document. This means
-        invoice_date/paid_amount/amount_due (things GetOrderHistory doesn't report at all) stay
-        None — see the comments field on the returned DistributorInvoice for that caveat.
+        paid_amount/amount_due (things GetOrderHistory doesn't report at all) stay None — see the
+        comments field on the returned DistributorInvoice for that caveat. Rows with EKINV# "0"
+        (every stage before billing) never create an invoice (see _invoices_from_rows).
         """
         try:
             tables = self._client.get_order_history(po_number=base.resolve_po_number(purchase_order))
@@ -950,47 +1290,7 @@ class KeystoneOrderAdapter(base.DistributorOrderAdapter):
 
         try:
             rows = self._find_order_history_rows(tables)
-            usable_rows = [r for r in rows if r.get("EKORD#") not in _ORDER_HISTORY_ERROR_VALUES]
-
-            by_invoice: typing.Dict[str, typing.List[typing.Dict[str, str]]] = {}
-            for row in usable_rows:
-                invoice_number = row.get("EKINV#", "")
-                if invoice_number:
-                    by_invoice.setdefault(invoice_number, []).append(row)
-
-            invoices: typing.List[base.DistributorInvoice] = []
-            for invoice_number, inv_rows in by_invoice.items():
-                line_items = [
-                    base.InvoiceLineItem(
-                        part_number="{}{}".format((r.get("EKVEND") or "").strip(), (r.get("EKPART") or "").strip()),
-                        quantity=_parse_int(r.get("EKXQTY")),
-                        unit_price=_parse_decimal(r.get("EKPRIC")),
-                        total_price=_parse_decimal(r.get("EKEXTD")),
-                        warehouse_code=r.get("EKSWHS") or None,
-                    )
-                    for r in inv_rows
-                ]
-                line_totals = [li.total_price for li in line_items if li.total_price is not None]
-                freight_values = [_parse_decimal(r.get("EKFRTD")) for r in inv_rows]
-                invoices.append(
-                    base.DistributorInvoice(
-                        invoice_number=invoice_number,
-                        distributor_order_number=inv_rows[0].get("EKORD#") or None,
-                        total_price=(sum(line_totals, decimal.Decimal("0")) if line_totals else None),
-                        freight=next((f for f in freight_values if f is not None), None),
-                        tracking=[
-                            base.InvoiceTrackingEntry(tracking_number=t)
-                            for t in sorted({r.get("EKTRCK", "") for r in inv_rows if r.get("EKTRCK")})
-                        ],
-                        line_items=line_items,
-                        comments=(
-                            "Synthesized from Keystone GetOrderHistory transaction rows, not a "
-                            "real invoice document — invoice_date/paid_amount/amount_due aren't "
-                            "available in this feed."
-                        ),
-                        raw_response={"rows": inv_rows},
-                    )
-                )
+            invoices = _invoices_from_rows(_usable_rows(rows))
         except (AttributeError, TypeError, KeyError, IndexError) as e:
             raise order_exceptions.OrderValidationError(
                 "Unexpected order-history response shape from Keystone ({}: {}). Raw tables: {}".format(

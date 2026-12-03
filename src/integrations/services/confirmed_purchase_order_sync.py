@@ -1008,18 +1008,46 @@ _TRACKED_STATUSES = [
 _FAILURE_BACKOFF = [datetime.timedelta(minutes=15), datetime.timedelta(hours=1), datetime.timedelta(hours=4)]
 
 _K = src_enums.BrandProviderKind
-# Hard hour cap per connection (identity = company_provider id) and how many of those calls one check costs.
-# Turn 14 is not here: it is bulk per credential and gets its own track buckets (clients/turn_14/rate_limit.py).
-_CONNECTION_HOUR_CAPS: typing.Dict[int, typing.Tuple[str, int, int]] = {
-    _K.KEYSTONE.value: ("keystone", 60, 1),
-    _K.MEYER.value: ("meyer", 120, 2),
-    _K.PREMIER_PERFORMANCE.value: ("premier", 90, 1),
-    _K.WHEELPROS.value: ("wheelpros", 60, 1),
-    _K.ATD.value: ("atd", 60, 1),
-    _K.ALLPRO_DISTRIBUTING.value: ("allpro", 60, 1),
-    _K.MOTOR_STATE_DISTRIBUTING.value: ("motorstate", 60, 1),
-    _K.NTW.value: ("ntw", 60, 1),
+# Hard hour cap per connection (identity = company_provider id). Every distributor call a tracked check makes charges it
+# first, one by one, through _charge_connection (called by the handlers): a check that makes 1 call charges 1, a
+# Premier check that also reads the sales order and the invoices charges 3. Turn 14 is not here: it is bulk per
+# credential and gets its own track buckets (clients/turn_14/rate_limit.py).
+_CONNECTION_HOUR_CAPS: typing.Dict[int, typing.Tuple[str, int]] = {
+    _K.KEYSTONE.value: ("keystone", 60),
+    _K.MEYER.value: ("meyer", 120),
+    _K.PREMIER_PERFORMANCE.value: ("premier", 90),
+    _K.WHEELPROS.value: ("wheelpros", 60),
+    _K.ATD.value: ("atd", 60),
+    _K.ALLPRO_DISTRIBUTING.value: ("allpro", 60),
+    _K.MOTOR_STATE_DISTRIBUTING.value: ("motorstate", 60),
+    _K.NTW.value: ("ntw", 60),
 }
+
+
+def _charge_connection(company_provider: src_models.CompanyProviders, calls: int = 1) -> None:
+    """Take ``calls`` slots of this connection's hour bucket, before the calls are made. Raises RateBudgetExhausted
+    when the bucket is spent."""
+    cap = _CONNECTION_HOUR_CAPS.get(company_provider.provider.kind)
+    if cap is None:
+        return
+    bucket = rate_limit.Bucket("orders:{}:hour".format(cap[0]), str(company_provider.id), cap[1], 3600)
+    for _ in range(calls):
+        rate_limit.acquire([bucket], meter_key="orders:{}".format(cap[0]))
+
+
+def _try_charge(adapter: typing.Any) -> bool:
+    """Charge one call for an OPTIONAL extra call (invoices, sales order). False when the budget is spent: the caller
+    skips the extra and still writes what it already fetched."""
+    try:
+        _charge_connection(adapter.company_provider)
+    except rate_limit.RateBudgetExhausted:
+        logger.warning(
+            "{} Budget spent for company_provider_id={}; skipping an optional call.".format(
+                _LOG_PREFIX, adapter.company_provider.id
+            )
+        )
+        return False
+    return True
 
 
 @dataclasses.dataclass
@@ -1035,27 +1063,13 @@ class RefreshOutcome:
 TrackedHandler = typing.Callable[[typing.Any, src_models.PurchaseOrder], RefreshOutcome]
 
 
-def _compat_handler(adapter: typing.Any, po: src_models.PurchaseOrder) -> RefreshOutcome:
-    """Interim per-PO handler: today's per-distributor-order handler, once per distributor order, but without
-    swallowing errors (so failures count and a spent budget stops the connection). Replaced, distributor by
-    distributor, by handlers that fetch once and write through order_tracking (BE-6b, BE-7, BE-8)."""
-    handler = _REFRESH_HANDLERS[type(adapter)]
-    pdos = list(po.distributor_orders.all())
-    for pdo in pdos:
-        handler(adapter, po, pdo)
-    return RefreshOutcome(calls=len(pdos))
-
-
-# Adapter class -> tracked per-PO handler. An adapter in _REFRESH_HANDLERS with no entry here uses _compat_handler;
-# an adapter in neither is skipped with a log line, as before.
+# Adapter class -> tracked per-PO handler (filled in below, once the handlers are defined). An adapter with no entry is
+# skipped with a log line, as before.
 _TRACKED_HANDLERS: typing.Dict[type, TrackedHandler] = {}
 
 
 def _tracked_handler_for(adapter: typing.Any) -> typing.Optional[TrackedHandler]:
-    handler = _TRACKED_HANDLERS.get(type(adapter))
-    if handler is not None:
-        return handler
-    return _compat_handler if type(adapter) in _REFRESH_HANDLERS else None
+    return _TRACKED_HANDLERS.get(type(adapter))
 
 
 def _tracked_company_ids(company_ids: typing.Iterable[int]) -> typing.Set[int]:
@@ -1162,7 +1176,6 @@ def _refresh_tracked_connection(
 ) -> None:
     """Per-PO handlers for one non-Turn14 connection. A spent budget stops THIS connection (its remaining POs stay
     due and are not marked checked); any other error marks that PO failed and moves to the next."""
-    kind = company_provider.provider.kind
     adapter = order_registry.get_adapter(company_provider)
     handler = _tracked_handler_for(adapter) if adapter is not None else None
     if handler is None:
@@ -1175,13 +1188,8 @@ def _refresh_tracked_connection(
             _mark_success(po, now)
             summary["skipped_unsupported"] += 1
         return
-    cap = _CONNECTION_HOUR_CAPS.get(kind)
-    bucket = rate_limit.Bucket("orders:{}:hour".format(cap[0]), str(company_provider.id), cap[1], 3600) if cap else None
     for po in pos:
         try:
-            if bucket is not None:
-                for _ in range(cap[2]):
-                    rate_limit.acquire([bucket], meter_key="orders:{}".format(cap[0]))
             outcome = handler(adapter, po)
         except rate_limit.RateBudgetExhausted:
             logger.warning(
@@ -1201,6 +1209,288 @@ def _refresh_tracked_connection(
         summary["calls"] += outcome.calls
         if outcome.apply_result is not None and outcome.apply_result.resolved:
             summary["resolved"] += 1
+
+
+# ---------------------------------------------------------------------------
+# Keystone, Meyer, Premier, Wheel Pros, ATD, AllPro, Motor State, NTW, tracked: one handler per PO
+# ---------------------------------------------------------------------------
+#
+# handler(adapter, po) -> RefreshOutcome. Every distributor call is charged to the connection's hour bucket FIRST
+# (_charge_connection, one by one), so the bucket counts exactly what a check really sends. All HTTP happens before the
+# writer is called (it locks the PO row), the writer gets one DistributorOrderStatus per distributor order (plus the
+# invoices of the same fetch) and every distributor order of a PO is fetched exactly once per check:
+#   Keystone  1 GetOrderHistory per distinct reference; statuses AND invoices built from those rows.
+#   Meyer     2 per distributor order (SalesOrderDetail + SalesTracking) + GET /Invoice at most once a day after it
+#             shipped, until an invoice is stored.
+#   Premier   1 /tracking by PO; the sales order and the invoices (2 more) only when the tracking result changed since
+#             they were last read, or once a day.
+#   Wheel Pros 1; ATD 1 per distributor order; NTW 1 per distributor order; Motor State 1 (the PO's orders together);
+#             AllPro 1 + one billing call a day once it shipped. Invoices of ATD, NTW and Motor State cost nothing extra.
+# ATD, AllPro, Motor State and NTW are not in order_tracking._CONFIRMED_STATUS_MAPPINGS, so the writer caps them.
+
+_EXTRA_CALL_INTERVAL = datetime.timedelta(hours=24)
+# Meyer reports "Invoiced: Yes" on the order itself: once it does and no invoice is stored yet, look again after this.
+_MEYER_INVOICED_RECHECK_INTERVAL = datetime.timedelta(hours=1)
+
+
+def _charger(adapter: typing.Any) -> typing.Callable[[], None]:
+    return lambda: _charge_connection(adapter.company_provider)
+
+
+def _iso(value: datetime.datetime) -> str:
+    return value.replace(microsecond=0).isoformat()
+
+
+def _parse_iso(value: typing.Any) -> typing.Optional[datetime.datetime]:
+    try:
+        return datetime.datetime.fromisoformat(str(value)) if value else None
+    except ValueError:
+        return None
+
+
+def _older_than(value: typing.Any, interval: datetime.timedelta, now: datetime.datetime) -> bool:
+    """True when ``value`` (an ISO time stored by an earlier check) is missing or at least ``interval`` old."""
+    when = _parse_iso(value)
+    return when is None or now - when >= interval
+
+
+def _pdo_for(
+    pdos: typing.Sequence[src_models.PurchaseOrderDistributorOrder], number: str
+) -> typing.Optional[src_models.PurchaseOrderDistributorOrder]:
+    found = next((p for p in pdos if p.distributor_order_number == number), None)
+    return found if found is not None else (pdos[0] if len(pdos) == 1 else None)
+
+
+def _apply(
+    po: src_models.PurchaseOrder,
+    statuses: typing.List[order_base.DistributorOrderStatus],
+    invoices: typing.Optional[typing.List[order_base.DistributorInvoice]],
+    now: datetime.datetime,
+    kind: int,
+    calls: int,
+) -> RefreshOutcome:
+    result = (
+        order_tracking.apply_distributor_status(po, statuses, invoices, now, provider_kind=kind) if statuses else None
+    )
+    return RefreshOutcome(calls=calls, apply_result=result)
+
+
+def _refresh_tracked_keystone_po(
+    adapter: keystone_adapter.KeystoneOrderAdapter, po: src_models.PurchaseOrder
+) -> RefreshOutcome:
+    """One GetOrderHistory per distinct reference (the PONumber actually submitted, never re-derived from the PO's
+    current name); the lines, boxes, events and invoices all come from those rows."""
+    now = timezone.now()
+    statuses: typing.List[order_base.DistributorOrderStatus] = []
+    invoices: typing.Dict[str, order_base.DistributorInvoice] = {}
+    snapshots: typing.Dict[str, typing.Tuple[typing.Optional[order_base.DistributorOrderStatus], typing.List]] = {}
+    calls = 0
+    for pdo in po.distributor_orders.all():
+        reference = pdo.distributor_order_number
+        if reference in snapshots:
+            continue
+        snapshots[reference] = adapter.get_order_snapshot(reference, before_call=_charger(adapter))
+        calls += 1
+        status, order_invoices = snapshots[reference]
+        if status is None:
+            logger.info(
+                "{} No GetOrderHistory entry matched distributor_order_number={} for "
+                "PurchaseOrderDistributorOrder id={}.".format(_LOG_PREFIX, reference, pdo.id)
+            )
+            continue
+        rows = status.raw_response["rows"]
+        update_fields = ["raw_response", "processed_order", "updated_at"]
+        pdo.raw_response = status.raw_response
+        pdo.processed_order = keystone_adapter.decode_and_merge_order_history(rows)
+        if not pdo.po_number:
+            pdo.po_number = reference
+            update_fields.append("po_number")
+        internal = next((r.get("EKKEY#") for r in reversed(rows) if r.get("EKKEY#") not in (None, "", "0")), None)
+        if internal and pdo.distributor_internal_order_number != internal:
+            pdo.distributor_internal_order_number = internal
+            update_fields.append("distributor_internal_order_number")
+        pdo.save(update_fields=update_fields)
+        statuses.append(status)
+        for invoice in order_invoices:
+            invoices[invoice.invoice_number] = invoice
+    return _apply(po, statuses, list(invoices.values()) if statuses else None, now, _K.KEYSTONE.value, calls)
+
+
+def _refresh_tracked_meyer_po(adapter: meyer_adapter.MeyerOrderAdapter, po: src_models.PurchaseOrder) -> RefreshOutcome:
+    """SalesOrderDetail + SalesTracking per distributor order, each Meyer order number once. GET /Invoice for an order
+    at most once a day after it shipped, until an invoice is stored (once an hour while the order itself says
+    Invoiced: Yes and none is stored yet)."""
+    now = timezone.now()
+    stored_invoiced = {i.distributor_order_number for i in po.invoices.all()}
+    statuses: typing.List[order_base.DistributorOrderStatus] = []
+    invoices: typing.List[order_base.DistributorInvoice] = []
+    fetched_numbers: typing.Set[str] = set()
+    calls = 0
+    for pdo in po.distributor_orders.all():
+        number = pdo.distributor_order_number
+        if number in fetched_numbers:
+            continue
+        fetched_numbers.add(number)
+        status, made = adapter.get_order_snapshot(number, before_call=_charger(adapter))
+        calls += made
+        if status is None:
+            logger.info(
+                "{} No SalesOrderDetail entry matched distributor_order_number={} for "
+                "PurchaseOrderDistributorOrder id={}.".format(_LOG_PREFIX, number, pdo.id)
+            )
+            continue
+        previous = pdo.raw_response if isinstance(pdo.raw_response, dict) else {}
+        checked_at = previous.get("_invoice_checked_at")
+        raw = dict(status.raw_response or {})
+        shipped = bool(status.tracking_numbers or status.packages or status.delivery_status or status.closed)
+        interval = _MEYER_INVOICED_RECHECK_INTERVAL if status.closed else _EXTRA_CALL_INTERVAL
+        if (
+            shipped
+            and number not in stored_invoiced
+            and _older_than(checked_at, interval, now)
+            and _try_charge(adapter)
+        ):
+            calls += 1
+            order_invoices = adapter.get_invoices_by_order_number(number)
+            invoices.extend(order_invoices)
+            status.events.extend(order_base.invoice_events(order_invoices))
+            checked_at = _iso(now)
+        if checked_at:
+            raw["_invoice_checked_at"] = checked_at
+        update_fields = ["raw_response", "updated_at"]
+        pdo.raw_response = raw
+        if not pdo.po_number and raw.get("CustomerPO"):
+            # CustomerPO is what we submitted (base.resolve_po_number at submit time), distinct from Meyer's own
+            # OrderNumber (distributor_order_number).
+            pdo.po_number = raw["CustomerPO"]
+            update_fields.append("po_number")
+        pdo.save(update_fields=update_fields)
+        statuses.append(status)
+    return _apply(po, statuses, invoices or None, now, _K.MEYER.value, calls)
+
+
+def _refresh_tracked_premier_po(
+    adapter: premier_adapter.PremierOrderAdapter, po: src_models.PurchaseOrder
+) -> RefreshOutcome:
+    """GET /tracking by PO on every check. The sales order (its lines) and the invoices are read only when the tracking
+    result differs from the one they were last read at, or once a day; otherwise the stored sales order is reused and
+    the stored invoices still count for fully_invoiced. Every call is charged first, so a check that reads all three
+    charges 3."""
+    now = timezone.now()
+    pdos = list(po.distributor_orders.all())
+    if not pdos:
+        return RefreshOutcome()
+    pdo = pdos[0]  # Premier never fans one PO out into several distributor orders (see PremierOrderAdapter)
+    _charge_connection(adapter.company_provider)
+    entries = adapter.get_tracking_entries(po)
+    calls = 1
+    stored = pdo.raw_response if isinstance(pdo.raw_response, dict) else {}
+    signature = premier_adapter.tracking_signature(entries)
+    full_order = stored.get("order") if isinstance(stored.get("order"), dict) else {}
+    invoices: typing.Optional[typing.List[order_base.DistributorInvoice]] = None
+    extras_done = False
+    due = (
+        signature != stored.get("_extras_signature")
+        or _older_than(stored.get("_extras_checked_at"), _EXTRA_CALL_INTERVAL, now)
+        or not full_order
+    )
+    if due and _try_charge(adapter):
+        calls += 1
+        fetched = adapter.get_full_order(pdo.distributor_order_number)
+        full_order = fetched or full_order
+        if _try_charge(adapter):
+            calls += 1
+            try:
+                invoices = adapter.get_invoices_by_sales_order_number(pdo.distributor_order_number)
+                extras_done = bool(fetched)
+            except order_exceptions.OrderAdapterError:
+                logger.warning(
+                    "{} Invoice fetch failed for PurchaseOrderDistributorOrder id={}; retried at the next check.".format(
+                        _LOG_PREFIX, pdo.id
+                    )
+                )
+    status = premier_adapter.build_tracked_status(pdo.distributor_order_number, entries, full_order, invoices)
+    raw = {"order": full_order, "tracking": entries}
+    if extras_done:
+        raw["_extras_signature"] = signature
+        raw["_extras_checked_at"] = _iso(now)
+    else:
+        raw.update({k: stored[k] for k in ("_extras_signature", "_extras_checked_at") if k in stored})
+    update_fields = ["raw_response", "tracking_numbers", "updated_at"]
+    pdo.raw_response = raw
+    pdo.tracking_numbers = status.tracking_numbers
+    if status.carrier:
+        pdo.carrier = status.carrier
+        update_fields.append("carrier")
+    if not pdo.po_number and full_order.get("customerPurchaseOrderNumber"):
+        pdo.po_number = full_order["customerPurchaseOrderNumber"]
+        update_fields.append("po_number")
+    pdo.save(update_fields=update_fields)
+    return _apply(po, [status], invoices, now, _K.PREMIER_PERFORMANCE.value, calls)
+
+
+def _allpro_billing_due(
+    adapter: typing.Any, po: src_models.PurchaseOrder, now: datetime.datetime
+) -> typing.Callable[[typing.List[order_base.DistributorOrderStatus]], bool]:
+    """AllPro's billing call (the one extra): once a day per PO, only after the order shipped. It also charges the
+    budget for the call; a spent budget answers no."""
+    pdos = list(po.distributor_orders.all())
+    stored = pdos[0].raw_response if pdos and isinstance(pdos[0].raw_response, dict) else {}
+
+    def due(statuses: typing.List[order_base.DistributorOrderStatus]) -> bool:
+        shipped = any(s.tracking_numbers or s.packages for s in statuses)
+        return (
+            shipped
+            and _older_than(stored.get("billing_checked_at"), _EXTRA_CALL_INTERVAL, now)
+            and _try_charge(adapter)
+        )
+
+    return due
+
+
+def _adapter_handler(
+    kind: int,
+    invoices_due_for: typing.Optional[
+        typing.Callable[[typing.Any, src_models.PurchaseOrder, datetime.datetime], typing.Callable]
+    ] = None,
+) -> TrackedHandler:
+    """The handler of an adapter that fetches the whole PO in get_status_and_invoices (Wheel Pros, ATD, AllPro, Motor
+    State, NTW): every call goes through the budget first, the raw responses are stored, then the writer."""
+
+    def handler(adapter: typing.Any, po: src_models.PurchaseOrder) -> RefreshOutcome:
+        now = timezone.now()
+        pdos = list(po.distributor_orders.all())
+        stored = pdos[0].raw_response if pdos and isinstance(pdos[0].raw_response, dict) else {}
+        snapshot = adapter.get_status_and_invoices(
+            po,
+            before_call=_charger(adapter),
+            invoices_due=invoices_due_for(adapter, po, now) if invoices_due_for else None,
+        )
+        for status in snapshot.statuses:
+            pdo = _pdo_for(pdos, status.distributor_order_number)
+            if pdo is None:
+                continue
+            raw: typing.Any = status.raw_response
+            if kind == _K.ALLPRO_DISTRIBUTING.value:
+                raw = {"tracking": status.raw_response}
+                billing_at = _iso(now) if snapshot.extra.get("billing_checked") else stored.get("billing_checked_at")
+                if billing_at:
+                    raw["billing_checked_at"] = billing_at
+            pdo.raw_response = raw
+            pdo.save(update_fields=["raw_response", "updated_at"])
+        return _apply(po, snapshot.statuses, snapshot.invoices, now, kind, snapshot.calls)
+
+    return handler
+
+
+_TRACKED_HANDLERS.update(
+    {
+        keystone_adapter.KeystoneOrderAdapter: _refresh_tracked_keystone_po,
+        meyer_adapter.MeyerOrderAdapter: _refresh_tracked_meyer_po,
+        premier_adapter.PremierOrderAdapter: _refresh_tracked_premier_po,
+        wheelpros_adapter.WheelProsOrderAdapter: _adapter_handler(_K.WHEELPROS.value),
+    }
+)
 
 
 # ---------------------------------------------------------------------------

@@ -120,6 +120,11 @@ def _int(value: typing.Any) -> int:
     try:
         return int(value or 0)
     except (TypeError, ValueError):
+        pass
+    try:
+        # Meyer and Premier send quantities as decimal strings ("2.00000000").
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -160,10 +165,25 @@ def seen_events_cutoff() -> typing.Optional[datetime.datetime]:
     return _naive_utc(parsed)
 
 
+def _distributor_part_numbers(provider_part: src_models.ProviderPart) -> typing.List[str]:
+    """The distributor's own part number as the distributor itself reports it (normalized), when it is not the external
+    id as is: the ``sku`` entry of product_details, else the text after the first underscore of the external id."""
+    found: typing.List[str] = []
+    for entry in provider_part.product_details or []:
+        if isinstance(entry, dict) and entry.get("key") == "sku" and entry.get("value"):
+            found.append(_norm_key(entry["value"]))
+    _, sep, tail = (provider_part.provider_external_id or "").partition("_")
+    if sep and tail:
+        found.append(_norm_key(tail))
+    return [f for f in dict.fromkeys(found) if f]
+
+
 class _LineMatcher:
     """Matches a distributor's part key (or part number) to one of the PO's line items. Primary: the key equals
     ``provider_part.provider_external_id`` (normalized: case and punctuation ignored). Fallback: the key or part
-    number equals the master part's part number or SKU, only when that is unambiguous within the PO."""
+    number equals the distributor's own part number (the sku in ``product_details``, else what follows the brand id in
+    a ``<brand id>_<part number>`` external id: Premier, Wheel Pros, AllPro, Motor State) or the master part's part
+    number or SKU, only when that is unambiguous within the PO."""
 
     def __init__(self, line_items: typing.Sequence[src_models.PurchaseOrderLineItem]) -> None:
         self._by_external: typing.Dict[str, src_models.PurchaseOrderLineItem] = {}
@@ -172,6 +192,9 @@ class _LineMatcher:
             external = _norm_key(li.provider_part.provider_external_id)
             if external:
                 self._by_external.setdefault(external, li)
+            for alias in _distributor_part_numbers(li.provider_part):
+                if li not in self._by_part.setdefault(alias, []):
+                    self._by_part[alias].append(li)
             master = li.provider_part.master_part
             for value in (getattr(master, "part_number", None), getattr(master, "sku", None)):
                 part = _norm_key(value)

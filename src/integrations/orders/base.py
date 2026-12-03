@@ -18,6 +18,7 @@ import typing
 from src import enums as src_enums
 from src import models as src_models
 from src.domain import space_prefix
+from src.integrations.orders import exceptions as order_exceptions
 
 
 @dataclasses.dataclass
@@ -325,6 +326,41 @@ class DistributorInvoice:
 
 
 @dataclasses.dataclass
+class StatusAndInvoices:
+    """What one tracked check fetched for a PO: one status per distributor order and, where the same payload (or
+    one extra call the adapter was told to make) yielded them, the invoices. ``invoices`` None = not fetched this
+    time (stored invoices still count); an empty list = fetched, none yet. ``calls`` is how many distributor API
+    calls the check really made, for the per-connection budget and the run summary."""
+
+    statuses: typing.List["DistributorOrderStatus"]
+    invoices: typing.Optional[typing.List["DistributorInvoice"]] = None
+    calls: int = 0
+    # Adapter-specific facts the handler stores next to the raw response (e.g. when billing was last read).
+    extra: typing.Dict[str, typing.Any] = dataclasses.field(default_factory=dict)
+
+
+def invoice_events(invoices: typing.Iterable["DistributorInvoice"]) -> typing.List["StatusEvent"]:
+    """One "Invoiced" event per invoice, dated by the invoice date when the distributor gives one (a date, no time of
+    day), else left unreported so the writer records when we first saw it."""
+    events = []
+    for invoice in invoices:
+        events.append(
+            StatusEvent(
+                kind=src_enums.OrderEventKind.INVOICED,
+                occurred_at=(
+                    datetime.datetime.combine(invoice.invoice_date, datetime.time(0, 0))
+                    if invoice.invoice_date
+                    else None
+                ),
+                time_basis="date",
+                detail="Invoice {}".format(invoice.invoice_number),
+                dedup_token=invoice.invoice_number,
+            )
+        )
+    return events
+
+
+@dataclasses.dataclass
 class ShippingMethod:
     """One entry in a distributor's catalog of selectable shipping methods (e.g. from
     Turn14's GET /v1/shipping). This is a name/carrier catalog, not a priced quote — most
@@ -458,6 +494,22 @@ class DistributorOrderAdapter(abc.ABC):
         separately, hours later.
         """
         return self.fulfillment_channel_name
+
+    def get_status_and_invoices(
+        self,
+        purchase_order: src_models.PurchaseOrder,
+        before_call: typing.Optional[typing.Callable[[], None]] = None,
+        invoices_due: typing.Optional[typing.Callable[[typing.List[DistributorOrderStatus]], bool]] = None,
+    ) -> StatusAndInvoices:
+        """Order tracking: one status per distributor order of this PO and the invoices, each distributor order
+        fetched exactly once (never one fetch per distributor order inside a loop over all of them). ``before_call``
+        is invoked before EVERY distributor API call (it charges the per-connection budget and may raise
+        RateBudgetExhausted). ``invoices_due`` is asked after the status fetch whether an extra invoice call is worth
+        making (only adapters whose invoices cost an extra call consult it). Implemented by the adapters the tracked
+        refresh serves through the generic handler; the others expose per-reference methods instead."""
+        raise order_exceptions.OrderNotSupportedError(
+            "get_status_and_invoices is not implemented for this distributor."
+        )
 
     def get_invoices(self, purchase_order: src_models.PurchaseOrder) -> typing.List[DistributorInvoice]:
         """

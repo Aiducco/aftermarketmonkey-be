@@ -155,6 +155,121 @@ def _summarize_wheelpros_tracking_events(
     )
 
 
+# -- Order tracking (docs/plans/order-tracking.md, BE-7) ------------------------------------------
+
+# trackingInfo[].statusCode values that describe the order being processed, before anything reached a carrier
+# (see _STATUS_CODE_DELIVERY_STATUS): they are not shipment events and are not a ship date.
+_PRE_SHIPMENT_STATUS_CODES = {"ZN", "ZP", "ZR", "ZU"}
+
+
+def _wheelpros_event_time(info: typing.Dict) -> typing.Tuple[typing.Optional[datetime.datetime], str]:
+    """(time, time_basis) of one trackingInfo event. statusDate/statusTime formats are not in Wheel Pros' spec, so a
+    time is only read when it parses; a date alone is a "date" event, and nothing parseable is an unreported time."""
+    day = _parse_wheelpros_event_date(info.get("statusDate"))
+    if day is None:
+        return None, "utc"
+    raw_time = str(info.get("statusTime") or "").strip()
+    for fmt in ("%H:%M:%S", "%H:%M", "%H%M%S"):
+        try:
+            return datetime.datetime.combine(day, datetime.datetime.strptime(raw_time, fmt).time()), "local"
+        except ValueError:
+            continue
+    return datetime.datetime.combine(day, datetime.time(0, 0)), "date"
+
+
+def build_tracked_statuses(
+    response: typing.Dict, fallback_order_number: str
+) -> typing.List[base.DistributorOrderStatus]:
+    """GET /orders/v1/track (realtimeShipmentStatus=True) -> one tracked status per sales order, with a box and events
+    per tracking number. Wheel Pros has no per-line detail and no invoice API, so no lines and no invoices; delivered
+    (statusCode DL or ZC on the box) is the only completion signal. ship_date = the date of the first event that is not
+    an order-processing code (unconfirmed reading of the spec: Wheel Pros gives no dedicated ship date)."""
+    sales_orders = response.get("salesOrders") or []
+    trackings = response.get("trackings") or []
+    if not sales_orders:
+        numbers = [t.get("trackingNumber") for t in trackings if t.get("trackingNumber")]
+        return [
+            base.DistributorOrderStatus(
+                distributor_order_number=fallback_order_number, status_code="OPEN", tracking_numbers=numbers
+            )
+        ]
+    trackings_by_number = {t.get("trackingNumber"): t for t in trackings if t.get("trackingNumber")}
+    statuses: typing.List[base.DistributorOrderStatus] = []
+    for so in sales_orders:
+        so_number = str(so.get("salesOrder") or fallback_order_number)
+        number = (so.get("trackingNumber") or "").strip()
+        infos = list((trackings_by_number.get(number) or {}).get("trackingInfo") or []) if number else []
+        infos.sort(key=lambda e: (e.get("statusDate") or "", e.get("statusTime") or ""))
+        status_code, delivery_status, _ = _summarize_wheelpros_tracking_events(infos)
+        events: typing.List[base.StatusEvent] = []
+        ship_time: typing.Optional[datetime.datetime] = None
+        delivered_at: typing.Optional[datetime.datetime] = None
+        for info in infos:
+            code = str(info.get("statusCode") or "").strip()
+            when, basis = _wheelpros_event_time(info)
+            description = str(info.get("statusDescription") or info.get("description") or "").strip() or None
+            if code in _PRE_SHIPMENT_STATUS_CODES:
+                continue
+            if code == "ZX":
+                kind = src_enums.OrderEventKind.CANCELLED
+            elif _STATUS_CODE_DELIVERY_STATUS.get(code) == "delivered":
+                kind = src_enums.OrderEventKind.PACKAGE_DELIVERED
+                delivered_at = when
+            else:
+                kind = src_enums.OrderEventKind.IN_TRANSIT
+            if ship_time is None and kind != src_enums.OrderEventKind.CANCELLED:
+                ship_time = when
+            events.append(
+                base.StatusEvent(
+                    kind=kind,
+                    occurred_at=when,
+                    time_basis=basis,
+                    detail=description or code or None,
+                    dedup_token="{}:{}".format(number or so_number, code),
+                    tracking_number=number or None,
+                )
+            )
+        if number:
+            events.insert(
+                0,
+                base.StatusEvent(
+                    kind=src_enums.OrderEventKind.PACKAGE_SHIPPED,
+                    occurred_at=ship_time,
+                    time_basis="date" if ship_time and ship_time.time() == datetime.time(0, 0) else "local",
+                    detail="Tracking {}".format(number),
+                    dedup_token=number,
+                    tracking_number=number,
+                ),
+            )
+        carrier = so.get("carrierName") or so.get("carrier")
+        statuses.append(
+            base.DistributorOrderStatus(
+                distributor_order_number=so_number,
+                status_code=status_code or "OPEN",
+                tracking_numbers=[number] if number else [],
+                carrier=carrier,
+                raw_response={"order": so, "tracking": trackings_by_number.get(number)},
+                ship_date=ship_time.date() if ship_time else None,
+                delivery_status=delivery_status or ("in_transit" if number else None),
+                packages=(
+                    [
+                        base.PackageInfo(
+                            tracking_number=number,
+                            carrier_raw=carrier,
+                            ship_date=ship_time.date() if ship_time else None,
+                            delivered_at=delivered_at,
+                            delivery_status="delivered" if delivery_status == "delivered" else "in_transit",
+                        )
+                    ]
+                    if number
+                    else []
+                ),
+                events=events,
+            )
+        )
+    return statuses
+
+
 def _wheelpros_item_number(provider_part: src_models.ProviderPart) -> str:
     """Wheel Pros' real part number/SKU — NOT ProviderPart.provider_external_id, which for Wheel
     Pros is a composite ``"{wp_brand_id}_{part_number}"`` key (see master_parts.
@@ -534,6 +649,42 @@ class WheelProsOrderAdapter(base.DistributorOrderAdapter):
                     )
                 ]
             )
+
+    def get_status_and_invoices(
+        self,
+        purchase_order: src_models.PurchaseOrder,
+        before_call: typing.Optional[typing.Callable[[], None]] = None,
+        invoices_due: typing.Optional[typing.Callable[[typing.List[base.DistributorOrderStatus]], bool]] = None,
+    ) -> base.StatusAndInvoices:
+        """Order tracking: ONE GET /orders/v1/track for the PO (by the first distributor order's number, else the PO
+        reference), every sales order in its answer turned into a tracked status. Wheel Pros has no invoice API, so
+        ``invoices`` stays None."""
+        distributor_orders = list(purchase_order.distributor_orders.all())
+        sales_order_number = distributor_orders[0].distributor_order_number if distributor_orders else None
+        if before_call is not None:
+            before_call()
+        try:
+            if sales_order_number:
+                response = self._client.get_order_tracking(
+                    salesOrderNumber=sales_order_number, realtimeShipmentStatus=True
+                )
+            else:
+                response = self._client.get_order_tracking(
+                    poNumber=base.resolve_po_number(purchase_order), realtimeShipmentStatus=True
+                )
+        except wheelpros_client_exceptions.WheelProsException as e:
+            self._handle_error(e)
+        fallback = sales_order_number or base.resolve_po_number(purchase_order)
+        try:
+            statuses = build_tracked_statuses(response, fallback)
+        except (AttributeError, TypeError, KeyError, IndexError):
+            logger.warning(
+                "{} Unexpected tracking response shape from Wheel Pros. Raw response: {}".format(
+                    _LOG_PREFIX, repr(response)[:2000]
+                )
+            )
+            statuses = [base.DistributorOrderStatus(distributor_order_number=fallback, status_code="OPEN")]
+        return base.StatusAndInvoices(statuses=statuses, invoices=None, calls=1)
 
     def cancel_order(self, purchase_order: src_models.PurchaseOrder) -> bool:
         raise order_exceptions.OrderNotSupportedError(
