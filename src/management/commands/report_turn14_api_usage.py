@@ -16,9 +16,10 @@ question never again has to be answered by an ad-hoc script -- it's the one plac
 before replying to Turn 14.
 """
 import datetime
+import json
 import typing
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.db import connection
 from django.utils import timezone
 
@@ -26,6 +27,9 @@ from src import enums as src_enums
 from src import models as src_models
 from src.integrations import credentials as credentials_helper
 from src.integrations import rate_limit as rate_limit_base
+from src.integrations.clients.turn_14 import rate_limit as turn_14_rate_limit
+
+_REFRESH_TASK_NAME = "refresh_confirmed_purchase_orders"
 
 
 class Command(BaseCommand):
@@ -39,6 +43,15 @@ class Command(BaseCommand):
         parser.add_argument(
             "--since", type=str, default=None,
             help="Look back to this UTC date/datetime instead of --hours, e.g. 2026-10-10 or '2026-10-10 05:00'.",
+        )
+        parser.add_argument(
+            "--max-pct", type=float, default=None,
+            help="Exit 1 when order tracking's own share of the hourly or daily GET limit exceeds this percent "
+            "(read from the refresh-run messages in the window).",
+        )
+        parser.add_argument(
+            "--max-total-pct", type=float, default=None,
+            help="Exit 1 when total GET usage (tracking included) exceeds this percent of the hourly or daily limit.",
         )
 
     def handle(self, *args, **options):
@@ -113,10 +126,15 @@ class Command(BaseCommand):
 
         get_total = sum(v for (m, _), v in by_metric_identity.items() if m == "get")
         quote_total = sum(v for (m, _), v in by_metric_identity.items() if m == "quote")
+        track_total = sum(v for (m, _), v in by_metric_identity.items() if m == "track")
         self.stdout.write("  GET requests (catalog/pricing/inventory/etc, metered 5 000/hour per credential): {}".format(
             get_total
         ))
-        self.stdout.write("  Quote requests (order quotes, metered 2/second per credential): {}\n".format(quote_total))
+        self.stdout.write("  Quote requests (order quotes, metered 2/second per credential): {}".format(quote_total))
+        self.stdout.write(
+            "  Order tracking reads (t14:track share of the GET requests; capped {}/hour and {}/day per credential): "
+            "{}\n".format(turn_14_rate_limit.TRACK_PER_HOUR, turn_14_rate_limit.TRACK_PER_DAY, track_total)
+        )
 
         self.stdout.write("  By company (GET requests):")
         company_totals: typing.Dict[str, int] = {}
@@ -132,3 +150,76 @@ class Command(BaseCommand):
             "\n  Raw bucket rows inspected: {} (each is one hourly/minute/second/day window for "
             "one credential, not one request -- 'count' on the row is the request tally).".format(len(rows))
         )
+
+        breaches = self._order_tracking_share(since, options.get("max_pct"), options.get("max_total_pct"))
+        if breaches:
+            raise CommandError("; ".join(breaches))
+
+    def _order_tracking_share(
+        self, since: datetime.datetime, max_pct: typing.Optional[float], max_total_pct: typing.Optional[float]
+    ) -> typing.List[str]:
+        """Per Turn 14 credential, the peak hour and the day usage of order tracking and of the total, read from the
+        run messages of the refresh job in the window (the bucket table loses purged hours, the messages keep them).
+        Returns the breach descriptions for --max-pct (tracking share) and --max-total-pct (total)."""
+        per_hour = turn_14_rate_limit.GET_PER_HOUR
+        per_day = turn_14_rate_limit.GET_PER_DAY
+        peaks: typing.Dict[str, typing.Dict[str, int]] = {}
+        runs = 0
+        executions = src_models.ScheduledTaskExecution.objects.filter(
+            name=_REFRESH_TASK_NAME, created_at__gte=since, message__isnull=False
+        )
+        for message in executions.values_list("message", flat=True):
+            try:
+                connections = json.loads(message).get("connections") or {}
+            except (ValueError, AttributeError):
+                continue
+            runs += 1
+            for name, summary in connections.items():
+                if not name.startswith(src_enums.BrandProviderKind.TURN_14.name + ":") or not isinstance(summary, dict):
+                    continue
+                peak = peaks.setdefault(name, {"track_hour": 0, "total_hour": 0, "track_day": 0, "total_day": 0})
+                for key, field in (
+                    ("track_hour", "t14_track_hour_used"),
+                    ("total_hour", "t14_get_hour_used"),
+                    ("track_day", "t14_track_day_used"),
+                    ("total_day", "t14_get_day_used"),
+                ):
+                    peak[key] = max(peak[key], int(summary.get(field) or 0))
+
+        self.stdout.write("\n  Order tracking share per credential, from {} refresh run message(s):".format(runs))
+        if not peaks:
+            self.stdout.write("    (no Turn 14 tracking runs in the window)")
+        names = {
+            cp.id: cp.company.name
+            for cp in src_models.CompanyProviders.objects.filter(
+                id__in=[int(n.split(":")[1]) for n in peaks if n.split(":")[1].isdigit()]
+            ).select_related("company")
+        }
+        breaches: typing.List[str] = []
+
+        def pct(used: int, limit: int) -> float:
+            return round(100.0 * used / limit, 1)
+
+        for name, peak in sorted(peaks.items()):
+            cp_id = int(name.split(":")[1]) if name.split(":")[1].isdigit() else None
+            label = "{} ({})".format(names.get(cp_id, "unknown"), name)
+            tracking_hour, total_hour = pct(peak["track_hour"], per_hour), pct(peak["total_hour"], per_hour)
+            tracking_day, total_day = pct(peak["track_day"], per_day), pct(peak["total_day"], per_day)
+            self.stdout.write(
+                "    {}: tracking peak hour {:g}% ({}/{}), total peak hour {:g}% ({}/{}); day: tracking {:g}% "
+                "({}/{}), total {:g}% ({}/{})".format(
+                    label, tracking_hour, peak["track_hour"], per_hour, total_hour, peak["total_hour"], per_hour,
+                    tracking_day, peak["track_day"], per_day, total_day, peak["total_day"], per_day,
+                )
+            )
+            if max_pct is not None and max(tracking_hour, tracking_day) > max_pct:
+                breaches.append(
+                    "{}: order tracking share {:g}% of the hourly / {:g}% of the daily limit exceeds --max-pct {:g}"
+                    .format(label, tracking_hour, tracking_day, max_pct)
+                )
+            if max_total_pct is not None and max(total_hour, total_day) > max_total_pct:
+                breaches.append(
+                    "{}: total usage {:g}% of the hourly / {:g}% of the daily limit exceeds --max-total-pct {:g}"
+                    .format(label, total_hour, total_day, max_total_pct)
+                )
+        return breaches
