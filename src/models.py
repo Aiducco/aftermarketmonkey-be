@@ -4826,6 +4826,23 @@ class OrderPackage(django_db_models.Model):
     distributor_status = django_db_models.CharField(max_length=64, null=True, blank=True)
     distributor_delivered_at = django_db_models.DateTimeField(null=True, blank=True)
 
+    # Live carrier tracking (UPS / FedEx; src.integrations.services.carrier_tracking). All nullable. carrier_status is
+    # label_created | in_transit | out_for_delivery | delivered | exception | not_found. carrier_tracking_raw keeps the
+    # latest trimmed response only (no secrets, no addresses); carrier_raw above is the distributor's own spelling.
+    # carrier_stopped_reason is delivered | expired | not_found.
+    carrier_tracking_provider = django_db_models.CharField(max_length=24, null=True, blank=True)
+    carrier_status = django_db_models.CharField(max_length=24, null=True, blank=True)
+    carrier_status_detail = django_db_models.CharField(max_length=255, null=True, blank=True)
+    carrier_eta = django_db_models.DateField(null=True, blank=True)
+    carrier_delivered_at = django_db_models.DateTimeField(null=True, blank=True)
+    carrier_last_event = django_db_models.JSONField(null=True, blank=True, encoder=DjangoJSONEncoder)
+    carrier_checked_at = django_db_models.DateTimeField(null=True, blank=True)
+    carrier_next_check_at = django_db_models.DateTimeField(null=True, blank=True)
+    carrier_not_found_count = django_db_models.SmallIntegerField(null=True, blank=True)
+    carrier_stopped_at = django_db_models.DateTimeField(null=True, blank=True)
+    carrier_stopped_reason = django_db_models.CharField(max_length=32, null=True, blank=True)
+    carrier_tracking_raw = django_db_models.JSONField(null=True, blank=True, encoder=DjangoJSONEncoder)
+
     created_at = django_db_models.DateTimeField(auto_now_add=True)
     updated_at = django_db_models.DateTimeField(auto_now=True)
 
@@ -4833,6 +4850,11 @@ class OrderPackage(django_db_models.Model):
         db_table = "order_packages"
         indexes = [
             django_db_models.Index(fields=["carrier_code", "tracking_number"], name="order_pkg_carrier_number_idx"),
+            django_db_models.Index(
+                fields=["carrier_next_check_at"],
+                condition=django_db_models.Q(carrier_stopped_at__isnull=True),
+                name="order_pkg_carrier_due_idx",
+            ),
         ]
         constraints = [
             django_db_models.CheckConstraint(

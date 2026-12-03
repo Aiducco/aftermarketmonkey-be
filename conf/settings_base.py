@@ -215,6 +215,22 @@ FRONTEND_BASE_URL = os.environ.get("FRONTEND_BASE_URL", "https://app.aftermarket
 # 2026-12-10T03:00:00). Unset or empty -> no "seen" events at all (fail safe). Parsed by the tracking writer.
 ORDER_TRACKING_SEEN_EVENTS_FROM = os.environ.get("ORDER_TRACKING_SEEN_EVENTS_FROM", "").strip() or None
 
+# Carrier tracking (docs/plans/order-tracking.md, Phase 2). Names only; every value comes from the server env and
+# the defaults are empty, so nothing calls a carrier until the human sets them. poll_carrier_tracking exits at once
+# unless CARRIER_TRACKING_ENABLED is true. The base URLs choose the environment: UPS CIE test (https://wwwcie.ups.com)
+# or production (https://onlinetools.ups.com), host only; FedEx sandbox (https://apis-sandbox.fedex.com) or
+# production (https://apis.fedex.com). An empty base URL, client id or secret leaves that carrier unconfigured.
+CARRIER_TRACKING_ENABLED = os.environ.get("CARRIER_TRACKING_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+UPS_CLIENT_ID = os.environ.get("UPS_CLIENT_ID", "")
+UPS_CLIENT_SECRET = os.environ.get("UPS_CLIENT_SECRET", "")
+UPS_API_BASE_URL = os.environ.get("UPS_API_BASE_URL", "")
+FEDEX_CLIENT_ID = os.environ.get("FEDEX_CLIENT_ID", "")
+FEDEX_CLIENT_SECRET = os.environ.get("FEDEX_CLIENT_SECRET", "")
+FEDEX_API_BASE_URL = os.environ.get("FEDEX_API_BASE_URL", "")
+# Our own daily call caps (the carriers' limits are far higher): 2 000 UPS Track calls, 5 000 FedEx requests a day.
+CARRIER_UPS_DAILY_BUDGET = int(os.environ.get("CARRIER_UPS_DAILY_BUDGET") or 2000)
+CARRIER_FEDEX_DAILY_BUDGET = int(os.environ.get("CARRIER_FEDEX_DAILY_BUDGET") or 5000)
+
 TURN14_BASE_URL = "https://api.turn14.com/v1"
 
 # Base URL for the shared/global Turn 14 client (get_global_client() -- brands, items,
