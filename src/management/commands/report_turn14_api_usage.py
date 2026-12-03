@@ -45,12 +45,16 @@ class Command(BaseCommand):
             help="Look back to this UTC date/datetime instead of --hours, e.g. 2026-10-10 or '2026-10-10 05:00'.",
         )
         parser.add_argument(
-            "--max-pct", type=float, default=None,
+            "--max-pct",
+            type=float,
+            default=None,
             help="Exit 1 when order tracking's own share of the hourly or daily GET limit exceeds this percent "
             "(read from the refresh-run messages in the window).",
         )
         parser.add_argument(
-            "--max-total-pct", type=float, default=None,
+            "--max-total-pct",
+            type=float,
+            default=None,
             help="Exit 1 when total GET usage (tracking included) exceeds this percent of the hourly or daily limit.",
         )
 
@@ -208,18 +212,31 @@ class Command(BaseCommand):
             self.stdout.write(
                 "    {}: tracking peak hour {:g}% ({}/{}), total peak hour {:g}% ({}/{}); day: tracking {:g}% "
                 "({}/{}), total {:g}% ({}/{})".format(
-                    label, tracking_hour, peak["track_hour"], per_hour, total_hour, peak["total_hour"], per_hour,
-                    tracking_day, peak["track_day"], per_day, total_day, peak["total_day"], per_day,
+                    label,
+                    tracking_hour,
+                    peak["track_hour"],
+                    per_hour,
+                    total_hour,
+                    peak["total_hour"],
+                    per_hour,
+                    tracking_day,
+                    peak["track_day"],
+                    per_day,
+                    total_day,
+                    peak["total_day"],
+                    per_day,
                 )
             )
             if max_pct is not None and max(tracking_hour, tracking_day) > max_pct:
                 breaches.append(
-                    "{}: order tracking share {:g}% of the hourly / {:g}% of the daily limit exceeds --max-pct {:g}"
-                    .format(label, tracking_hour, tracking_day, max_pct)
+                    "{}: order tracking share {:g}% of the hourly / {:g}% of the daily limit exceeds --max-pct {:g}".format(
+                        label, tracking_hour, tracking_day, max_pct
+                    )
                 )
             if max_total_pct is not None and max(total_hour, total_day) > max_total_pct:
                 breaches.append(
-                    "{}: total usage {:g}% of the hourly / {:g}% of the daily limit exceeds --max-total-pct {:g}"
-                    .format(label, total_hour, total_day, max_total_pct)
+                    "{}: total usage {:g}% of the hourly / {:g}% of the daily limit exceeds --max-total-pct {:g}".format(
+                        label, total_hour, total_day, max_total_pct
+                    )
                 )
         return breaches

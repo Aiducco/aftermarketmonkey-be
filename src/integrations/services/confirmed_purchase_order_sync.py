@@ -1537,7 +1537,6 @@ class Turn14Run:
     orders_pages: int = 0
     invoice_pages: int = 0
     lookups: int = 0
-    per_po_calls: int = 0
     orders_start: typing.Optional[str] = None
     invoices_start: typing.Optional[str] = None
     invoices_truncated: bool = False
@@ -1550,7 +1549,7 @@ class Turn14Run:
 
     @property
     def calls(self) -> int:
-        return self.orders_pages + self.invoice_pages + self.lookups + self.per_po_calls
+        return self.orders_pages + self.invoice_pages + self.lookups
 
 
 def _t14_reference(pdo: src_models.PurchaseOrderDistributorOrder) -> typing.Optional[str]:

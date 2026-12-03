@@ -56,8 +56,6 @@ _LOG_PREFIX = "[ROUGH-COUNTRY-EDI-APPLY]"
 
 _TWO_PLACES = decimal.Decimal("0.01")
 
-# PO statuses an inbound document is allowed to advance. A PO that a human has cancelled, or
-# that is already fulfilled, is never moved backwards by a late-arriving document.
 _SHIPMENTS_KEY = "shipments"
 _SHIPPED_LINE_STATUSES = {
     src_enums.PurchaseOrderLineItemStatus.PARTIALLY_SHIPPED.value,
@@ -68,6 +66,8 @@ _SHIPPED_ORDER_STATUSES = {
     src_enums.PurchaseOrderDistributorOrderStatus.SHIPPED.value,
 }
 
+# PO statuses an inbound document is allowed to advance. A PO that a human has cancelled, or
+# that is already fulfilled, is never moved backwards by a late-arriving document.
 _ADVANCEABLE_STATUSES = {
     src_enums.PurchaseOrderStatus.QUOTED.value,
     src_enums.PurchaseOrderStatus.SUBMITTING.value,

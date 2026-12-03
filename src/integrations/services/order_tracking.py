@@ -683,7 +683,6 @@ def _pdo_target(
     whole_order: bool,
     po_status: int,
     matcher: _LineMatcher,
-    line_items: typing.Sequence[src_models.PurchaseOrderLineItem],
     capped: bool,
 ) -> _PDO:
     if pdo.delivery_status == "cancelled":
@@ -899,7 +898,7 @@ def _apply_locked(
     # --- writes: distributor orders --------------------------------------------------------------------------------
     for pdo in pdos:
         wanted_pdo = _pdo_target(
-            pdo, whole_order=whole_order, po_status=po.status, matcher=matcher, line_items=line_items, capped=capped
+            pdo, whole_order=whole_order, po_status=po.status, matcher=matcher, capped=capped
         )
         if (
             pdo.status != _PDO.CANCELLED.value
