@@ -708,13 +708,15 @@ def apply_distributor_status(
     invoices: typing.Optional[typing.Sequence[order_base.DistributorInvoice]] = None,
     now: typing.Optional[datetime.datetime] = None,
     provider_kind: typing.Optional[int] = None,
+    record_seen: bool = True,
 ) -> ApplyResult:
     """Apply what a distributor reported for one PO's distributor orders. ``statuses`` holds one
     DistributorOrderStatus per distributor order fetched this check; ``invoices`` the invoices fetched with them (None
     = not fetched, stored invoices still count for fully_invoiced). Idempotent: applying the same data twice changes
-    nothing the second time. Call it after the HTTP calls: it opens its own transaction and locks the PO row."""
+    nothing the second time. Call it after the HTTP calls: it opens its own transaction and locks the PO row.
+    ``record_seen`` False (the backfill) writes reported times only: no "seen" event is ever created."""
     now = now or timezone.now()
-    cutoff = seen_events_cutoff()
+    cutoff = seen_events_cutoff() if record_seen else None
     with transaction.atomic():
         locked = (
             src_models.PurchaseOrder.objects.select_for_update()
@@ -1138,7 +1140,7 @@ def external_fulfillment_state(
 
 
 def apply_external_evidence(
-    row: src_models.ExternalPurchaseOrder, kind: int, now: datetime.datetime
+    row: src_models.ExternalPurchaseOrder, kind: int, now: datetime.datetime, record_seen: bool = True
 ) -> typing.Optional[str]:
     """Derive and store the fulfilment, packages, events and rollup of one external order from its stored evidence
     (tracked plans only; the caller checks the plan). Idempotent: events and packages are keyed. Returns the
@@ -1159,7 +1161,7 @@ def apply_external_evidence(
             distributor_name,
             packages,
             now,
-            seen_events_cutoff(),
+            seen_events_cutoff() if record_seen else None,
             row.tracking_updated_at is not None,
             baseline,
             external=row,
