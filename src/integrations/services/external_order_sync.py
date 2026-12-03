@@ -27,6 +27,7 @@ from src import enums as src_enums
 from src import models as src_models
 from src.api.services import spaces as spaces_services
 from src.integrations.orders import history, history_registry
+from src.integrations.orders import turn_14 as turn_14_orders
 from src.integrations.services import order_tracking
 
 logger = logging.getLogger(__name__)
@@ -432,6 +433,15 @@ def _union_by(
     return merged
 
 
+def _union_raw_invoices(stored: typing.List[typing.Any], incoming: typing.List[typing.Any]) -> typing.List[typing.Any]:
+    """Raw invoice entries of both polls. Turn 14 entries are one per invoice number (the latest copy wins, so a
+    re-listed invoice with a changed amount_due is not counted twice); other entries are unioned as whole documents."""
+    entries = [e for e in list(stored) + list(incoming) if isinstance(e, dict)]
+    if any(isinstance(e.get("attributes"), dict) and e["attributes"].get("invoice_number") for e in entries):
+        return turn_14_orders.dedupe_invoice_entries(entries)
+    return _union_by(stored, incoming, lambda i: json.dumps(i, sort_keys=True))
+
+
 def _number(value: typing.Any) -> float:
     """A stored invoice amount as a number: invoices stored before the Turn 14 reader converted prices hold strings."""
     try:
@@ -547,9 +557,7 @@ def _merge_with_existing(
     if isinstance(old_raw, dict) and isinstance(new_raw, dict):
         raw = {**old_raw, **new_raw}
         if isinstance(old_raw.get("invoices"), list) and isinstance(new_raw.get("invoices"), list):
-            raw["invoices"] = _union_by(
-                old_raw["invoices"], new_raw["invoices"], lambda i: json.dumps(i, sort_keys=True)
-            )
+            raw["invoices"] = _union_raw_invoices(old_raw["invoices"], new_raw["invoices"])
         merged["raw_response"] = raw
     return merged
 
@@ -964,8 +972,11 @@ def sync_external_orders(
             continue
         if not dry_run and company_provider.provider.kind in _RECHECK_KINDS:
             try:
-                # Orders the listing just returned are fresh already: only the others are asked about again.
-                skip = {_normalize_order_number(r.distributor_order_number) for r in results}
+                # Keystone's listing is the same read as its re-check, so orders it just returned are fresh already.
+                # Meyer's listing (SalesCurrent) and Premier's (built from invoices) are not: those are re-checked.
+                skip = set()
+                if company_provider.provider.kind == src_enums.BrandProviderKind.KEYSTONE.value:
+                    skip = {_normalize_order_number(r.distributor_order_number) for r in results}
                 stats["order_rechecks"] += _recheck_external_orders(company_provider, account, reader, now, skip)
             except Exception:
                 logger.exception("{} Re-checks failed for order_account_id={}.".format(_LOG_PREFIX, account.id))

@@ -397,12 +397,27 @@ def _line_key(line: typing.Dict) -> str:
     return str(item_id) if item_id not in (None, "") else str(line.get("part_number") or "")
 
 
+def dedupe_invoice_entries(invoice_entries: typing.Sequence[typing.Dict]) -> typing.List[typing.Dict]:
+    """One entry per invoice number (``attributes.invoice_number``), the latest copy winning, in first-seen order: an
+    invoice listed again with a changed amount is the same shipment, never a second one. Entries without a number are
+    all kept."""
+    by_number: typing.Dict[str, typing.Dict] = {}
+    unnumbered: typing.List[typing.Dict] = []
+    for entry in invoice_entries:
+        number = str((entry.get("attributes") or {}).get("invoice_number") or "").strip()
+        if number:
+            by_number[number] = entry
+        else:
+            unnumbered.append(entry)
+    return list(by_number.values()) + unnumbered
+
+
 def _invoice_shipped_by_key(
     invoice_entries: typing.Sequence[typing.Dict],
 ) -> typing.Dict[str, typing.Tuple[typing.Optional[str], int]]:
     """{line key: (part number, units invoiced)} summed over every invoice entry of the distributor order."""
     shipped: typing.Dict[str, typing.Tuple[typing.Optional[str], int]] = {}
-    for entry in invoice_entries:
+    for entry in dedupe_invoice_entries(invoice_entries):
         for line in (entry.get("attributes") or {}).get("lines") or []:
             key = _line_key(line)
             if not key:
