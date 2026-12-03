@@ -1,5 +1,6 @@
 import json
 import logging
+import uuid
 
 from django.core.cache import cache
 from django.core.management.base import BaseCommand
@@ -11,8 +12,10 @@ logger = logging.getLogger(__name__)
 
 _TASK_NAME = "refresh_confirmed_purchase_orders"
 _LOCK_KEY = "lock:refresh_confirmed_purchase_orders"
-# Longer than a normal run, short enough that a crashed run does not block the next ones for long.
-_LOCK_SECONDS = 900
+# Above the worst run (a full pass over every tracked connection, capped per connection), short enough that a crashed
+# run does not block the next ones for long. The lock holds a token, so a run that outlives it never frees the lock
+# of the run that took over.
+_LOCK_SECONDS = 3600
 
 
 class Command(BaseCommand):
@@ -25,8 +28,9 @@ class Command(BaseCommand):
     )
 
     def handle(self, *args, **options):
+        token = uuid.uuid4().hex
         try:
-            acquired = cache.add(_LOCK_KEY, 1, _LOCK_SECONDS)
+            acquired = cache.add(_LOCK_KEY, token, _LOCK_SECONDS)
         except Exception:
             # The cache itself is down: running unlocked could double the distributor calls, and a missed 5-minute
             # run costs nothing, so skip the run (exit 0).
@@ -49,7 +53,8 @@ class Command(BaseCommand):
             raise
         finally:
             try:
-                cache.delete(_LOCK_KEY)
+                if cache.get(_LOCK_KEY) == token:
+                    cache.delete(_LOCK_KEY)
             except Exception:
                 logger.warning("[CONFIRMED-PO-SYNC] Could not release the run lock.", exc_info=True)
         scheduled_tasks.mark_scheduled_task_completed(execution, json.dumps(result, default=str, sort_keys=True))
