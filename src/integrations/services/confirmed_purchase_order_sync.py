@@ -888,15 +888,6 @@ def _legacy_refresh_purchase_order(po: src_models.PurchaseOrder) -> None:
             )
 
 
-def _is_tracked_turn14_po(po: src_models.PurchaseOrder) -> bool:
-    """A Turn 14 PO of a company whose plan includes order tracking (today's path otherwise)."""
-    if po.company_provider.provider.kind != _K.TURN_14.value:
-        return False
-    if not isinstance(order_registry.get_adapter(po.company_provider), turn_14_adapter.Turn14OrderAdapter):
-        return False
-    return po.company_id in _tracked_company_ids([po.company_id])
-
-
 def refresh_purchase_order_now(po: src_models.PurchaseOrder) -> None:
     """
     Public single-PO entry point for on-demand refreshes -- see the
@@ -905,18 +896,9 @@ def refresh_purchase_order_now(po: src_models.PurchaseOrder) -> None:
     refresh_confirmed_purchase_orders' batch sweep uses, but bypasses _should_check's
     frequent-then-rolling-interval cadence gate entirely, since this is an explicit, user-initiated
     request rather than a scheduled poll -- a user clicking "refresh" should always get a real
-    refresh, not "not due yet".
+    refresh, not "not due yet". Today's path, for companies WITHOUT order tracking (Scout, Tracker); companies with it
+    use refresh_tracked_purchase_order_now.
     """
-    if _is_tracked_turn14_po(po):
-        # Companies with order tracking: Turn 14 goes through the writer (the other distributors follow in BE-7/8).
-        # A failure leaves the PO unmarked, so it stays due for the sweep.
-        try:
-            _refresh_tracked_turn14_po(po)
-        except Exception:
-            logger.exception("{} On-demand Turn14 refresh failed for purchase_order_id={}.".format(_LOG_PREFIX, po.id))
-            return
-        _mark_success(po, timezone.now())
-        return
     _legacy_refresh_purchase_order(po)
     po.distributor_status_checked_at = timezone.now()
     po.save(update_fields=["distributor_status_checked_at", "updated_at"])
@@ -1850,6 +1832,34 @@ def _refresh_tracked_turn14_connection(
             _mark_success(po, now)
             summary["checked"] += 1
     summary["resolved"] += run.resolved
+
+
+def refresh_tracked_purchase_order_now(po: src_models.PurchaseOrder) -> str:
+    """On-demand refresh of one PO of a company with order tracking (the Refresh button), through the same per-PO
+    handlers and writer as the sweep. Returns "refreshed", "rate_limited" or "failed". The PO is marked checked only
+    on success; a spent budget leaves it untouched (still due for the sweep); another error backs it off like a
+    sweep failure."""
+    now = timezone.now()
+    adapter = order_registry.get_adapter(po.company_provider)
+    if isinstance(adapter, turn_14_adapter.Turn14OrderAdapter):
+        handler: typing.Optional[typing.Callable[[], RefreshOutcome]] = lambda: _refresh_tracked_turn14_po(po)
+    else:
+        tracked_handler = _tracked_handler_for(adapter) if adapter is not None else None
+        handler = (lambda: tracked_handler(adapter, po)) if tracked_handler is not None else None
+    if handler is None:
+        logger.info("{} No tracked handler for purchase_order_id={}; nothing to refresh.".format(_LOG_PREFIX, po.id))
+        return "failed"
+    try:
+        handler()
+    except rate_limit.RateBudgetExhausted:
+        logger.warning("{} Budget spent on demand for purchase_order_id={}.".format(_LOG_PREFIX, po.id))
+        return "rate_limited"
+    except Exception:
+        logger.exception("{} On-demand refresh failed for purchase_order_id={}.".format(_LOG_PREFIX, po.id))
+        _mark_failure(po, now)
+        return "failed"
+    _mark_success(po, now)
+    return "refreshed"
 
 
 def refresh_confirmed_purchase_orders() -> typing.Dict[str, typing.Any]:
