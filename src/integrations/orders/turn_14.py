@@ -1013,6 +1013,18 @@ class Turn14OrderAdapter(base.DistributorOrderAdapter):
         except turn14_client_exceptions.Turn14APIBadResponseCodeError as e:
             self._handle_error(e)
 
+    def get_order_detail(self, order_id: str) -> typing.Optional[typing.Dict]:
+        """GET /v1/orders/{order_id}: one order entry (open or closed) by Turn 14's own order id, or None when the
+        response holds no order. For the capped one-time lookups of orders known only from an invoice."""
+        try:
+            response = self._client.get_order(order_id)
+        except turn14_client_exceptions.Turn14APIBadResponseCodeError as e:
+            self._handle_error(e)
+        data = response.get("data") if isinstance(response, dict) else None
+        if isinstance(data, list):
+            data = data[0] if data else None
+        return data if isinstance(data, dict) else None
+
     @property
     def credential_identity(self) -> str:
         """The identity this credential's rate buckets are keyed on (see Turn14OrderApiClient)."""
