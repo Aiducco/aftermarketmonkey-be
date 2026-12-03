@@ -66,6 +66,45 @@ class ExternalOrderResult:
     status_history: typing.List[typing.Dict] = dataclasses.field(default_factory=list)
     # Distributor's own estimate of arrival, where it gives one.
     estimated_delivery_date: typing.Optional[datetime.date] = None
+    # One entry per distributor invoice, in the ExternalInvoice shape (``invoice_entry``). The sync merges them by
+    # invoice number across windows; empty where the reader has no invoice data.
+    invoices: typing.List[typing.Dict] = dataclasses.field(default_factory=list)
+
+
+def _as_float(value: typing.Any) -> typing.Optional[float]:
+    return float(value) if value is not None else None
+
+
+def invoice_entry(
+    invoice_number: str,
+    invoice_date: typing.Optional[datetime.date] = None,
+    total_price: typing.Any = None,
+    freight: typing.Any = None,
+    discount_amount: typing.Any = None,
+    paid_amount: typing.Any = None,
+    amount_due: typing.Any = None,
+    tracking: typing.Optional[typing.List[typing.Dict]] = None,
+    line_items: typing.Optional[typing.List[typing.Dict]] = None,
+    comments: typing.Optional[str] = None,
+) -> typing.Dict:
+    """The stored shape of one invoice of an external order: the ``_serialize_invoice`` keys with ``id`` null.
+    ``tracking`` is [{ship_method, tracking_number}]; ``line_items`` [{part_number, description, quantity, unit_price,
+    total_price, warehouse_code}]."""
+    return {
+        "id": None,
+        "invoice_number": invoice_number,
+        "invoice_date": invoice_date.isoformat() if invoice_date else None,
+        "distributor_order_number": None,
+        "website_order_number": None,
+        "total_price": _as_float(total_price),
+        "freight": _as_float(freight),
+        "discount_amount": _as_float(discount_amount),
+        "paid_amount": _as_float(paid_amount),
+        "amount_due": _as_float(amount_due),
+        "tracking": tracking or [],
+        "line_items": line_items or [],
+        "comments": comments,
+    }
 
 
 class OrderHistoryReader(abc.ABC):

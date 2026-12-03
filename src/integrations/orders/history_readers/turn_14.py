@@ -91,6 +91,45 @@ def _tracking_entries(raw: typing.Any) -> typing.List[typing.Dict]:
     return entries
 
 
+def _invoice_entries(invoices: typing.List[typing.Dict]) -> typing.List[typing.Dict]:
+    """Each raw invoice as a stored ``history.invoice_entry`` (lines keep Turn 14's item_id-less part_number)."""
+    entries = []
+    for invoice in invoices:
+        attrs = invoice.get("attributes") or {}
+        number = str(attrs.get("invoice_number") or "").strip()
+        if not number:
+            continue
+        entries.append(
+            history.invoice_entry(
+                invoice_number=number,
+                invoice_date=_parse_turn14_date(attrs.get("date")),
+                total_price=_to_decimal(attrs.get("total_price")),
+                freight=_to_decimal(attrs.get("freight")),
+                discount_amount=_to_decimal(attrs.get("discount_amount")),
+                paid_amount=_to_decimal(attrs.get("paid_amount")),
+                amount_due=_to_decimal(attrs.get("amount_due")),
+                tracking=[
+                    {"ship_method": t.get("ship_method") or None, "tracking_number": t.get("tracking_number")}
+                    for t in (attrs.get("tracking") or [])
+                    if (t or {}).get("tracking_number")
+                ],
+                line_items=[
+                    {
+                        "part_number": line.get("part_number"),
+                        "description": line.get("part_description"),
+                        "quantity": line.get("quantity"),
+                        "unit_price": line.get("unit_price"),
+                        "total_price": line.get("total_price"),
+                        "warehouse_code": line.get("location_id"),
+                    }
+                    for line in (attrs.get("lines") or [])
+                ],
+                comments=attrs.get("comments"),
+            )
+        )
+    return entries
+
+
 def _build_from_invoices(
     website_order_number: str, invoices: typing.List[typing.Dict], warehouse_names: typing.Dict[str, str]
 ) -> history.ExternalOrderResult:
@@ -151,6 +190,7 @@ def _build_from_invoices(
         tracking=tracking,
         ship_method_code=ship_method,
         ship_method=ship_method,
+        invoices=_invoice_entries(invoices),
     )
 
 

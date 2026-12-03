@@ -15,6 +15,8 @@ Safe to run repeatedly: ``ExternalPurchaseOrder``'s
 2nd/3rd run -- see ``_apply_results``.
 """
 import datetime
+import decimal
+import json
 import logging
 import typing
 
@@ -376,6 +378,159 @@ def _result_to_defaults(
     }
 
 
+# Fields where a later result that has nothing for them (a plain listing of an already enriched order) keeps the stored
+# value; a non-null new value wins.
+_KEEP_WHEN_MISSING = (
+    "customer_po_number",
+    "order_date",
+    "ship_to_name",
+    "ship_to_address1",
+    "ship_to_address2",
+    "ship_to_city",
+    "ship_to_state",
+    "ship_to_postal_code",
+    "ship_to_country",
+    "ship_to_phone",
+    "ship_method_code",
+    "ship_method",
+    "estimated_delivery_date",
+)
+_MONEY_FIELDS = ("subtotal", "freight", "total")
+# The distributor's own status words ranked so a later, plainer listing cannot downgrade them (Delivered stays).
+# A status outside this table is taken as reported.
+_STATUS_RANK = {"open": 1, "invoiced": 2, "closed": 2, "delivered": 3, "cancelled": 4, "canceled": 4}
+
+
+def _merge_invoices(
+    stored: typing.Optional[typing.List[typing.Dict]], incoming: typing.List[typing.Dict]
+) -> typing.List[typing.Dict]:
+    """Union by invoice number, stored order first; a re-fetched invoice replaces its entry field by field, keeping a
+    stored value where the new one has none."""
+    merged: typing.Dict[str, typing.Dict] = {}
+    for entry in list(stored or []) + list(incoming or []):
+        number = str(entry.get("invoice_number") or "").strip()
+        if not number:
+            continue
+        previous = merged.get(number, {})
+        merged[number] = {**previous, **{k: v for k, v in entry.items() if v not in (None, [])}}
+    return list(merged.values())
+
+
+def _union_by(
+    stored: typing.Optional[typing.List[typing.Any]], incoming: typing.List[typing.Any], key: typing.Callable
+) -> typing.List[typing.Any]:
+    seen = set()
+    merged = []
+    for item in list(stored or []) + list(incoming or []):
+        k = key(item)
+        if k in seen:
+            continue
+        seen.add(k)
+        merged.append(item)
+    return merged
+
+
+def _lines_from_invoices(
+    invoices: typing.List[typing.Dict], warehouse_names: typing.Dict[typing.Any, typing.Any]
+) -> typing.List[typing.Dict]:
+    """One line per (part, warehouse), quantities and amounts summed across every invoice."""
+    lines: typing.Dict[typing.Tuple, typing.Dict] = {}
+    for invoice in invoices:
+        for line in invoice.get("line_items") or []:
+            key = (line.get("part_number"), line.get("warehouse_code"))
+            row = lines.get(key)
+            if row is None:
+                row = lines[key] = {
+                    "part_number": line.get("part_number"),
+                    "description": line.get("description"),
+                    "quantity": 0,
+                    "unit_price": line.get("unit_price"),
+                    "line_total": 0,
+                    "warehouse_code": line.get("warehouse_code"),
+                    "warehouse_name": warehouse_names.get(line.get("warehouse_code")),
+                }
+            row["quantity"] += line.get("quantity") or 0
+            row["line_total"] = round(row["line_total"] + (line.get("total_price") or 0), 2)
+            row["description"] = row["description"] or line.get("description")
+    return list(lines.values())
+
+
+def _merge_with_existing(
+    existing: src_models.ExternalPurchaseOrder,
+    defaults: typing.Dict,
+    result: history.ExternalOrderResult,
+    is_meyer: bool,
+) -> typing.Dict:
+    """What an update of an already stored order writes (AC-5). The plain listing of an order never carries what the
+    one-time enrichment, an earlier window or an earlier result added, so nothing here is replaced by a missing value:
+
+    - scalars keep the stored value when the new one is null; the status never goes down (``_STATUS_RANK``);
+    - tracking, status history, invoice numbers and ``invoices`` are unions (invoices by invoice number);
+    - lines and money of an order built from invoices are rebuilt from every merged invoice when the stored ones hold
+      an invoice the current window lacks; other lines are kept when the new set is empty or has no prices;
+    - Meyer keeps its enriched money (its listing total is only the sum of its lines);
+    - ``raw_response`` keeps the stored keys the new one lacks (``sales_order_detail``, ``order``).
+    """
+    merged = dict(defaults)
+    for name in _KEEP_WHEN_MISSING:
+        if merged.get(name) is None:
+            merged[name] = getattr(existing, name)
+
+    stored_rank = _STATUS_RANK.get((existing.distributor_status or "").strip().lower())
+    new_rank = _STATUS_RANK.get((merged.get("distributor_status") or "").strip().lower())
+    if merged.get("distributor_status") is None or (stored_rank and new_rank and new_rank < stored_rank):
+        merged["distributor_status"] = existing.distributor_status
+
+    keep_money = is_meyer and bool(existing.distributor_invoice_numbers) and not result.distributor_invoice_numbers
+    for name in _MONEY_FIELDS:
+        if merged.get(name) is None or keep_money:
+            stored_value = getattr(existing, name)
+            if stored_value is not None:
+                merged[name] = stored_value
+
+    merged_invoices = _merge_invoices(existing.invoices, result.invoices)
+    result_numbers = {e["invoice_number"] for e in result.invoices}
+    stored_only = [e for e in merged_invoices if e["invoice_number"] not in result_numbers]
+    if stored_only and any(e.get("line_items") for e in result.invoices):
+        names = {li.get("warehouse_code"): li.get("warehouse_name") for li in (existing.line_items or [])}
+        names.update({li.get("warehouse_code"): li.get("warehouse_name") for li in (result.line_items or [])})
+        merged["line_items"] = _lines_from_invoices(merged_invoices, names)
+        line_totals = [li["line_total"] for li in merged["line_items"]]
+        merged["subtotal"] = decimal.Decimal(str(round(sum(line_totals), 2))) if line_totals else None
+        merged["freight"] = decimal.Decimal(str(round(sum(e.get("freight") or 0 for e in merged_invoices), 2))) or None
+        merged["total"] = decimal.Decimal(str(round(sum(e.get("total_price") or 0 for e in merged_invoices), 2)))
+    else:
+        new_lines = merged.get("line_items") or []
+        stored_lines = existing.line_items or []
+        no_prices = not any(li.get("unit_price") is not None for li in new_lines)
+        if not new_lines or (no_prices and any(li.get("unit_price") is not None for li in stored_lines)):
+            merged["line_items"] = stored_lines
+    merged["invoices"] = merged_invoices or existing.invoices
+
+    merged["tracking"] = _union_by(existing.tracking, merged.get("tracking") or [], lambda t: t.get("tracking_number"))
+    merged["status_history"] = sorted(
+        _union_by(
+            existing.status_history,
+            merged.get("status_history") or [],
+            lambda h: (h.get("status"), h.get("occurred_at")),
+        ),
+        key=lambda h: str(h.get("occurred_at") or ""),
+    )
+    numbers = list(existing.distributor_invoice_numbers or []) + list(merged.get("distributor_invoice_numbers") or [])
+    numbers += [e["invoice_number"] for e in merged_invoices]
+    merged["distributor_invoice_numbers"] = _union_by(None, numbers, lambda n: n)
+
+    old_raw, new_raw = existing.raw_response, merged.get("raw_response")
+    if isinstance(old_raw, dict) and isinstance(new_raw, dict):
+        raw = {**old_raw, **new_raw}
+        if isinstance(old_raw.get("invoices"), list) and isinstance(new_raw.get("invoices"), list):
+            raw["invoices"] = _union_by(
+                old_raw["invoices"], new_raw["invoices"], lambda i: json.dumps(i, sort_keys=True)
+            )
+        merged["raw_response"] = raw
+    return merged
+
+
 def _apply_results(
     company_provider: src_models.CompanyProviders,
     account: src_models.CompanyProviderOrderAccount,
@@ -475,6 +630,9 @@ def _apply_results(
         # the same order history, so keying on the account stored every one of its orders twice.
         # The account that found it is still recorded, as a plain attribute.
         defaults["order_account"] = account
+        defaults["invoices"] = result.invoices or None
+        if existing is not None:
+            defaults = _merge_with_existing(existing, defaults, result, is_meyer)
         row, created = src_models.ExternalPurchaseOrder.objects.update_or_create(
             company_provider=company_provider,
             distributor_order_number=normalized_number,

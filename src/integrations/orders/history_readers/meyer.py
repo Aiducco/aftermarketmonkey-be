@@ -378,6 +378,17 @@ class MeyerOrderHistoryReader(history.OrderHistoryReader):
         freight = _to_decimal(invoice.get("Freight"))
         total = _to_decimal(invoice.get("Total"))
         result.distributor_invoice_numbers = invoice_numbers
+        # Meyer's GET /Invoice gives header amounts only (no lines), so the stored entries carry no line_items.
+        result.invoices = [
+            history.invoice_entry(
+                invoice_number=str(entry.get("InvoiceNumber") or "").strip(),
+                total_price=_to_decimal(entry.get("Total")),
+                freight=_to_decimal(entry.get("Freight")),
+                discount_amount=_to_decimal(entry.get("TradeDiscount")),
+            )
+            for entry in invoices
+            if str(entry.get("InvoiceNumber") or "").strip()
+        ]
         if freight is not None:
             result.freight = freight
         # Meyer's own Total already includes freight, tax and any trade discount, so it replaces

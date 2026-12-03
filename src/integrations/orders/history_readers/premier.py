@@ -100,6 +100,50 @@ def _ship_to_from_address(address: typing.Optional[typing.Dict]) -> typing.Optio
     return ship_to if any(value for value in ship_to.values()) else None
 
 
+def _invoice_entries(invoices: typing.List[typing.Dict]) -> typing.List[typing.Dict]:
+    """Each raw invoice as a stored ``history.invoice_entry`` (a credit memo keeps its negative amounts)."""
+    entries = []
+    for invoice in invoices:
+        header = invoice.get("header") or {}
+        number = _invoice_number(header.get("invoiceNumber"))
+        if not number:
+            continue
+        line_items = []
+        tracking = []
+        for line in invoice.get("lines") or []:
+            item = line.get("item") or {}
+            descriptions_raw = item.get("descriptions") or []
+            descriptions = descriptions_raw[0] if isinstance(descriptions_raw, list) and descriptions_raw else {}
+            if not isinstance(descriptions, dict):
+                descriptions = {}
+            line_items.append(
+                {
+                    "part_number": item.get("itemNumber"),
+                    "description": descriptions.get("shortDescription") or descriptions.get("longDescription"),
+                    "quantity": _parse_quantity(line.get("quantityShipped")),
+                    "unit_price": _to_float(line.get("unitPrice")),
+                    "total_price": _to_float(line.get("total")),
+                    "warehouse_code": line.get("warehouseCode"),
+                }
+            )
+            tracking_number = (line.get("trackingNumber") or "").strip()
+            if tracking_number and not any(t["tracking_number"] == tracking_number for t in tracking):
+                tracking.append({"ship_method": line.get("shipMethod") or None, "tracking_number": tracking_number})
+        entries.append(
+            history.invoice_entry(
+                invoice_number=number,
+                invoice_date=_parse_transaction_date(header.get("transactionDate")),
+                total_price=_to_decimal(header.get("transactionAmount")),
+                freight=_to_decimal(header.get("shipAmount")),
+                discount_amount=_to_decimal(header.get("discountAmount")),
+                amount_due=_to_decimal(header.get("balance")),
+                tracking=tracking,
+                line_items=line_items,
+            )
+        )
+    return entries
+
+
 def _build_from_invoices(sales_order_number: str, invoices: typing.List[typing.Dict]) -> history.ExternalOrderResult:
     """One discovered order built from every invoice Premier raised against that sales order.
 
@@ -180,6 +224,7 @@ def _build_from_invoices(sales_order_number: str, invoices: typing.List[typing.D
         tracking=tracking,
         ship_method_code=ship_method,
         ship_method=ship_method,
+        invoices=_invoice_entries(invoices),
     )
 
 
