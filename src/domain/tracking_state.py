@@ -238,7 +238,8 @@ def tracking_rollup(
 ) -> TrackingRollup:
     """Delivery rollup of one order. Precedence: cancelled order, not yet confirmed, or every line cancelled -> None;
     any exception -> exception; any out for delivery -> out_for_delivery; any box still on its way -> in_transit; any
-    shipped box nobody reports on -> delivery_not_tracked; open quantity remaining -> awaiting_shipment;
+    shipped box nobody reports on -> delivery_not_tracked; fully shipped with no box at all (shipped by invoice, nothing
+    will ever report delivery) -> delivery_not_tracked; open quantity remaining -> awaiting_shipment;
     fulfilment shipped and every box delivered -> delivered; else awaiting_shipment. So a partly delivered order with
     a backorder is awaiting_shipment plus has_backorder, never delivered.
 
@@ -271,6 +272,8 @@ def tracking_rollup(
     elif any(s in _LIVE_BOX_STATES for s in boxes):
         state = STATE_IN_TRANSIT
     elif PACKAGE_DELIVERY_NOT_TRACKED in boxes:
+        state = STATE_DELIVERY_NOT_TRACKED
+    elif fulfilment == FULFILMENT_SHIPPED and not boxes:
         state = STATE_DELIVERY_NOT_TRACKED
     elif any(_line_has_open_quantity(line) for line in live_lines):
         state = STATE_AWAITING_SHIPMENT
