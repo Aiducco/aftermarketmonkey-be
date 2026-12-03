@@ -124,14 +124,18 @@ signal available, so distributor_order_status is derived from that instead: CLOS
 order's delivery_status is a terminal one ("delivered" or "cancelled"), OPEN while any is still
 missing/"in_transit".
 """
+import dataclasses
 import datetime
 import logging
+import time
 import typing
 
+from django.db.models import Q
 from django.utils import timezone
 
 from src import enums as src_enums
 from src import models as src_models
+from src.integrations import rate_limit
 from src.integrations.orders import exceptions as order_exceptions
 from src.integrations.orders import keystone as keystone_adapter
 from src.integrations.orders import meyer as meyer_adapter
@@ -139,6 +143,7 @@ from src.integrations.orders import premier as premier_adapter
 from src.integrations.orders import registry as order_registry
 from src.integrations.orders import turn_14 as turn_14_adapter
 from src.integrations.orders import wheelpros as wheelpros_adapter
+from src.integrations.services import order_tracking
 
 logger = logging.getLogger(__name__)
 _LOG_PREFIX = "[CONFIRMED-PO-SYNC]"
@@ -452,7 +457,7 @@ def _fetch_all_pages(
         page += 1
 
 
-def _refresh_turn14_orders_for_company(
+def _legacy_refresh_turn14_orders_for_company(
     company_provider: src_models.CompanyProviders,
     pos: typing.List[src_models.PurchaseOrder],
     now: datetime.datetime,
@@ -849,7 +854,7 @@ _REFRESH_HANDLERS = {
 }
 
 
-def _refresh_purchase_order(po: src_models.PurchaseOrder) -> None:
+def _legacy_refresh_purchase_order(po: src_models.PurchaseOrder) -> None:
     adapter = order_registry.get_adapter(po.company_provider)
     if adapter is None:
         logger.info(
@@ -887,20 +892,21 @@ def refresh_purchase_order_now(po: src_models.PurchaseOrder) -> None:
     request rather than a scheduled poll -- a user clicking "refresh" should always get a real
     refresh, not "not due yet".
     """
-    _refresh_purchase_order(po)
+    _legacy_refresh_purchase_order(po)
     po.distributor_status_checked_at = timezone.now()
     po.save(update_fields=["distributor_status_checked_at", "updated_at"])
 
 
-def refresh_confirmed_purchase_orders() -> typing.Dict[str, int]:
-    now = timezone.now()
+def _legacy_refresh_confirmed_purchase_orders(
+    qs: typing.Iterable[src_models.PurchaseOrder], now: datetime.datetime
+) -> typing.Dict[str, int]:
+    """Today's sweep, unchanged, for companies WITHOUT order tracking (Scout, Tracker): CONFIRMED POs only, today's
+    handlers, no writer, no events, no packages. The only differences from the code before order tracking: it
+    receives the (already filtered) POs, and every connection runs inside its own try (see below) so one bad
+    connection, e.g. a spent Turn 14 budget, cannot abort the rest of the run."""
     checked = 0
     skipped = 0
-    qs = (
-        src_models.PurchaseOrder.objects.filter(status=src_enums.PurchaseOrderStatus.CONFIRMED.value)
-        .select_related("company_provider__provider", "company_provider__company")
-        .prefetch_related("distributor_orders")
-    )
+    failed_connections = []
 
     # Turn14 POs are pulled out and grouped by company so _refresh_turn14_orders_for_company can
     # do one bulk GET /v1/orders fetch per company instead of _refresh_purchase_order's one
@@ -922,18 +928,344 @@ def refresh_confirmed_purchase_orders() -> typing.Dict[str, int]:
         else:
             other_pos.append(po)
 
+    other_by_connection: typing.Dict[int, typing.List[src_models.PurchaseOrder]] = {}
     for po in other_pos:
-        _refresh_purchase_order(po)
-        po.distributor_status_checked_at = now
-        po.save(update_fields=["distributor_status_checked_at", "updated_at"])
-        checked += 1
+        other_by_connection.setdefault(po.company_provider_id, []).append(po)
+
+    for company_provider_id, pos in other_by_connection.items():
+        try:
+            for po in pos:
+                _legacy_refresh_purchase_order(po)
+                po.distributor_status_checked_at = now
+                po.save(update_fields=["distributor_status_checked_at", "updated_at"])
+                checked += 1
+        except Exception:
+            # Includes RateBudgetExhausted. The POs of this connection not reached stay unmarked, so they are
+            # due again next run; the other connections carry on.
+            logger.exception(
+                "{} Legacy refresh failed for company_provider_id={}.".format(_LOG_PREFIX, company_provider_id)
+            )
+            failed_connections.append(company_provider_id)
 
     for company_provider_id, pos in turn14_pos_by_company.items():
-        _refresh_turn14_orders_for_company(turn14_company_providers[company_provider_id], pos, now)
+        try:
+            _legacy_refresh_turn14_orders_for_company(turn14_company_providers[company_provider_id], pos, now)
+        except Exception:
+            logger.exception(
+                "{} Legacy Turn14 refresh failed for company_provider_id={}.".format(_LOG_PREFIX, company_provider_id)
+            )
+            failed_connections.append(company_provider_id)
+            continue
         for po in pos:
             po.distributor_status_checked_at = now
             po.save(update_fields=["distributor_status_checked_at", "updated_at"])
             checked += 1
 
     logger.info("{} Checked {} PO(s), skipped {} (not due yet).".format(_LOG_PREFIX, checked, skipped))
-    return {"checked": checked, "skipped": skipped}
+    return {"checked": checked, "skipped": skipped, "failed_connections": failed_connections}
+
+
+# ---------------------------------------------------------------------------
+# Order tracking path (companies whose plan includes order_tracking: Hunter, Pack, Hunter trial)
+# ---------------------------------------------------------------------------
+#
+# One sweep, two paths. Companies WITHOUT the feature keep today's code (_legacy_* above). Tracked companies get:
+#   - selection of every unresolved app-placed (api channel) PO that can still change, not only CONFIRMED ones;
+#   - one handler call per PO that fetches each distributor order once and hands the result to the writer
+#     (order_tracking.apply_distributor_status);
+#   - per-connection hourly caps, stop-on-exhausted, failure backoff, and resolution (stop asking).
+# See docs/plans/order-tracking.md, "Refresh job (Phase 1)".
+
+_TRACKED_STATUSES = [
+    src_enums.PurchaseOrderStatus.SUBMITTED.value,
+    src_enums.PurchaseOrderStatus.CONFIRMED.value,
+    src_enums.PurchaseOrderStatus.PARTIALLY_FULFILLED.value,
+    src_enums.PurchaseOrderStatus.FULFILLED.value,
+]
+
+# A failing PO is retried after 15 min, then 1 h, then every 4 h.
+_FAILURE_BACKOFF = [datetime.timedelta(minutes=15), datetime.timedelta(hours=1), datetime.timedelta(hours=4)]
+
+_K = src_enums.BrandProviderKind
+# Hard hour cap per connection (identity = company_provider id) and how many of those calls one check costs.
+# Turn 14 is not here: it is bulk per credential and gets its own track buckets (clients/turn_14/rate_limit.py).
+_CONNECTION_HOUR_CAPS: typing.Dict[int, typing.Tuple[str, int, int]] = {
+    _K.KEYSTONE.value: ("keystone", 60, 1),
+    _K.MEYER.value: ("meyer", 120, 2),
+    _K.PREMIER_PERFORMANCE.value: ("premier", 90, 1),
+    _K.WHEELPROS.value: ("wheelpros", 60, 1),
+    _K.ATD.value: ("atd", 60, 1),
+    _K.ALLPRO_DISTRIBUTING.value: ("allpro", 60, 1),
+    _K.MOTOR_STATE_DISTRIBUTING.value: ("motorstate", 60, 1),
+    _K.NTW.value: ("ntw", 60, 1),
+}
+
+
+@dataclasses.dataclass
+class RefreshOutcome:
+    """What one per-PO handler did. ``calls`` is how many distributor API calls it made (for the run summary);
+    ``apply_result`` is the writer's result when the handler wrote through it."""
+
+    calls: int = 0
+    apply_result: typing.Optional[order_tracking.ApplyResult] = None
+    detail: typing.Optional[str] = None
+
+
+TrackedHandler = typing.Callable[[typing.Any, src_models.PurchaseOrder], RefreshOutcome]
+
+
+def _compat_handler(adapter: typing.Any, po: src_models.PurchaseOrder) -> RefreshOutcome:
+    """Interim per-PO handler: today's per-distributor-order handler, once per distributor order, but without
+    swallowing errors (so failures count and a spent budget stops the connection). Replaced, distributor by
+    distributor, by handlers that fetch once and write through order_tracking (BE-6b, BE-7, BE-8)."""
+    handler = _REFRESH_HANDLERS[type(adapter)]
+    pdos = list(po.distributor_orders.all())
+    for pdo in pdos:
+        handler(adapter, po, pdo)
+    return RefreshOutcome(calls=len(pdos))
+
+
+# Adapter class -> tracked per-PO handler. An adapter in _REFRESH_HANDLERS with no entry here uses _compat_handler;
+# an adapter in neither is skipped with a log line, as before.
+_TRACKED_HANDLERS: typing.Dict[type, TrackedHandler] = {}
+
+# Turn 14 is bulk per credential: (company_provider, pos, now) -> None. Replaced by BE-6b.
+_TRACKED_TURN14_BULK: typing.Callable[..., None] = _legacy_refresh_turn14_orders_for_company
+
+
+def _tracked_handler_for(adapter: typing.Any) -> typing.Optional[TrackedHandler]:
+    handler = _TRACKED_HANDLERS.get(type(adapter))
+    if handler is not None:
+        return handler
+    return _compat_handler if type(adapter) in _REFRESH_HANDLERS else None
+
+
+def _tracked_company_ids(company_ids: typing.Iterable[int]) -> typing.Set[int]:
+    # Imported lazily: keeps the API layer out of this module's import time.
+    from src.api.services import billing
+
+    return {company_id for company_id in company_ids if billing.has_order_tracking(company_id)}
+
+
+def _is_api_channel(po: src_models.PurchaseOrder) -> bool:
+    from src.api.services import purchase_orders as purchase_orders_service
+
+    return purchase_orders_service._po_fulfillment_channel(po) == "api"
+
+
+def _select_tracked_pos(
+    tracked_company_ids: typing.Set[int], now: datetime.datetime
+) -> typing.Tuple[typing.List[src_models.PurchaseOrder], int]:
+    """(due POs in processing order, number not due yet). Unresolved app-placed POs of tracked companies, with a
+    distributor order, submitted within TRACKING_MAX_AGE_DAYS, not backing off. Never-checked and fresh (< 1 h) POs
+    first, then oldest distributor_status_checked_at first."""
+    oldest = now - datetime.timedelta(days=order_tracking.TRACKING_MAX_AGE_DAYS)
+    qs = (
+        src_models.PurchaseOrder.objects.filter(
+            company_id__in=tracked_company_ids,
+            status__in=_TRACKED_STATUSES,
+            tracking_resolved_at__isnull=True,
+            submitted_at__gte=oldest,
+            distributor_orders__isnull=False,
+        )
+        .filter(Q(tracking_next_check_at__isnull=True) | Q(tracking_next_check_at__lte=now))
+        .select_related("company_provider__provider", "company_provider__company", "order_account")
+        .prefetch_related("distributor_orders")
+        .distinct()
+    )
+    due: typing.List[src_models.PurchaseOrder] = []
+    skipped = 0
+    for po in qs:
+        if not _is_api_channel(po):
+            continue
+        is_turn14 = po.company_provider.provider.kind == _K.TURN_14.value
+        if _should_check_turn14(po, now) if is_turn14 else _should_check(po, now):
+            due.append(po)
+        else:
+            skipped += 1
+
+    def _priority(po: src_models.PurchaseOrder) -> typing.Tuple[int, datetime.datetime]:
+        fresh = bool(po.submitted_at and (now - po.submitted_at) <= _FREQUENT_CHECK_WINDOW)
+        never = po.distributor_status_checked_at is None
+        return (0 if (fresh or never) else 1, po.distributor_status_checked_at or datetime.datetime.min)
+
+    due.sort(key=_priority)
+    return due, skipped
+
+
+def _mark_success(po: src_models.PurchaseOrder, now: datetime.datetime) -> None:
+    src_models.PurchaseOrder.objects.filter(pk=po.pk).update(
+        distributor_status_checked_at=now, tracking_failure_count=0, tracking_next_check_at=None, updated_at=now
+    )
+
+
+def _mark_failure(po: src_models.PurchaseOrder, now: datetime.datetime) -> None:
+    count = (po.tracking_failure_count or 0) + 1
+    backoff = _FAILURE_BACKOFF[min(count, len(_FAILURE_BACKOFF)) - 1]
+    src_models.PurchaseOrder.objects.filter(pk=po.pk).update(
+        tracking_failure_count=count, tracking_next_check_at=now + backoff, updated_at=now
+    )
+
+
+def _connection_summary() -> typing.Dict[str, typing.Any]:
+    return {"checked": 0, "failed": 0, "rate_limited": False, "calls": 0, "resolved": 0, "skipped_unsupported": 0}
+
+
+def _bucket_used(scope: str, identity: str, period_seconds: int) -> int:
+    """Read-only count of the current window of a rate bucket (0 when absent or unreadable)."""
+    try:
+        key = rate_limit._window(rate_limit.Bucket(scope, identity, 0, period_seconds), time.time())[0]
+        row = src_models.ApiRateBucket.objects.filter(bucket_key=key).values_list("count", flat=True).first()
+        return int(row or 0)
+    except Exception:
+        return 0
+
+
+def _turn14_usage(adapter: typing.Any) -> typing.Dict[str, int]:
+    """Tracking and total Turn 14 usage of this credential, read once at the end of a run for the run summary
+    (report_turn14_api_usage reads them back from ScheduledTaskExecution.message)."""
+    identity_source = getattr(getattr(adapter, "_client", None), "_identity", None)
+    if not identity_source:
+        return {}
+    identity = rate_limit.identity_for(identity_source)
+    return {
+        "t14_track_hour_used": _bucket_used("t14:track:hour", identity, 3600),
+        "t14_track_day_used": _bucket_used("t14:track:day", identity, 86400),
+        "t14_get_hour_used": _bucket_used("t14:get:hour", identity, 3600),
+        "t14_get_day_used": _bucket_used("t14:get:day", identity, 86400),
+    }
+
+
+def _refresh_tracked_connection(
+    company_provider: src_models.CompanyProviders,
+    pos: typing.List[src_models.PurchaseOrder],
+    now: datetime.datetime,
+    summary: typing.Dict[str, typing.Any],
+) -> None:
+    """Per-PO handlers for one non-Turn14 connection. A spent budget stops THIS connection (its remaining POs stay
+    due and are not marked checked); any other error marks that PO failed and moves to the next."""
+    kind = company_provider.provider.kind
+    adapter = order_registry.get_adapter(company_provider)
+    handler = _tracked_handler_for(adapter) if adapter is not None else None
+    if handler is None:
+        for po in pos:
+            logger.info(
+                "{} No tracked handler for {} (purchase_order_id={}); skipping.".format(
+                    _LOG_PREFIX, company_provider.provider.kind_name, po.id
+                )
+            )
+            _mark_success(po, now)
+            summary["skipped_unsupported"] += 1
+        return
+    cap = _CONNECTION_HOUR_CAPS.get(kind)
+    bucket = rate_limit.Bucket("orders:{}:hour".format(cap[0]), str(company_provider.id), cap[1], 3600) if cap else None
+    for po in pos:
+        try:
+            if bucket is not None:
+                for _ in range(cap[2]):
+                    rate_limit.acquire([bucket], meter_key="orders:{}".format(cap[0]))
+            outcome = handler(adapter, po)
+        except rate_limit.RateBudgetExhausted:
+            logger.warning(
+                "{} Budget spent for company_provider_id={}; stopping this connection.".format(
+                    _LOG_PREFIX, company_provider.id
+                )
+            )
+            summary["rate_limited"] = True
+            return
+        except Exception:
+            logger.exception("{} Refresh failed for purchase_order_id={}.".format(_LOG_PREFIX, po.id))
+            _mark_failure(po, now)
+            summary["failed"] += 1
+            continue
+        _mark_success(po, now)
+        summary["checked"] += 1
+        summary["calls"] += outcome.calls
+        if outcome.apply_result is not None and outcome.apply_result.resolved:
+            summary["resolved"] += 1
+
+
+def _refresh_tracked_turn14_connection(
+    company_provider: src_models.CompanyProviders,
+    pos: typing.List[src_models.PurchaseOrder],
+    now: datetime.datetime,
+    summary: typing.Dict[str, typing.Any],
+) -> None:
+    try:
+        _TRACKED_TURN14_BULK(company_provider, pos, now)
+    except rate_limit.RateBudgetExhausted:
+        logger.warning("{} Turn14 budget spent for company_provider_id={}.".format(_LOG_PREFIX, company_provider.id))
+        summary["rate_limited"] = True
+        return
+    except Exception:
+        logger.exception(
+            "{} Turn14 refresh failed for company_provider_id={}.".format(_LOG_PREFIX, company_provider.id)
+        )
+        for po in pos:
+            _mark_failure(po, now)
+        summary["failed"] += len(pos)
+        return
+    for po in pos:
+        _mark_success(po, now)
+    summary["checked"] += len(pos)
+    adapter = order_registry.get_adapter(company_provider)
+    if adapter is not None:
+        summary.update(_turn14_usage(adapter))
+
+
+def refresh_confirmed_purchase_orders() -> typing.Dict[str, typing.Any]:
+    """The 5-minute sweep. Tracked companies (plan includes order_tracking) go through the order tracking path, the
+    rest through today's legacy sweep. Each connection is isolated: one failing or rate-limited connection never
+    aborts the run. Returns counts and a per-connection summary (stored as the ScheduledTaskExecution message)."""
+    now = timezone.now()
+    company_ids = set(
+        src_models.PurchaseOrder.objects.filter(status__in=_TRACKED_STATUSES)
+        .values_list("company_id", flat=True)
+        .distinct()
+    )
+    tracked_ids = _tracked_company_ids(company_ids)
+
+    # --- tracked companies -----------------------------------------------------------------------------------------
+    tracked_pos, tracked_skipped = _select_tracked_pos(tracked_ids, now)
+    connections: typing.Dict[str, typing.Dict[str, typing.Any]] = {}
+    by_connection: typing.Dict[int, typing.List[src_models.PurchaseOrder]] = {}
+    for po in tracked_pos:
+        by_connection.setdefault(po.company_provider_id, []).append(po)
+    for company_provider_id, pos in by_connection.items():
+        company_provider = pos[0].company_provider
+        name = "{}:{}".format(company_provider.provider.kind_name, company_provider_id)
+        summary = connections.setdefault(name, _connection_summary())
+        try:
+            if company_provider.provider.kind == _K.TURN_14.value:
+                _refresh_tracked_turn14_connection(company_provider, pos, now, summary)
+            else:
+                _refresh_tracked_connection(company_provider, pos, now, summary)
+        except Exception:
+            logger.exception("{} Tracked refresh failed for connection {}.".format(_LOG_PREFIX, name))
+            summary["failed"] += len(pos)
+
+    # --- untracked companies: today's code path -------------------------------------------------------------------
+    legacy_qs = (
+        src_models.PurchaseOrder.objects.filter(status=src_enums.PurchaseOrderStatus.CONFIRMED.value)
+        .exclude(company_id__in=tracked_ids)
+        .select_related("company_provider__provider", "company_provider__company")
+        .prefetch_related("distributor_orders")
+    )
+    legacy = _legacy_refresh_confirmed_purchase_orders(legacy_qs, now)
+
+    tracked_checked = sum(c["checked"] for c in connections.values())
+    logger.info(
+        "{} Tracked: checked {}, skipped {}. Legacy: checked {}, skipped {}.".format(
+            _LOG_PREFIX, tracked_checked, tracked_skipped, legacy["checked"], legacy["skipped"]
+        )
+    )
+    return {
+        "checked": tracked_checked + legacy["checked"],
+        "skipped": tracked_skipped + legacy["skipped"],
+        "tracked_checked": tracked_checked,
+        "tracked_failed": sum(c["failed"] for c in connections.values()),
+        "tracked_resolved": sum(c["resolved"] for c in connections.values()),
+        "legacy_checked": legacy["checked"],
+        "legacy_failed_connections": legacy["failed_connections"],
+        "connections": connections,
+    }
