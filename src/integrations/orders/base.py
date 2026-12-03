@@ -15,6 +15,7 @@ import datetime
 import decimal
 import typing
 
+from src import enums as src_enums
 from src import models as src_models
 from src.domain import space_prefix
 
@@ -187,6 +188,56 @@ class DistributorOrderResult:
 
 
 @dataclasses.dataclass
+class FulfillmentLine:
+    """One line of a distributor order as the distributor last reported it (order tracking). ``part_key`` is the
+    distributor's own key for the part, matched to ``ProviderPart.provider_external_id`` by the tracking writer
+    (src.integrations.services.order_tracking); ``quantity`` is the ordered quantity. Quantities are absolute, not
+    deltas: the latest set replaces the stored one, so a decrease (a backorder filled) is carried through."""
+
+    part_key: str
+    part_number: typing.Optional[str] = None
+    quantity: int = 0
+    quantity_shipped: int = 0
+    quantity_backordered: int = 0
+    quantity_cancelled: int = 0
+    estimated_ship_date: typing.Optional[datetime.date] = None
+    status: typing.Optional[str] = None
+
+
+@dataclasses.dataclass
+class PackageInfo:
+    """One box a distributor order shipped in. No tracking number + ``is_distributor_truck`` means a distributor
+    truck delivery (stored under the package key ``truck:<distributor order number>``)."""
+
+    tracking_number: typing.Optional[str] = None
+    carrier_raw: typing.Optional[str] = None
+    service: typing.Optional[str] = None
+    ship_date: typing.Optional[datetime.date] = None
+    items: typing.List[typing.Dict] = dataclasses.field(default_factory=list)  # [{part_number, quantity}]
+    delivered_at: typing.Optional[datetime.datetime] = None
+    # "in_transit" | "delivered" | None (no signal), as the distributor reports it.
+    delivery_status: typing.Optional[str] = None
+    is_distributor_truck: bool = False
+
+
+@dataclasses.dataclass
+class StatusEvent:
+    """One thing that happened, as the distributor reports it. ``occurred_at`` None means "no time reported": the
+    writer then records the first time we saw the fact (subject to the deploy cutoff). ``time_basis`` is "utc",
+    "local" (as reported, zone unknown) or "date" (a date only). ``dedup_token`` identifies the fact (an invoice
+    number, a tracking number, a stage) so writing it twice never duplicates it. ``tracking_number`` ties a package
+    event to its box."""
+
+    kind: src_enums.OrderEventKind
+    occurred_at: typing.Optional[datetime.datetime] = None
+    time_basis: str = "utc"
+    label: typing.Optional[str] = None
+    detail: typing.Optional[str] = None
+    dedup_token: typing.Optional[str] = None
+    tracking_number: typing.Optional[str] = None
+
+
+@dataclasses.dataclass
 class DistributorOrderStatus:
     distributor_order_number: str
     status_code: str
@@ -201,6 +252,17 @@ class DistributorOrderStatus:
     # Normalized to "in_transit" / "delivered" / "cancelled", or None when the distributor gives
     # no signal beyond status_code itself.
     delivery_status: typing.Optional[str] = None
+    # Order tracking (all default empty/None; see src.integrations.services.order_tracking). ``lines`` is the full
+    # latest line set for this distributor order (empty = the distributor gives no line detail, or the fetch had
+    # none, in which case stored lines are kept). ``closed`` and ``fully_invoiced`` are the distributor's own
+    # order-level signals; they are recorded but never decide a PO's status.
+    lines: typing.List[FulfillmentLine] = dataclasses.field(default_factory=list)
+    packages: typing.List[PackageInfo] = dataclasses.field(default_factory=list)
+    events: typing.List[StatusEvent] = dataclasses.field(default_factory=list)
+    order_date: typing.Optional[datetime.date] = None
+    estimated_ship_date: typing.Optional[datetime.date] = None
+    closed: typing.Optional[bool] = None
+    fully_invoiced: typing.Optional[bool] = None
 
 
 @dataclasses.dataclass
