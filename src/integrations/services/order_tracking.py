@@ -937,19 +937,15 @@ def _apply_locked(
     result.resolved = resolved
 
     today = now.date()
-    package_facts = []
-    for pkg in packages:
-        tracked = pkg.carrier_code in (carriers.UPS, carriers.FEDEX)
-        state = ts.package_state(
-            signal=pkg.distributor_status if pkg.distributor_status in ("in_transit",) else None,
-            delivered=_package_delivered(pkg),
-            carrier_tracked=tracked,
-            ship_date=pkg.ship_date,
-            polling_stopped=resolved and not tracked,
+    package_facts = [
+        _package_facts(
+            pkg,
             today=today,
+            resolved=resolved,
+            distributor_eta=pkg.distributor_order.estimated_delivery_date if pkg.distributor_order_id else None,
         )
-        eta = pkg.distributor_order.estimated_delivery_date if pkg.distributor_order_id else None
-        package_facts.append(ts.PackageFacts(state=state, eta=eta, delivered_at=pkg.distributor_delivered_at))
+        for pkg in packages
+    ]
     fulfilment = ts.fulfilment_label(_PO(po.status))
     # An unconfirmed mapping caps the stored status, but the rollup still sees the evidence; its state is then capped
     # at in_transit below.
@@ -1006,8 +1002,46 @@ def _apply_locked(
     return result
 
 
+_CARRIER_LIVE_STATUSES = ("label_created", "in_transit", "out_for_delivery", "exception")
+
+
 def _package_delivered(pkg: src_models.OrderPackage) -> bool:
-    return pkg.distributor_delivered_at is not None or pkg.distributor_status == "delivered"
+    """A delivered signal from the distributor or from the carrier (OQ-10: a carrier "delivered" counts)."""
+    return (
+        pkg.distributor_delivered_at is not None
+        or pkg.distributor_status == "delivered"
+        or pkg.carrier_delivered_at is not None
+        or pkg.carrier_status == "delivered"
+    )
+
+
+def _package_facts(
+    pkg: src_models.OrderPackage,
+    *,
+    today: datetime.date,
+    resolved: bool,
+    distributor_eta: typing.Optional[datetime.date],
+) -> ts.PackageFacts:
+    """The rollup facts of one box from everything stored about it: the carrier's latest status while we still poll
+    it (UPS/FedEx, not stopped), else the distributor's in-transit word. A box whose carrier polling stopped without
+    a delivered signal (not found three times, or older than 30 days) is no longer carrier-tracked; with the
+    distributor also done (``resolved``) it is "delivery not tracked" (OQ-10)."""
+    carrier_known = pkg.carrier_code in (carriers.UPS, carriers.FEDEX) and pkg.carrier_stopped_at is None
+    carrier_stopped = pkg.carrier_code in (carriers.UPS, carriers.FEDEX) and pkg.carrier_stopped_at is not None
+    signal = pkg.carrier_status if carrier_known and pkg.carrier_status in _CARRIER_LIVE_STATUSES else None
+    if signal is None and pkg.distributor_status == "in_transit":
+        signal = "in_transit"
+    delivered = _package_delivered(pkg)
+    state = ts.package_state(
+        signal=signal,
+        delivered=delivered,
+        carrier_tracked=carrier_known,
+        ship_date=pkg.ship_date,
+        polling_stopped=resolved and (pkg.carrier_code not in (carriers.UPS, carriers.FEDEX) or carrier_stopped),
+        today=today,
+    )
+    eta = pkg.carrier_eta if pkg.carrier_eta and not delivered and carrier_known else distributor_eta
+    return ts.PackageFacts(state=state, eta=eta, delivered_at=pkg.carrier_delivered_at or pkg.distributor_delivered_at)
 
 
 # ---------------------------------------------------------------------------
@@ -1194,18 +1228,7 @@ def apply_external_evidence(
         )
         today = now.date()
         package_facts = [
-            ts.PackageFacts(
-                state=ts.package_state(
-                    signal="in_transit" if pkg.distributor_status == "in_transit" else None,
-                    delivered=_package_delivered(pkg),
-                    carrier_tracked=False,
-                    ship_date=pkg.ship_date,
-                    polling_stopped=False,
-                    today=today,
-                ),
-                eta=status.estimated_delivery_date,
-                delivered_at=pkg.distributor_delivered_at,
-            )
+            _package_facts(pkg, today=today, resolved=False, distributor_eta=status.estimated_delivery_date)
             for pkg in packages.values()
         ]
         line_facts = [
