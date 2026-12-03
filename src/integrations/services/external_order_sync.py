@@ -374,6 +374,7 @@ def _result_to_defaults(
         "ship_method": _clip(result.ship_method, 64),
         "status_history": result.status_history or [],
         "estimated_delivery_date": result.estimated_delivery_date,
+        "order_date_source": result.order_date_source,
         "raw_response": result.raw_response,
     }
 
@@ -488,10 +489,23 @@ def _merge_with_existing(
             if stored_value is not None:
                 merged[name] = stored_value
 
+    # The placed date, once known, is never replaced by an invoice date (a Turn 14 row first seen through an invoice).
+    placed_known = existing.order_date_source == "order" or (
+        existing.order_date_source is None
+        and result.order_date_source is not None
+        and existing.order_date is not None
+        and isinstance(existing.raw_response, dict)
+        and "attributes" in existing.raw_response
+    )
+    if placed_known:
+        merged["order_date"], merged["order_date_source"] = existing.order_date, "order"
+    else:
+        merged["order_date_source"] = result.order_date_source or existing.order_date_source
+
     merged_invoices = _merge_invoices(existing.invoices, result.invoices)
     result_numbers = {e["invoice_number"] for e in result.invoices}
     stored_only = [e for e in merged_invoices if e["invoice_number"] not in result_numbers]
-    if stored_only and any(e.get("line_items") for e in result.invoices):
+    if stored_only and result.order_date_source != "order" and any(e.get("line_items") for e in result.invoices):
         names = {li.get("warehouse_code"): li.get("warehouse_name") for li in (existing.line_items or [])}
         names.update({li.get("warehouse_code"): li.get("warehouse_name") for li in (result.line_items or [])})
         merged["line_items"] = _lines_from_invoices(merged_invoices, names)
@@ -656,6 +670,61 @@ def _apply_results(
     return discovered, updated, healed
 
 
+# One-time GET /v1/orders/{id} per Turn 14 row known only from an invoice (tracked plans), newest first, per account per run.
+TURN14_LOOKUPS_PER_RUN = 10
+
+
+def _lookup_turn14_orders(
+    company_provider: src_models.CompanyProviders,
+    account: src_models.CompanyProviderOrderAccount,
+    reader: typing.Any,
+    now: datetime.datetime,
+) -> int:
+    """Looks up the placed order of rows whose date is still the invoice date and merges it in (placed date,
+    ``order_date_source="order"``, lines and open quantities from the entry). A row is looked up once: it is marked
+    after a call that completed, even with no order in the answer; a failed call is retried next run. Returns the
+    number of calls made."""
+    from src.api.services import billing
+    from src.integrations import rate_limit
+    from src.integrations.orders.history_readers import turn_14 as turn_14_reader
+
+    if not billing.has_order_tracking(company_provider.company.customer_company.id):
+        return 0
+    rows = src_models.ExternalPurchaseOrder.objects.filter(
+        company_provider=company_provider,
+        order_account=account,
+        order_date_source="invoice",
+        distributor_detail_fetched_at__isnull=True,
+    ).order_by("-order_date", "-id")[:TURN14_LOOKUPS_PER_RUN]
+    calls = 0
+    for row in rows:
+        raw = row.raw_response if isinstance(row.raw_response, dict) else {}
+        order_id = turn_14_reader.order_id_from_invoices(raw.get("invoices"))
+        if not order_id:
+            continue
+        calls += 1
+        try:
+            looked_up = reader.lookup_order(order_id)
+        except rate_limit.RateBudgetExhausted:
+            logger.warning(
+                "{} Turn14 lookup budget spent for company_provider_id={}.".format(_LOG_PREFIX, company_provider.id)
+            )
+            break
+        except Exception:
+            logger.exception("{} Order lookup failed for order id {} (row {}).".format(_LOG_PREFIX, order_id, row.id))
+            continue
+        if looked_up is not None:
+            looked_up.distributor_order_number = row.distributor_order_number
+            defaults = _result_to_defaults(
+                looked_up, company_provider, src_enums.ExternalOrderOriginSignal(row.origin_signal)
+            )
+            for name, value in _merge_with_existing(row, defaults, looked_up, False).items():
+                setattr(row, name, value)
+        row.distributor_detail_fetched_at = now
+        row.save()
+    return calls
+
+
 def _record_watermark_success(
     account: src_models.CompanyProviderOrderAccount, now: datetime.datetime, synced_through_date: datetime.date
 ) -> None:
@@ -737,6 +806,7 @@ def sync_external_orders(
         "orders_discovered": 0,
         "orders_updated": 0,
         "orders_healed": 0,
+        "order_lookups": 0,
     }
 
     for account in accounts:
@@ -787,6 +857,13 @@ def sync_external_orders(
             if not dry_run:
                 _record_watermark_failure(account, now, str(e))
             continue
+        if not dry_run and company_provider.provider.kind == src_enums.BrandProviderKind.TURN_14.value:
+            try:
+                stats["order_lookups"] += _lookup_turn14_orders(company_provider, account, reader, now)
+            except Exception:
+                logger.exception(
+                    "{} Turn14 order lookups failed for order_account_id={}.".format(_LOG_PREFIX, account.id)
+                )
         stats["orders_discovered"] += discovered
         stats["orders_updated"] += updated
         stats["orders_healed"] += healed

@@ -225,6 +225,43 @@ def _build_order_result(
     )
 
 
+def _combine_entry_and_invoices(
+    attrs: typing.Dict,
+    entry: typing.Dict,
+    invoices: typing.List[typing.Dict],
+    warehouse_names: typing.Dict[str, str],
+) -> typing.Optional[history.ExternalOrderResult]:
+    """An order that has its open entry AND invoices (partly shipped): one result with the lines and open quantities
+    from the entry, the invoices from the invoices. The invoices add tracking and invoice numbers; the placed date
+    comes from the entry."""
+    result = _build_order_result(attrs, entry, warehouse_names)
+    if result is None:
+        return None
+    result.invoices = _invoice_entries(invoices)
+    result.distributor_invoice_numbers = [e["invoice_number"] for e in result.invoices]
+    seen = {t["tracking_number"] for t in result.tracking}
+    for invoice in invoices:
+        for item in _tracking_entries((invoice.get("attributes") or {}).get("tracking")):
+            if item["tracking_number"] not in seen:
+                seen.add(item["tracking_number"])
+                result.tracking.append(item)
+    carrier = next((t["carrier"] for t in result.tracking if t.get("carrier")), None)
+    result.ship_method_code = result.ship_method_code or carrier
+    result.ship_method = result.ship_method or carrier
+    result.raw_response = dict(entry, invoices=invoices)
+    return result
+
+
+def order_id_from_invoices(raw_invoices: typing.Any) -> typing.Optional[str]:
+    """Turn 14's own order id, from an invoice's ``relationships[].order.order_id`` (what GET /v1/orders/{id} takes)."""
+    for invoice in raw_invoices or []:
+        for relation in (invoice.get("attributes") or {}).get("relationships") or []:
+            order_id = ((relation or {}).get("order") or {}).get("order_id")
+            if order_id:
+                return str(order_id)
+    return None
+
+
 class Turn14OrderHistoryReader(history.OrderHistoryReader):
     def __init__(
         self,
@@ -271,25 +308,60 @@ class Turn14OrderHistoryReader(history.OrderHistoryReader):
                 )
             )
 
-        results = [
-            _build_from_invoices(website_order_number, invoices, warehouse_names)
-            for website_order_number, invoices in by_order.items()
-        ]
+        # Tracked plans see an order once, with the open entry's lines and the invoices' evidence together, and its
+        # date marked as the placed date or the invoice date. Other plans keep the invoice-built row.
+        from src.api.services import billing
+
+        tracked = billing.has_order_tracking(self.company_provider.company.customer_company.id)
 
         try:
             entries = list(self._paged(self._client.get_orders, start_str, end_str, "get_orders"))
         except turn14_client_exceptions.Turn14APIException:
-            if results:
-                return results
-            raise
+            if not by_order:
+                raise
+            entries = []
+        entries_by_order = {
+            str((e.get("attributes") or {}).get("website_order_number") or "").strip(): e for e in entries
+        }
+
+        results = []
+        for website_order_number, invoices in by_order.items():
+            entry = entries_by_order.get(website_order_number) if tracked else None
+            result = None
+            if entry is not None:
+                result = _combine_entry_and_invoices(entry.get("attributes") or {}, entry, invoices, warehouse_names)
+            if result is not None:
+                result.order_date_source = "order"
+            else:
+                result = _build_from_invoices(website_order_number, invoices, warehouse_names)
+                if tracked:
+                    result.order_date_source = "invoice"
+            results.append(result)
         for entry in entries:
             attrs = entry.get("attributes") or {}
             if str(attrs.get("website_order_number") or "").strip() in by_order:
                 continue
             result = _build_order_result(attrs, entry, warehouse_names)
             if result is not None:
+                if tracked:
+                    result.order_date_source = "order"
                 results.append(result)
         return results
+
+    def lookup_order(self, order_id: str) -> typing.Optional[history.ExternalOrderResult]:
+        """GET /v1/orders/{order_id} (one call, charged to the tracking cap by the client): the order entry, open or
+        closed, as a result with the placed date; None when the response holds no order. For the capped one-time
+        lookup of a row known only from an invoice. Raises on a transport or budget error."""
+        response = self._client.get_order(order_id)
+        data = response.get("data") if isinstance(response, dict) else None
+        if isinstance(data, list):
+            data = data[0] if data else None
+        if not isinstance(data, dict):
+            return None
+        result = _build_order_result(data.get("attributes") or {}, data, turn14_orders.load_warehouse_names())
+        if result is not None:
+            result.order_date_source = "order"
+        return result
 
     def _paged(self, fetch: typing.Callable, start_str: str, end_str: str, label: str) -> typing.Iterator[typing.Dict]:
         """Walks a Turn 14 listing to its last page. meta.total_pages is authoritative; both

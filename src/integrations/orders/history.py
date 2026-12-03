@@ -69,6 +69,9 @@ class ExternalOrderResult:
     # One entry per distributor invoice, in the ExternalInvoice shape (``invoice_entry``). The sync merges them by
     # invoice number across windows; empty where the reader has no invoice data.
     invoices: typing.List[typing.Dict] = dataclasses.field(default_factory=list)
+    # Where order_date comes from: "order" (the placed date) or "invoice" (the invoice date, until a lookup finds the
+    # placed one). Set only for tracked plans; None otherwise.
+    order_date_source: typing.Optional[str] = None
 
 
 def _as_float(value: typing.Any) -> typing.Optional[float]:
