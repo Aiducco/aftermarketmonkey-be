@@ -779,8 +779,9 @@ def _lookup_turn14_orders(
 ) -> int:
     """Looks up the placed order of rows whose date is still the invoice date and merges it in (placed date,
     ``order_date_source="order"``, lines and open quantities from the entry). A row is looked up once: it is marked
-    after a call that completed, even with no order in the answer; a failed call is retried next run. Returns the
-    number of calls made."""
+    after a call that completed, even with no order in the answer; a failed call is retried next run, at most 3
+    times in all (once when Turn 14 refuses it), and only for invoices of the last 60 days. Returns the number of
+    calls made."""
     from src.api.services import billing
     from src.integrations import rate_limit
     from src.integrations.orders.history_readers import turn_14 as turn_14_reader
@@ -792,6 +793,7 @@ def _lookup_turn14_orders(
         order_account=account,
         order_date_source="invoice",
         distributor_detail_fetched_at__isnull=True,
+        order_date__gte=now.date() - datetime.timedelta(days=order_tracking.TRACKING_MAX_AGE_DAYS),
     ).order_by("-order_date", "-id")[:TURN14_LOOKUPS_PER_RUN]
     calls = 0
     for row in rows:
@@ -807,8 +809,12 @@ def _lookup_turn14_orders(
                 "{} Turn14 lookup budget spent for company_provider_id={}.".format(_LOG_PREFIX, company_provider.id)
             )
             break
-        except Exception:
+        except Exception as error:
             logger.exception("{} Order lookup failed for order id {} (row {}).".format(_LOG_PREFIX, order_id, row.id))
+            row.raw_response, final = order_tracking.record_lookup_failure(row.raw_response, error)
+            if final:
+                row.distributor_detail_fetched_at = now  # no more attempts: it stops taking lookup slots
+            row.save(update_fields=["raw_response", "distributor_detail_fetched_at"])
             continue
         if looked_up is not None:
             looked_up.distributor_order_number = row.distributor_order_number

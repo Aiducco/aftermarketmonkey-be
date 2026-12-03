@@ -71,6 +71,22 @@ _SELF_REPORTED_DELIVERY_KINDS = frozenset(
     {_K.KEYSTONE.value, _K.MEYER.value, _K.WHEELPROS.value, _K.ATD.value, _K.NTW.value}
 )
 
+# A failing one-time order lookup is tried this many times, or once when Turn 14 refuses the request itself
+# (a 4xx other than timeout / rate limit), and is then marked done so it stops taking lookup slots.
+LOOKUP_MAX_ATTEMPTS = 3
+LOOKUP_ATTEMPTS_KEY = "_lookup_attempts"
+
+
+def record_lookup_failure(raw: typing.Any, error: BaseException) -> typing.Tuple[typing.Dict, bool]:
+    """(raw_response with the attempt counter bumped, True when the lookup must not be retried)."""
+    raw = dict(raw) if isinstance(raw, dict) else {}
+    attempts = int(raw.get(LOOKUP_ATTEMPTS_KEY) or 0) + 1
+    raw[LOOKUP_ATTEMPTS_KEY] = attempts
+    code = getattr(error, "code", None)
+    refused = isinstance(code, int) and 400 <= code < 500 and code not in (408, 429)
+    return raw, refused or attempts >= LOOKUP_MAX_ATTEMPTS
+
+
 _PO = src_enums.PurchaseOrderStatus
 _PO_RANK = {_PO.SUBMITTED: 1, _PO.CONFIRMED: 2, _PO.PARTIALLY_FULFILLED: 3, _PO.FULFILLED: 4}
 

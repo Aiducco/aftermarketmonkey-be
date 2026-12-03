@@ -1616,7 +1616,11 @@ def _t14_write_po(
         if status is None:
             continue
         update_fields = ["raw_response", "updated_at"]
+        stored_raw = pdo.raw_response if isinstance(pdo.raw_response, dict) else {}
+        previous_attempts = stored_raw.get(order_tracking.LOOKUP_ATTEMPTS_KEY)
         pdo.raw_response = status.raw_response
+        if previous_attempts and isinstance(pdo.raw_response, dict):
+            pdo.raw_response = {**pdo.raw_response, order_tracking.LOOKUP_ATTEMPTS_KEY: previous_attempts}
         reference = _t14_reference(pdo)
         if reference and not pdo.po_number:
             pdo.po_number = reference
@@ -1755,9 +1759,15 @@ def _tracked_turn14_orders_for_company(
             )
             run.rate_limited = True
             break
-        except Exception:
-            # Not marked as fetched: it is tried again next run (a failing lookup is retried, never silently skipped).
+        except Exception as error:
+            # Tried again next run, at most 3 times in all (once when Turn 14 refuses it): then it is marked done.
             logger.exception("{} Order lookup failed for order id {} (pdo {}).".format(_LOG_PREFIX, order_id, pdo.id))
+            pdo.raw_response, final = order_tracking.record_lookup_failure(pdo.raw_response, error)
+            fields = ["raw_response", "updated_at"]
+            if final:
+                pdo.detail_fetched_at = now
+                fields.append("detail_fetched_at")
+            pdo.save(update_fields=fields)
             continue
         detail_pdo_ids.setdefault(po.id, set()).add(pdo.id)
         if detail is not None:
