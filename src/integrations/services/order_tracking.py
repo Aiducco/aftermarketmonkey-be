@@ -897,9 +897,7 @@ def _apply_locked(
 
     # --- writes: distributor orders --------------------------------------------------------------------------------
     for pdo in pdos:
-        wanted_pdo = _pdo_target(
-            pdo, whole_order=whole_order, po_status=po.status, matcher=matcher, capped=capped
-        )
+        wanted_pdo = _pdo_target(pdo, whole_order=whole_order, po_status=po.status, matcher=matcher, capped=capped)
         if (
             pdo.status != _PDO.CANCELLED.value
             and (wanted_pdo == _PDO.CANCELLED or _PDO_RANK.get(wanted_pdo, 0) > _PDO_RANK.get(_PDO(pdo.status), 0))
