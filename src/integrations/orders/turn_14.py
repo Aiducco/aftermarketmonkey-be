@@ -353,6 +353,254 @@ def parse_order_raw_response(raw_response: typing.Optional[typing.Dict]) -> typi
     }
 
 
+# ---------------------------------------------------------------------------
+# Order tracking: Turn 14 order and invoice entries -> DistributorOrderStatus
+# (docs/plans/order-tracking.md, "Adapter data shapes" and "Status rollup")
+# ---------------------------------------------------------------------------
+
+
+def _int_qty(value: typing.Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _entry_date(value: typing.Any) -> typing.Optional[datetime.date]:
+    """attributes.date is "YYYY-MM-DD" on invoices and "YYYY-MM-DD HH:MM:SS" (always 00:00:00) on orders: only the
+    date is meaningful."""
+    if not value:
+        return None
+    try:
+        return datetime.date.fromisoformat(str(value).strip()[:10])
+    except ValueError:
+        return None
+
+
+def _esd_date(esd: typing.Any) -> typing.Optional[datetime.date]:
+    """Earliest estimated ship date in a line's ``esd`` list. Every live sample so far has ``esd: []``, so the item
+    shape is not confirmed: items may be date strings or objects holding one of a few likely date keys."""
+    found = []
+    for item in esd if isinstance(esd, list) else []:
+        if isinstance(item, dict):
+            item = next((item[k] for k in ("date", "esd", "estimated_ship_date", "ship_date") if item.get(k)), None)
+        parsed = _entry_date(item)
+        if parsed:
+            found.append(parsed)
+    return min(found) if found else None
+
+
+def _line_key(line: typing.Dict) -> str:
+    """The key the tracking writer matches against ProviderPart.provider_external_id: Turn 14's item_id (what we send
+    when ordering), else the part number."""
+    item_id = line.get("item_id")
+    return str(item_id) if item_id not in (None, "") else str(line.get("part_number") or "")
+
+
+def _invoice_shipped_by_key(
+    invoice_entries: typing.Sequence[typing.Dict],
+) -> typing.Dict[str, typing.Tuple[typing.Optional[str], int]]:
+    """{line key: (part number, units invoiced)} summed over every invoice entry of the distributor order."""
+    shipped: typing.Dict[str, typing.Tuple[typing.Optional[str], int]] = {}
+    for entry in invoice_entries:
+        for line in (entry.get("attributes") or {}).get("lines") or []:
+            key = _line_key(line)
+            if not key:
+                continue
+            part_number, qty = shipped.get(key, (line.get("part_number"), 0))
+            shipped[key] = (part_number or line.get("part_number"), qty + _int_qty(line.get("quantity")))
+    return shipped
+
+
+def _entry_fulfillment_lines(
+    attrs: typing.Dict, open_entry: bool, invoice_shipped: typing.Dict[str, typing.Tuple[typing.Optional[str], int]]
+) -> typing.List[base.FulfillmentLine]:
+    """Lines of an order entry. Shipped = ``delivered_quantity`` (``total_fulfilled_quantity`` when that is 0). On an
+    OPEN entry the open quantity is backordered only when something says it will ship later: the line has already
+    shipped part of its quantity, it has an estimated ship date, or another line of the order has shipped. A fresh
+    order has every unit open and nothing shipped: those lines are simply confirmed, not backordered. A closed entry
+    has no backorder (nothing more will ship). Without an open entry the invoices are shipped evidence as well: a
+    line's shipped quantity is the larger of the two."""
+    raw_lines = attrs.get("lines") or []
+    shipped_per_line = [
+        _int_qty(line.get("delivered_quantity")) or _int_qty(line.get("total_fulfilled_quantity")) for line in raw_lines
+    ]
+    order_has_shipped = any(qty > 0 for qty in shipped_per_line)
+    lines: typing.List[base.FulfillmentLine] = []
+    for line, shipped in zip(raw_lines, shipped_per_line):
+        open_qty = _int_qty(line.get("open_quantity"))
+        est = _esd_date(line.get("esd"))
+        backordered = open_qty if (open_entry and open_qty > 0 and (shipped > 0 or est or order_has_shipped)) else 0
+        lines.append(
+            base.FulfillmentLine(
+                part_key=_line_key(line),
+                part_number=line.get("part_number"),
+                quantity=_int_qty(line.get("quantity")),
+                quantity_shipped=shipped,
+                quantity_backordered=backordered,
+                estimated_ship_date=est if backordered else None,
+                status="backordered" if backordered else ("shipped" if shipped else "confirmed"),
+            )
+        )
+    if not open_entry:
+        entry_total: typing.Dict[str, int] = {}
+        first_of_key: typing.Dict[str, base.FulfillmentLine] = {}
+        for fl in lines:
+            entry_total[fl.part_key] = entry_total.get(fl.part_key, 0) + fl.quantity_shipped
+            first_of_key.setdefault(fl.part_key, fl)
+        for key, (part_number, invoiced) in invoice_shipped.items():
+            extra = invoiced - entry_total.get(key, 0)
+            if key in first_of_key:
+                if extra > 0:
+                    first_of_key[key].quantity_shipped += extra
+                    first_of_key[key].status = "shipped"
+            else:
+                lines.append(
+                    base.FulfillmentLine(
+                        part_key=key,
+                        part_number=part_number,
+                        quantity=invoiced,
+                        quantity_shipped=invoiced,
+                        status="shipped",
+                    )
+                )
+    return lines
+
+
+def _invoice_only_lines(
+    invoice_shipped: typing.Dict[str, typing.Tuple[typing.Optional[str], int]]
+) -> typing.List[base.FulfillmentLine]:
+    return [
+        base.FulfillmentLine(
+            part_key=key, part_number=part_number, quantity=qty, quantity_shipped=qty, status="shipped"
+        )
+        for key, (part_number, qty) in invoice_shipped.items()
+    ]
+
+
+def _boxes_and_events(
+    order_attrs: typing.Dict, invoice_entries: typing.Sequence[typing.Dict]
+) -> typing.Tuple[typing.List[base.PackageInfo], typing.List[base.StatusEvent]]:
+    """One box per tracking number. A number on the order entry has no date (Turn 14 reports no ship time there); a
+    number on an invoice carries the invoice date, which is when Turn 14 raises it (documented approximation: the
+    box's ship date is the invoice date). Events: one "Package shipped" per box, one "Invoiced" per invoice, both
+    dated by the invoice (time_basis "date"); a box seen only on the order entry becomes a "seen" event."""
+    shipped_kind = src_enums.OrderEventKind.PACKAGE_SHIPPED
+    boxes: typing.Dict[str, base.PackageInfo] = {}
+    events: typing.List[base.StatusEvent] = []
+    for t in order_attrs.get("tracking") or []:
+        number = str((t or {}).get("tracking_number") or "").strip()
+        if number:
+            boxes.setdefault(number, base.PackageInfo(tracking_number=number, carrier_raw=t.get("ship_method")))
+            events.append(base.StatusEvent(kind=shipped_kind, dedup_token=number, tracking_number=number))
+    dated: typing.Set[str] = set()
+    for entry in sorted(invoice_entries, key=lambda e: str((e.get("attributes") or {}).get("date") or "")):
+        attrs = entry.get("attributes") or {}
+        invoice_date = _entry_date(attrs.get("date"))
+        when = datetime.datetime.combine(invoice_date, datetime.time(0, 0)) if invoice_date else None
+        numbers = [
+            (str((t or {}).get("tracking_number") or "").strip(), (t or {}).get("ship_method"))
+            for t in attrs.get("tracking") or []
+        ]
+        numbers = [(n, m) for n, m in numbers if n]
+        items = [
+            {"part_number": line.get("part_number"), "quantity": _int_qty(line.get("quantity"))}
+            for line in attrs.get("lines") or []
+        ]
+        for number, method in numbers:
+            boxes[number] = base.PackageInfo(
+                tracking_number=number,
+                carrier_raw=method,
+                ship_date=invoice_date,
+                # Which items travel in which box is only known when the invoice has a single box.
+                items=items if len(numbers) == 1 else [],
+            )
+            if when is not None:
+                dated.add(number)
+                events.append(
+                    base.StatusEvent(
+                        kind=shipped_kind,
+                        occurred_at=when,
+                        time_basis="date",
+                        dedup_token=number,
+                        tracking_number=number,
+                    )
+                )
+        if attrs.get("invoice_number"):
+            events.append(
+                base.StatusEvent(
+                    kind=src_enums.OrderEventKind.INVOICED,
+                    occurred_at=when,
+                    time_basis="date",
+                    detail="Invoice {}".format(attrs["invoice_number"]),
+                    dedup_token=str(attrs["invoice_number"]),
+                )
+            )
+    # A dated report of a box replaces the undated sighting of the same box.
+    events = [
+        e for e in events if not (e.kind == shipped_kind and e.occurred_at is None and e.tracking_number in dated)
+    ]
+    return list(boxes.values()), events
+
+
+def build_distributor_order_status(
+    distributor_order_number: str,
+    order_entry: typing.Optional[typing.Dict],
+    invoice_entries: typing.Sequence[typing.Dict],
+) -> typing.Optional[base.DistributorOrderStatus]:
+    """One distributor order's evidence -> ``DistributorOrderStatus`` for the tracking writer.
+
+    ``order_entry``: the order as Turn 14 reports it (bulk GET /v1/orders, orders/po/{ref} or GET /v1/orders/{id}).
+    ``invoice_entries``: every invoice entry raised against it (bulk GET /v1/invoices entries, or the stored ones).
+    Precedence (a partially shipped order has BOTH): an OPEN order entry keeps the lines and the OPEN state, and the
+    invoices add packages, events and invoiced evidence; the order counts as CLOSED only without an open entry
+    (a Closed entry, or invoices only). Returns None when there is no evidence at all."""
+    if order_entry is None and not invoice_entries:
+        return None
+    attrs = (order_entry or {}).get("attributes") or {}
+    closed_status = src_enums.DistributorOrderRawStatus.CLOSED
+    entry_status = translate_order_status(attrs.get("status")) if order_entry is not None else None
+    open_entry = order_entry is not None and entry_status is not closed_status
+    invoice_shipped = _invoice_shipped_by_key(invoice_entries)
+    if order_entry is not None:
+        lines = _entry_fulfillment_lines(attrs, open_entry, invoice_shipped)
+        raw_lines = attrs.get("lines") or []
+        fully_invoiced: typing.Optional[bool] = (
+            bool(raw_lines)
+            and all(
+                _int_qty(line.get("quantity")) > 0
+                and _int_qty(line.get("invoiced_quantity")) >= _int_qty(line.get("quantity"))
+                for line in raw_lines
+            )
+        ) or None
+    else:
+        lines = _invoice_only_lines(invoice_shipped)
+        fully_invoiced = None
+    if order_entry is None or entry_status is closed_status:
+        closed: typing.Optional[bool] = True
+    elif entry_status is src_enums.DistributorOrderRawStatus.OPEN:
+        closed = False
+    else:
+        closed = None  # unrecognized status text: record nothing rather than guess
+    boxes, events = _boxes_and_events(attrs, invoice_entries)
+    methods = sorted({b.carrier_raw for b in boxes if b.carrier_raw})
+    est = [fl.estimated_ship_date for fl in lines if fl.estimated_ship_date]
+    return base.DistributorOrderStatus(
+        distributor_order_number=str(distributor_order_number),
+        status_code=str(attrs.get("status") or "Closed"),
+        tracking_numbers=[b.tracking_number for b in boxes if b.tracking_number],
+        carrier=", ".join(methods) if methods else None,
+        raw_response=order_entry if order_entry is not None else (invoice_entries[-1] if invoice_entries else None),
+        lines=lines,
+        packages=boxes,
+        events=events,
+        order_date=_entry_date(attrs.get("date")),
+        estimated_ship_date=min(est) if est else None,
+        closed=closed,
+        fully_invoiced=fully_invoiced,
+    )
+
+
 class Turn14OrderAdapter(base.DistributorOrderAdapter):
     provider_kind = src_enums.BrandProviderKind.TURN_14.value
 
@@ -764,6 +1012,11 @@ class Turn14OrderAdapter(base.DistributorOrderAdapter):
             return self._client.get_orders_by_po_number(po_reference)
         except turn14_client_exceptions.Turn14APIBadResponseCodeError as e:
             self._handle_error(e)
+
+    @property
+    def credential_identity(self) -> str:
+        """The identity this credential's rate buckets are keyed on (see Turn14OrderApiClient)."""
+        return self._client._identity
 
     def get_orders(self, start_date: str, end_date: str, page: int = 1) -> typing.Dict:
         """GET /v1/orders?start_date=&end_date=&page= -- bulk order list for this account, used

@@ -325,7 +325,9 @@ def _invoice_line_lists(
     by_number: typing.Dict[str, typing.List[typing.Dict]] = {}
     for row in po.invoices.all():
         by_number[row.invoice_number] = [
-            {"part_number": li.get("part_number"), "quantity": li.get("quantity")} for li in (row.line_items or [])
+            # ``item_id`` is on the raw Turn 14 lines that sync stores: that is the key a PO line is matched by.
+            {"part_key": li.get("item_id"), "part_number": li.get("part_number"), "quantity": li.get("quantity")}
+            for li in (row.line_items or [])
         ]
     for invoice in invoices or []:
         by_number[invoice.invoice_number] = [
@@ -349,7 +351,7 @@ def compute_fully_invoiced(
             qty = _int(row.get("quantity"))
             if qty <= 0:
                 continue
-            li = matcher.match(row.get("part_number"))
+            li = matcher.match(row.get("part_key"), row.get("part_number"))
             if li is not None:
                 invoiced[li.id] = invoiced.get(li.id, 0) + qty
     live = [li for li in line_items if not ts.is_line_cancelled(facts[li.id])]

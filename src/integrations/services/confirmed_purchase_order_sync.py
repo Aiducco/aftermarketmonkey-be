@@ -136,6 +136,8 @@ from django.utils import timezone
 from src import enums as src_enums
 from src import models as src_models
 from src.integrations import rate_limit
+from src.integrations.clients.turn_14 import rate_limit as turn14_rate_limit
+from src.integrations.orders import base as order_base
 from src.integrations.orders import exceptions as order_exceptions
 from src.integrations.orders import keystone as keystone_adapter
 from src.integrations.orders import meyer as meyer_adapter
@@ -882,6 +884,15 @@ def _legacy_refresh_purchase_order(po: src_models.PurchaseOrder) -> None:
             )
 
 
+def _is_tracked_turn14_po(po: src_models.PurchaseOrder) -> bool:
+    """A Turn 14 PO of a company whose plan includes order tracking (today's path otherwise)."""
+    if po.company_provider.provider.kind != _K.TURN_14.value:
+        return False
+    if not isinstance(order_registry.get_adapter(po.company_provider), turn_14_adapter.Turn14OrderAdapter):
+        return False
+    return po.company_id in _tracked_company_ids([po.company_id])
+
+
 def refresh_purchase_order_now(po: src_models.PurchaseOrder) -> None:
     """
     Public single-PO entry point for on-demand refreshes -- see the
@@ -892,6 +903,16 @@ def refresh_purchase_order_now(po: src_models.PurchaseOrder) -> None:
     request rather than a scheduled poll -- a user clicking "refresh" should always get a real
     refresh, not "not due yet".
     """
+    if _is_tracked_turn14_po(po):
+        # Companies with order tracking: Turn 14 goes through the writer (the other distributors follow in BE-7/8).
+        # A failure leaves the PO unmarked, so it stays due for the sweep.
+        try:
+            _refresh_tracked_turn14_po(po)
+        except Exception:
+            logger.exception("{} On-demand Turn14 refresh failed for purchase_order_id={}.".format(_LOG_PREFIX, po.id))
+            return
+        _mark_success(po, timezone.now())
+        return
     _legacy_refresh_purchase_order(po)
     po.distributor_status_checked_at = timezone.now()
     po.save(update_fields=["distributor_status_checked_at", "updated_at"])
@@ -1028,9 +1049,6 @@ def _compat_handler(adapter: typing.Any, po: src_models.PurchaseOrder) -> Refres
 # Adapter class -> tracked per-PO handler. An adapter in _REFRESH_HANDLERS with no entry here uses _compat_handler;
 # an adapter in neither is skipped with a log line, as before.
 _TRACKED_HANDLERS: typing.Dict[type, TrackedHandler] = {}
-
-# Turn 14 is bulk per credential: (company_provider, pos, now) -> None. Replaced by BE-6b.
-_TRACKED_TURN14_BULK: typing.Callable[..., None] = _legacy_refresh_turn14_orders_for_company
 
 
 def _tracked_handler_for(adapter: typing.Any) -> typing.Optional[TrackedHandler]:
@@ -1185,14 +1203,271 @@ def _refresh_tracked_connection(
             summary["resolved"] += 1
 
 
+# ---------------------------------------------------------------------------
+# Turn 14, tracked: bulk per credential, through the writer
+# ---------------------------------------------------------------------------
+#
+# Per credential and run (docs/plans/order-tracking.md, "Turn 14 per credential"). Every order read below goes through
+# Turn14OrderApiClient, which takes t14:track:hour/day slots BEFORE the shared t14:get ones, so a spent tracking cap
+# never charges the shared budget:
+#   - courtesy: skip the credential when its shared t14:get hour count is above TRACKING_COURTESY_SKIP_HOUR_USAGE
+#     (one SELECT); the POs stay due;
+#   - only fresh POs due (submitted < 1 h ago or never checked): page 1 of orders and invoices over the last 7 days;
+#   - otherwise: orders (open only) since the oldest due PO, all pages; invoices since that PO minus 2 days, never more
+#     than 30 days back, at most 5 pages. Resolved POs drop out of the selection, so the window shrinks;
+#   - no per-PO calls and no package_details. Packages come from the `tracking` arrays on orders and invoices.
+# All HTTP happens first; each PO is then written in its own transaction by order_tracking.apply_distributor_status.
+
+T14_INVOICE_MAX_PAGES = 5
+T14_INVOICE_MAX_DAYS = 30
+_T14_INVOICE_WINDOW_MARGIN = datetime.timedelta(days=2)
+
+
+@dataclasses.dataclass
+class Turn14Run:
+    """What one credential's bulk run did: call counts, how it ended, and which POs failed."""
+
+    orders_pages: int = 0
+    invoice_pages: int = 0
+    per_po_calls: int = 0
+    orders_start: typing.Optional[str] = None
+    invoices_start: typing.Optional[str] = None
+    invoices_truncated: bool = False
+    courtesy_skipped: bool = False
+    no_adapter: bool = False
+    rate_limited: bool = False
+    resolved: int = 0
+    unmatched_distributor_lines: int = 0
+    failed_po_ids: typing.Set[int] = dataclasses.field(default_factory=set)
+
+    @property
+    def calls(self) -> int:
+        return self.orders_pages + self.invoice_pages + self.per_po_calls
+
+
+def _t14_reference(pdo: src_models.PurchaseOrderDistributorOrder) -> typing.Optional[str]:
+    return pdo.po_number or turn_14_adapter.extract_po_reference(pdo.raw_response)
+
+
+def _t14_invoice_entries_for(
+    indexed: typing.List[typing.Dict], distributor_order_number: typing.Optional[str]
+) -> typing.List[typing.Dict]:
+    """Every invoice entry (one order can invoice several times) raised against this distributor order."""
+    return [
+        e
+        for e in indexed
+        if str((e.get("attributes") or {}).get("website_order_number")) == str(distributor_order_number)
+    ]
+
+
+def _t14_stored_invoice_entries(
+    po: src_models.PurchaseOrder, pdo: src_models.PurchaseOrderDistributorOrder
+) -> typing.List[typing.Dict]:
+    """Invoice entries already stored for this distributor order (persisted by earlier runs and by this one). Invoices
+    are final facts, so building the evidence from the stored rows lets it accumulate across the bounded windows."""
+    rows = src_models.PurchaseOrderInvoice.objects.filter(
+        purchase_order=po, website_order_number=str(pdo.distributor_order_number)
+    ).order_by("invoice_date", "id")
+    return [r.raw_response for r in rows if isinstance(r.raw_response, dict) and r.raw_response.get("attributes")]
+
+
+def _t14_order_id_from_invoices(invoice_entries: typing.Sequence[typing.Dict]) -> typing.Optional[str]:
+    """Turn 14's own order id (what GET /v1/orders/{id} takes), from the invoice's ``relationships``."""
+    for entry in invoice_entries:
+        for rel in (entry.get("attributes") or {}).get("relationships") or []:
+            order_rel = rel.get("order") if isinstance(rel, dict) else None
+            if order_rel and order_rel.get("order_id") is not None:
+                return str(order_rel["order_id"])
+    return None
+
+
+def _t14_write_po(
+    po: src_models.PurchaseOrder,
+    order_entries: typing.Dict[int, typing.Dict],
+    fresh_invoices: typing.Dict[int, typing.List[typing.Dict]],
+    now: datetime.datetime,
+) -> typing.Optional[order_tracking.ApplyResult]:
+    """Persist the invoices fetched for this PO, build one status per distributor order (open entry + invoices, see
+    turn_14_adapter.build_distributor_order_status), save the Turn 14 identifiers and raw entry on each distributor
+    order and hand everything to the writer. ``order_entries`` is keyed by pdo id (an entry fetched this run)."""
+    statuses: typing.List[order_base.DistributorOrderStatus] = []
+    for pdo in po.distributor_orders.all():
+        for invoice in fresh_invoices.get(pdo.id, []):
+            _persist_turn14_invoice(po, invoice.get("attributes") or {})
+        stored = _t14_stored_invoice_entries(po, pdo)
+        entry = order_entries.get(pdo.id)
+        status = turn_14_adapter.build_distributor_order_status(pdo.distributor_order_number, entry, stored)
+        if status is None:
+            continue
+        update_fields = ["raw_response", "updated_at"]
+        pdo.raw_response = status.raw_response
+        reference = _t14_reference(pdo)
+        if reference and not pdo.po_number:
+            pdo.po_number = reference
+            update_fields.append("po_number")
+        internal = ((entry or {}).get("attributes") or {}).get("order_number") or _t14_order_id_from_invoices(stored)
+        if internal and pdo.distributor_internal_order_number != str(internal):
+            pdo.distributor_internal_order_number = str(internal)
+            update_fields.append("distributor_internal_order_number")
+        pdo.save(update_fields=update_fields)
+        statuses.append(status)
+    if not statuses:
+        return None
+    return order_tracking.apply_distributor_status(po, statuses, None, now, provider_kind=_K.TURN_14.value)
+
+
+def _tracked_turn14_orders_for_company(
+    company_provider: src_models.CompanyProviders,
+    pos: typing.List[src_models.PurchaseOrder],
+    now: datetime.datetime,
+) -> Turn14Run:
+    run = Turn14Run()
+    adapter = order_registry.get_adapter(company_provider)
+    if adapter is None or not isinstance(adapter, turn_14_adapter.Turn14OrderAdapter):
+        logger.info(
+            "{} No Turn14 order adapter for company_provider_id={}; skipping {} PO(s).".format(
+                _LOG_PREFIX, company_provider.id, len(pos)
+            )
+        )
+        run.no_adapter = True
+        return run
+
+    usage = turn14_rate_limit.shared_hour_usage(adapter.credential_identity)
+    if usage > turn14_rate_limit.TRACKING_COURTESY_SKIP_HOUR_USAGE:
+        logger.info(
+            "{} company_provider_id={}: shared t14:get hour usage {} is above {}; skipping tracking this run.".format(
+                _LOG_PREFIX, company_provider.id, usage, turn14_rate_limit.TRACKING_COURTESY_SKIP_HOUR_USAGE
+            )
+        )
+        run.courtesy_skipped = True
+        return run
+
+    reconcile_pos = [
+        po
+        for po in pos
+        if not (
+            (po.submitted_at and (now - po.submitted_at) <= _FREQUENT_CHECK_WINDOW)
+            or po.distributor_status_checked_at is None
+        )
+    ]
+    orders_index: typing.Dict[str, typing.List[typing.Dict]] = {}
+    invoices_index: typing.Dict[str, typing.List[typing.Dict]] = {}
+    end = now.date().isoformat()
+
+    if not reconcile_pos:
+        # Fresh or never-checked POs only: page 1 of both over a narrow recent window.
+        start = (now - datetime.timedelta(days=_RECENT_ORDERS_LOOKBACK_DAYS)).date().isoformat()
+        run.orders_start = run.invoices_start = start
+        _index_by_po_reference(adapter.get_orders(start_date=start, end_date=end, page=1), orders_index)
+        run.orders_pages = 1
+        _index_by_po_reference(adapter.get_invoices_bulk(start_date=start, end_date=end, page=1), invoices_index)
+        run.invoice_pages = 1
+    else:
+        oldest = min(
+            (po.submitted_at for po in pos if po.submitted_at),
+            default=now - datetime.timedelta(days=_RECONCILE_ORDERS_LOOKBACK_DAYS),
+        )
+        run.orders_start = oldest.date().isoformat()
+        for data in _fetch_all_pages(
+            lambda page: adapter.get_orders(start_date=run.orders_start, end_date=end, page=page)
+        ):
+            _index_by_po_reference(data, orders_index)
+            run.orders_pages += 1
+        invoices_from = max(
+            oldest.date() - _T14_INVOICE_WINDOW_MARGIN, now.date() - datetime.timedelta(days=T14_INVOICE_MAX_DAYS)
+        )
+        run.invoices_start = invoices_from.isoformat()
+        total_pages = 1
+        while run.invoice_pages < min(total_pages, T14_INVOICE_MAX_PAGES):
+            data = adapter.get_invoices_bulk(start_date=run.invoices_start, end_date=end, page=run.invoice_pages + 1)
+            _index_by_po_reference(data, invoices_index)
+            run.invoice_pages += 1
+            total_pages = (data.get("meta") or {}).get("total_pages", 1) or 1
+        run.invoices_truncated = total_pages > run.invoice_pages
+    logger.info(
+        "{} company_provider_id={}: orders since {} -> {} page(s), invoices since {} -> {} page(s){}.".format(
+            _LOG_PREFIX,
+            company_provider.id,
+            run.orders_start,
+            run.orders_pages,
+            run.invoices_start,
+            run.invoice_pages,
+            " (truncated at the page cap)" if run.invoices_truncated else "",
+        )
+    )
+
+    # Match every distributor order to its open entry and the invoices fetched for it.
+    order_entries: typing.Dict[int, typing.Dict[int, typing.Dict]] = {}
+    fresh_invoices: typing.Dict[int, typing.Dict[int, typing.List[typing.Dict]]] = {}
+    for po in pos:
+        for pdo in po.distributor_orders.all():
+            reference = _t14_reference(pdo)
+            if not reference:
+                logger.warning(
+                    "{} No po_number/purchase_order_number for PurchaseOrderDistributorOrder id={}; skipping.".format(
+                        _LOG_PREFIX, pdo.id
+                    )
+                )
+                continue
+            entry = _find_by_website_order_number(orders_index.get(str(reference), []), pdo.distributor_order_number)
+            invoices = _t14_invoice_entries_for(invoices_index.get(str(reference), []), pdo.distributor_order_number)
+            if entry is not None:
+                order_entries.setdefault(po.id, {})[pdo.id] = entry
+            if invoices:
+                fresh_invoices.setdefault(po.id, {})[pdo.id] = invoices
+
+    for po in pos:
+        try:
+            result = _t14_write_po(po, order_entries.get(po.id, {}), fresh_invoices.get(po.id, {}), now)
+        except Exception:
+            logger.exception("{} Writing Turn14 data failed for purchase_order_id={}.".format(_LOG_PREFIX, po.id))
+            run.failed_po_ids.add(po.id)
+            continue
+        if result is not None:
+            run.resolved += 1 if result.resolved else 0
+            run.unmatched_distributor_lines += result.unmatched_distributor_lines
+    return run
+
+
+def _refresh_tracked_turn14_po(po: src_models.PurchaseOrder) -> RefreshOutcome:
+    """On-demand refresh of one Turn 14 PO (the Refresh button): one orders/po/{ref} call per distinct reference
+    (usually one), then the same builder and writer as the bulk run. Stored invoices still count; no invoice call."""
+    adapter = order_registry.get_adapter(po.company_provider)
+    if not isinstance(adapter, turn_14_adapter.Turn14OrderAdapter):
+        raise RuntimeError("No Turn14 order adapter for purchase_order_id={}.".format(po.id))
+    pdos = list(po.distributor_orders.all())
+    by_reference: typing.Dict[str, typing.List[typing.Dict]] = {}
+    calls = 0
+    for pdo in pdos:
+        reference = _t14_reference(pdo)
+        if reference and str(reference) not in by_reference:
+            response = adapter.get_orders_by_reference(reference)
+            calls += 1
+            entries = response.get("data", [])
+            by_reference[str(reference)] = [entries] if isinstance(entries, dict) else list(entries or [])
+    order_entries: typing.Dict[int, typing.Dict] = {}
+    for pdo in pdos:
+        reference = _t14_reference(pdo)
+        entry = _find_by_website_order_number(by_reference.get(str(reference), []), pdo.distributor_order_number)
+        if entry is not None:
+            order_entries[pdo.id] = entry
+    result = _t14_write_po(po, order_entries, {}, timezone.now())
+    return RefreshOutcome(calls=calls, apply_result=result)
+
+
 def _refresh_tracked_turn14_connection(
     company_provider: src_models.CompanyProviders,
     pos: typing.List[src_models.PurchaseOrder],
     now: datetime.datetime,
     summary: typing.Dict[str, typing.Any],
 ) -> None:
+    """One Turn 14 credential: bulk reads through the writer (see _tracked_turn14_orders_for_company). A spent budget
+    stops the credential (its POs stay due and unmarked); a courtesy skip leaves them due too; a failing PO is backed
+    off on its own; every other PO of the credential is marked checked."""
+    for key in ("t14_track_calls", "orders_pages", "invoice_pages"):
+        summary.setdefault(key, 0)
     try:
-        _TRACKED_TURN14_BULK(company_provider, pos, now)
+        run = _tracked_turn14_orders_for_company(company_provider, pos, now)
     except rate_limit.RateBudgetExhausted:
         logger.warning("{} Turn14 budget spent for company_provider_id={}.".format(_LOG_PREFIX, company_provider.id))
         summary["rate_limited"] = True
@@ -1205,12 +1480,32 @@ def _refresh_tracked_turn14_connection(
             _mark_failure(po, now)
         summary["failed"] += len(pos)
         return
-    for po in pos:
-        _mark_success(po, now)
-    summary["checked"] += len(pos)
+    summary["calls"] += run.calls
+    summary["t14_track_calls"] += run.calls
+    summary["orders_pages"] += run.orders_pages
+    summary["invoice_pages"] += run.invoice_pages
+    summary["invoices_truncated"] = summary.get("invoices_truncated", False) or run.invoices_truncated
     adapter = order_registry.get_adapter(company_provider)
     if adapter is not None:
         summary.update(_turn14_usage(adapter))
+    if run.courtesy_skipped:
+        summary["courtesy_skipped"] = True
+        return
+    if run.rate_limited:
+        summary["rate_limited"] = True
+    if run.no_adapter:
+        for po in pos:
+            _mark_success(po, now)
+        summary["skipped_unsupported"] += len(pos)
+        return
+    for po in pos:
+        if po.id in run.failed_po_ids:
+            _mark_failure(po, now)
+            summary["failed"] += 1
+        else:
+            _mark_success(po, now)
+            summary["checked"] += 1
+    summary["resolved"] += run.resolved
 
 
 def refresh_confirmed_purchase_orders() -> typing.Dict[str, typing.Any]:
