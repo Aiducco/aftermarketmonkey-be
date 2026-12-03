@@ -17,8 +17,8 @@ Unconfirmed, one by one:
     exception; CA cancelled (exception); IN initiated and OC order created (label created); PU, IT, DP, AR, AF, AO,
     CC, HL and the rest in transit. Unknown codes fall back to words in the description, then to in_transit.
   - ``dateAndTimes[].type`` words: ACTUAL_DELIVERY (delivered time), ESTIMATED_DELIVERY (ETA).
-  - Date strings are ISO 8601 WITH an offset ("2026-12-05T20:00:00-06:00"): converted to naive UTC (time_basis
-    utc). One without an offset is kept as reported (local); one with only a date is date.
+  - Date strings are ISO 8601 WITH an offset ("2026-12-05T20:00:00-06:00"): scan and delivered instants are
+    converted to naive UTC (time_basis utc); the ETA keeps the date as reported (2026-12-05). One without an offset is kept as reported (local); one with only a date is date.
   - The not-found marker: ``trackResults[0].error.code`` == "TRACKING.TRACKINGNUMBER.NOTFOUND" (any error code
     containing NOTFOUND, or a message saying "not found" / "unable to locate", counts). Any other per-number error
     is a failure, not not_found.
@@ -92,6 +92,18 @@ def _parse_dt(value: typing.Any) -> typing.Tuple[typing.Optional[datetime.dateti
     return parsed, "local"
 
 
+def _reported_date(value: typing.Any) -> typing.Optional[datetime.date]:
+    """The calendar date as the carrier wrote it (local to the destination), NOT converted to UTC: an evening
+    estimate ("2026-12-05T20:00:00-06:00") is still December 5th."""
+    text = _text(value)
+    if not text:
+        return None
+    try:
+        return datetime.date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
 def _location(scan: typing.Dict) -> typing.Optional[str]:
     place = scan.get("scanLocation") or {}
     parts = [_text(place.get(k)) for k in ("city", "stateOrProvinceCode", "countryCode")]
@@ -144,9 +156,11 @@ def parse_track_result(number: str, results: typing.Sequence[typing.Dict]) -> ty
         return None
 
     times: typing.Dict[str, typing.Tuple[typing.Optional[datetime.datetime], str]] = {}
+    reported: typing.Dict[str, typing.Optional[datetime.date]] = {}
     for item in result.get("dateAndTimes") or []:
         if isinstance(item, dict) and _text(item.get("type")):
             times[item["type"].upper()] = _parse_dt(item.get("dateTime"))
+            reported[item["type"].upper()] = _reported_date(item.get("dateTime"))
     delivered_at = None
     eta = None
     if status == base.STATUS_DELIVERED:
@@ -155,8 +169,7 @@ def parse_track_result(number: str, results: typing.Sequence[typing.Dict]) -> ty
             delivered_event = next((e for e in events if e.status == base.STATUS_DELIVERED), None)
             delivered_at = delivered_event.occurred_at if delivered_event else None
     else:
-        estimated = times.get("ESTIMATED_DELIVERY", (None, ""))[0]
-        eta = estimated.date() if estimated else None
+        eta = reported.get("ESTIMATED_DELIVERY")  # the date as reported; UTC conversion is for instants only
 
     service = _text((result.get("serviceDetail") or {}).get("description"))
     raw = {
