@@ -1,0 +1,135 @@
+import json
+import logging
+import typing
+
+import simplejson
+from django import http, views
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_exempt
+
+from common import exceptions as common_exceptions
+from common import utils as common_utils
+from src.api.schemas import direct_brands as direct_brands_schema
+
+logger = logging.getLogger(__name__)
+
+
+def _json_response(data: dict, status: int = 200) -> http.HttpResponse:
+    return http.HttpResponse(
+        headers={"Content-Type": "application/json"},
+        content=simplejson.dumps(data),
+        status=status,
+    )
+
+
+def _auth_and_company(request) -> tuple[int | None, int | None, str | None]:
+    """Returns (company_id, user_id, error_message)."""
+    if not request.user or not request.user.is_authenticated:
+        return None, None, "User not authenticated"
+    company_id = getattr(request, "company_id", None)
+    if not company_id:
+        return None, None, "No company found in token"
+    return company_id, request.user.id, None
+
+
+def _auth_error(err: str) -> http.HttpResponse:
+    return _json_response({"message": err}, status=401 if "authenticated" in err else 400)
+
+
+def _not_implemented() -> http.HttpResponse:
+    return _json_response({"message": "Not implemented"}, status=501)
+
+
+def _validate_body(request: http.HttpRequest, schema) -> dict:
+    body = json.loads(request.body) if request.body else {}
+    return common_utils.validate_data_schema(data=body, schema=schema)
+
+
+def _invalid_payload(e: Exception) -> http.HttpResponse:
+    return _json_response(
+        {"message": "Invalid payload parameters", "data": common_utils.get_exception_message(exception=e)},
+        status=400,
+    )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class DirectBrandCatalogView(views.View):
+    """GET /api/direct-brands/catalog/ — Direct-brand providers with the caller's access status"""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        return _not_implemented()
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class DirectBrandRequestAccessView(views.View):
+    """POST /api/direct-brands/<provider_id>/request-access/ — Shop admin requests access to a direct brand"""
+
+    def post(self, request: http.HttpRequest, provider_id: int, *args: typing.Any, **kwargs: typing.Any):
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            _validate_body(request, direct_brands_schema.RequestAccessSchema())
+        except common_exceptions.ValidationSchemaException as e:
+            return _invalid_payload(e)
+        except json.JSONDecodeError:
+            return _json_response({"message": "Invalid JSON body"}, status=400)
+        return _not_implemented()
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class BrandPortalRequestsView(views.View):
+    """GET /api/brand-portal/requests/ — Access requests for the caller's brand"""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        return _not_implemented()
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class BrandPortalRequestActionView(views.View):
+    """POST /api/brand-portal/requests/<request_id>/<action>/ — action is approve, decline or revoke (set by urls.py)"""
+
+    def post(
+        self, request: http.HttpRequest, request_id: int, action: str, *args: typing.Any, **kwargs: typing.Any
+    ) -> http.HttpResponse:
+        if action not in ("approve", "decline", "revoke"):
+            return _json_response({"message": "Not found", "error_code": "not_found"}, status=404)
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        schema = (
+            direct_brands_schema.RequestAccessSchema()
+            if action == "approve"
+            else direct_brands_schema.DecisionReasonSchema()
+        )
+        try:
+            _validate_body(request, schema)
+        except common_exceptions.ValidationSchemaException as e:
+            return _invalid_payload(e)
+        except json.JSONDecodeError:
+            return _json_response({"message": "Invalid JSON body"}, status=400)
+        return _not_implemented()
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class BrandPortalActivityView(views.View):
+    """GET /api/brand-portal/activity/?from=YYYY-MM-DD&to=YYYY-MM-DD — Approved shops' activity for the caller's brand"""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            common_utils.validate_data_schema(
+                data=request.GET.dict(),
+                schema=direct_brands_schema.ActivityQuerySchema(),
+            )
+        except common_exceptions.ValidationSchemaException as e:
+            return _invalid_payload(e)
+        return _not_implemented()

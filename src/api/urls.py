@@ -50,6 +50,14 @@ from src.api.views.company_settings import (
     DeleteCompanyDataView,
     ProfileView,
 )
+from src.api.views.direct_brands import (
+    BrandPortalActivityView,
+    BrandPortalRequestActionView,
+    BrandPortalRequestsView,
+    DirectBrandCatalogView,
+    DirectBrandRequestAccessView,
+)
+from src.api.views.inbound_email import ResendInboundWebhookView
 from src.api.views.integrations import (
     BrandsWithProvidersView,
     CompanyDestinationDetailView,
@@ -701,5 +709,48 @@ urlpatterns = [
         "apollo/phone-webhook/",
         ApolloPhoneWebhookView.as_view(),
         name="apollo_phone_webhook",
+    ),
+    path(
+        "direct-brands/catalog/",
+        DirectBrandCatalogView.as_view(),
+        name="direct_brands_catalog",
+    ),
+    path(
+        "direct-brands/<int:provider_id>/request-access/",
+        DirectBrandRequestAccessView.as_view(),
+        name="direct_brands_request_access",
+    ),
+    path(
+        "brand-portal/requests/",
+        BrandPortalRequestsView.as_view(),
+        name="brand_portal_requests",
+    ),
+    path(
+        "brand-portal/requests/<int:request_id>/approve/",
+        BrandPortalRequestActionView.as_view(),
+        {"action": "approve"},
+        name="brand_portal_request_approve",
+    ),
+    path(
+        "brand-portal/requests/<int:request_id>/decline/",
+        BrandPortalRequestActionView.as_view(),
+        {"action": "decline"},
+        name="brand_portal_request_decline",
+    ),
+    path(
+        "brand-portal/requests/<int:request_id>/revoke/",
+        BrandPortalRequestActionView.as_view(),
+        {"action": "revoke"},
+        name="brand_portal_request_revoke",
+    ),
+    path(
+        "brand-portal/activity/",
+        BrandPortalActivityView.as_view(),
+        name="brand_portal_activity",
+    ),
+    path(
+        "inbound-email/resend/",
+        ResendInboundWebhookView.as_view(),
+        name="inbound_email_resend",
     ),
 ]
