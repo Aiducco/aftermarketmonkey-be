@@ -596,9 +596,42 @@ class IntegrationRequest(django_db_models.Model):
     provider = django_db_models.ForeignKey(Providers, on_delete=django_db_models.CASCADE, related_name="requests")
     created_at = django_db_models.DateTimeField(auto_now_add=True)
 
+    # Direct-brand access requests. status is NULL on a legacy "notify me" row; direct-brand rows always set it.
+    # Nullable (and no backfill) so code from before the feature, which inserts without it, keeps working.
+    STATUS_PENDING = "pending"
+    STATUS_APPROVED = "approved"
+    STATUS_DECLINED = "declined"
+    STATUS_REVOKED = "revoked"
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pending"),
+        (STATUS_APPROVED, "Approved"),
+        (STATUS_DECLINED, "Declined"),
+        (STATUS_REVOKED, "Revoked"),
+    ]
+    status = django_db_models.CharField(max_length=16, null=True, blank=True, choices=STATUS_CHOICES)
+    requested_by = django_db_models.ForeignKey(
+        auth_models.User,
+        on_delete=django_db_models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="direct_brand_requests",
+    )
+    requested_at = django_db_models.DateTimeField(null=True, blank=True)
+    decided_at = django_db_models.DateTimeField(null=True, blank=True)
+    updated_at = django_db_models.DateTimeField(null=True, blank=True)
+    decided_by = django_db_models.ForeignKey(
+        auth_models.User,
+        on_delete=django_db_models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="direct_brand_decisions",
+    )
+    decline_reason = django_db_models.TextField(null=True, blank=True)
+
     class Meta:
         db_table = "integration_requests"
         unique_together = ["company", "provider"]
+        indexes = [django_db_models.Index(fields=["provider", "status"], name="integration_req_prov_status")]
 
 
 class CompanyFeatureFlags(django_db_models.Model):
@@ -3691,6 +3724,125 @@ class MasterPartFitment(django_db_models.Model):
         ]
 
 
+class DirectBrand(django_db_models.Model):
+    """
+    Configuration of a direct brand (a Providers row whose catalog entry is flagged ``direct_brand``): the house
+    company that holds its feed relay folder and shared dealer price rows, the brand's own company (its users
+    approve shops), and where purchase orders and inbound files come from.
+    """
+
+    provider = django_db_models.OneToOneField(
+        Providers, on_delete=django_db_models.PROTECT, related_name="direct_brand_config"
+    )
+    house_company = django_db_models.ForeignKey(
+        Company, on_delete=django_db_models.PROTECT, related_name="direct_brands_housed"
+    )
+    brand_company = django_db_models.OneToOneField(
+        Company,
+        on_delete=django_db_models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="direct_brand_as_brand",
+    )
+    order_email = django_db_models.CharField(max_length=255, null=True, blank=True)
+    inbound_sender_emails = django_db_models.JSONField(default=list, blank=True)
+    ingest_state = django_db_models.JSONField(default=dict, blank=True)
+
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    updated_at = django_db_models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "direct_brands"
+
+
+class DirectBrandPart(django_db_models.Model):
+    """Raw rows of a direct brand's price list (one per SKU), plus its stock snapshot."""
+
+    provider = django_db_models.ForeignKey(
+        Providers, on_delete=django_db_models.CASCADE, related_name="direct_brand_parts"
+    )
+    line = django_db_models.CharField(max_length=32)  # the file's Brand column, title-cased ("Demon", "Rugged")
+    sku = django_db_models.CharField(max_length=255)
+    upc = django_db_models.TextField(null=True, blank=True)
+    category = django_db_models.TextField(null=True, blank=True)
+    description = django_db_models.TextField(null=True, blank=True)
+    dealer_price = django_db_models.DecimalField(max_digits=10, decimal_places=2)
+    msrp = django_db_models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    weight = django_db_models.DecimalField(max_digits=10, decimal_places=3, null=True, blank=True)
+    length = django_db_models.DecimalField(max_digits=10, decimal_places=3, null=True, blank=True)
+    width = django_db_models.DecimalField(max_digits=10, decimal_places=3, null=True, blank=True)
+    height = django_db_models.DecimalField(max_digits=10, decimal_places=3, null=True, blank=True)
+    image_url = django_db_models.TextField(null=True, blank=True)
+    bullet_features = django_db_models.TextField(null=True, blank=True)
+    long_description = django_db_models.TextField(null=True, blank=True)
+    one_line_fitment = django_db_models.TextField(null=True, blank=True)
+    raw_data = django_db_models.JSONField(default=dict, blank=True)
+    # False = dropped from the latest applied price list.
+    active = django_db_models.BooleanField(default=True)
+    # NULL until the first stock file is applied; afterwards a full snapshot (0 when the file does not name the SKU).
+    stock_qty = django_db_models.IntegerField(null=True, blank=True)
+    stock_synced_at = django_db_models.DateTimeField(null=True, blank=True)
+    stock_source_filename = django_db_models.CharField(max_length=255, null=True, blank=True)
+    # MasterPart.id when this ingest created the master (purge marker); plain integer, no FK.
+    created_master_part_id = django_db_models.BigIntegerField(null=True, blank=True)
+    source_filename = django_db_models.CharField(max_length=255, blank=True, default="")
+
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    updated_at = django_db_models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "direct_brand_parts"
+        unique_together = [["provider", "sku"]]
+
+
+class DirectBrandFitment(django_db_models.Model):
+    """
+    Raw fitment rows of a direct brand, keyed by SKU. No unique key: a file's rows are replaced in one transaction.
+    """
+
+    provider = django_db_models.ForeignKey(
+        Providers, on_delete=django_db_models.CASCADE, related_name="direct_brand_fitments"
+    )
+    sku = django_db_models.CharField(max_length=255)
+    year_start = django_db_models.IntegerField(null=True, blank=True)
+    year_end = django_db_models.IntegerField(null=True, blank=True)
+    all_years = django_db_models.BooleanField(default=False)
+    make = django_db_models.CharField(max_length=255, blank=True, default="")
+    model_group = django_db_models.CharField(max_length=255, blank=True, default="")
+    model = django_db_models.CharField(max_length=255, blank=True, default="")
+    submodel = django_db_models.CharField(max_length=255, blank=True, default="")
+    vehicle_type = django_db_models.CharField(max_length=255, blank=True, default="")
+    position = django_db_models.CharField(max_length=255, blank=True, default="")
+    note = django_db_models.TextField(blank=True, default="")
+    engine_base_id = django_db_models.CharField(max_length=255, blank=True, default="")
+    source_file = django_db_models.CharField(max_length=32)
+
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "direct_brand_fitments"
+        indexes = [django_db_models.Index(fields=["provider", "sku"], name="dbf_provider_sku_idx")]
+
+
+class DirectBrandFitmentOwner(django_db_models.Model):
+    """
+    A MasterPart whose fitment a direct brand owns: other sources' MasterPartFitment writes for it are skipped.
+    Written only by the direct-brand reconcile.
+    """
+
+    master_part = django_db_models.OneToOneField(
+        MasterPart, on_delete=django_db_models.CASCADE, primary_key=True, related_name="direct_brand_fitment_owner"
+    )
+    provider = django_db_models.ForeignKey(
+        Providers, on_delete=django_db_models.CASCADE, related_name="direct_brand_fitment_owners"
+    )
+
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "direct_brand_fitment_owners"
+
+
 class CategoryMapping(django_db_models.Model):
     """
     Map a distributor or feed ``source_category`` string to normalized ``category`` and ``overview_category``.
@@ -3797,6 +3949,9 @@ class PartRequestAudit(django_db_models.Model):
     action = django_db_models.CharField(max_length=32)  # 'search' | 'detail'
     search_query = django_db_models.CharField(max_length=512, null=True, blank=True)
     master_part_id = django_db_models.PositiveIntegerField(null=True, blank=True)
+    # Providers.id of the direct brand the viewed part belongs to; plain integer (no FK, no index) so the add stays
+    # a metadata-only change on this large table.
+    direct_brand_provider_id = django_db_models.IntegerField(null=True, blank=True)
 
     created_at = django_db_models.DateTimeField(auto_now_add=True)
 
@@ -4319,6 +4474,58 @@ class NotificationEmailLog(django_db_models.Model):
 
     class Meta:
         db_table = "notification_email_log"
+
+
+class InboundEmail(django_db_models.Model):
+    """
+    One received email (Resend ``email.received`` webhook event) addressed to a direct brand's inbound address.
+    The webhook only records the event; a command fetches the message, checks it and stores the attachments.
+    """
+
+    STATUS_RECEIVED = "received"
+    STATUS_PROCESSING = "processing"
+    STATUS_FAILED = "failed"
+    STATUS_FAILED_FINAL = "failed_final"
+    STATUS_STORED = "stored"
+    STATUS_IGNORED_UNKNOWN_SENDER = "ignored_unknown_sender"
+    STATUS_IGNORED_AUTH_FAILED = "ignored_auth_failed"
+    STATUS_IGNORED_NO_SPREADSHEET = "ignored_no_spreadsheet"
+    STATUS_IGNORED_REJECTED_ATTACHMENT = "ignored_rejected_attachment"
+    FINAL_STATUSES = (
+        STATUS_STORED,
+        STATUS_FAILED_FINAL,
+        STATUS_IGNORED_UNKNOWN_SENDER,
+        STATUS_IGNORED_AUTH_FAILED,
+        STATUS_IGNORED_NO_SPREADSHEET,
+        STATUS_IGNORED_REJECTED_ATTACHMENT,
+    )
+
+    event_id = django_db_models.CharField(max_length=255, unique=True)
+    email_id = django_db_models.CharField(max_length=255, blank=True, default="")
+    from_email = django_db_models.CharField(max_length=255, blank=True, default="")
+    to_emails = django_db_models.JSONField(default=list, blank=True)
+    subject = django_db_models.CharField(max_length=998, blank=True, default="")
+    direct_brand = django_db_models.ForeignKey(
+        DirectBrand,
+        on_delete=django_db_models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="inbound_emails",
+    )
+    status = django_db_models.CharField(max_length=32, default=STATUS_RECEIVED)
+    attempts = django_db_models.IntegerField(default=0)
+    next_attempt_at = django_db_models.DateTimeField(null=True, blank=True)
+    processing_started_at = django_db_models.DateTimeField(null=True, blank=True)
+    # One dict per attachment: name, size, verdict, stored path.
+    attachments = django_db_models.JSONField(default=list, blank=True)
+    error = django_db_models.TextField(null=True, blank=True)
+
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    updated_at = django_db_models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "inbound_emails"
+        indexes = [django_db_models.Index(fields=["status", "next_attempt_at"], name="inbound_status_next_idx")]
 
 
 class PurchaseOrderGroup(django_db_models.Model):
