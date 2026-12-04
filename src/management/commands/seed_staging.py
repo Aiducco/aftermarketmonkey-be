@@ -25,6 +25,7 @@ from django.db import transaction
 from django.db.models import Count
 from django.utils import timezone
 
+from src import constants as src_constants
 from src import enums as src_enums
 from src.api.services import onboarding as onboarding_services
 from src.models import (
@@ -90,8 +91,13 @@ class Command(BaseCommand):
         if generated:
             password = secrets.token_urlsafe(12)
 
+        # A direct brand is connected only by its brand's approval: never pick one for a test shop.
+        direct_brand_kinds = [
+            entry["kind"].value for entry in src_constants.PROVIDER_CATALOG if entry.get("direct_brand")
+        ]
         top_providers = list(
-            ProviderPart.objects.values("provider_id")
+            ProviderPart.objects.exclude(provider__kind__in=direct_brand_kinds)
+            .values("provider_id")
             .annotate(n=Count("id"))
             .order_by("-n", "provider_id")
             .values_list("provider_id", flat=True)[:3]
@@ -107,6 +113,14 @@ class Command(BaseCommand):
             self.stdout.write(
                 f"  {email:22} company_id={company.id} plan={plan:12} providers={providers} priced_parts={priced}"
             )
+
+        call_command(
+            "configure_direct_brand",
+            kind="DEMON",
+            staging_setup=True,
+            password=opts["password"],
+            stdout=self.stdout,
+        )
 
         if generated and created_any:
             self.stdout.write(self.style.WARNING(f"Generated password for new staging users (shown once): {password}"))

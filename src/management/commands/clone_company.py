@@ -21,6 +21,7 @@ from django.contrib.auth.models import User
 from django.core.management.base import BaseCommand
 from django.db import transaction
 
+from src import constants as src_constants
 from src.models import (
     AtechCompanyPricing,
     Company,
@@ -151,6 +152,10 @@ class Command(BaseCommand):
 
             # --- 3. Clone CompanyProviders (credentials) ---
             for cp in source.company_providers.all():
+                # A direct-brand connection exists only by the brand's approval; a clone has none.
+                if (src_constants.catalog_entry_for_kind(cp.provider.kind) or {}).get("direct_brand"):
+                    self.stdout.write(f"  skipped direct brand {cp.provider.name}")
+                    continue
                 CompanyProviders.objects.create(
                     company=new_company,
                     provider=cp.provider,

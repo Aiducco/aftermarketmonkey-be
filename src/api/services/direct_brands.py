@@ -511,3 +511,51 @@ def decline_request(user: auth_models.User, request_id: int, reason: str | None)
             )
         )
         return _request_payload(row)
+
+
+def revoke_request(user: auth_models.User, request_id: int, reason: str | None) -> dict:
+    """
+    A brand user removes an approved shop's access: one transaction that locks the request and the shop's
+    connection, discards the shop's open Demon carts (DRAFT, QUOTED, FAILED purchase orders become DISCARDED; a PO
+    already SUBMITTING is left to finish sending, the revoke email says so), and deactivates the connection like a
+    feed tenant's (credentials cleared, accounts without orders deleted and those with orders kept inactive, main
+    space row deleted), then marks the request revoked. The shop can request again (revoked -> pending). Emails the
+    shop's admins after commit. Returns AccessRequest.
+    Raises DirectBrandError: 403 brand_access_denied, 404 not_found, 400 invalid_status.
+    """
+    direct_brand = _brand_for_caller(user)
+    with transaction.atomic():
+        row = _locked_request(direct_brand, request_id, (src_models.IntegrationRequest.STATUS_APPROVED,))
+        provider = direct_brand.provider
+        connection = (
+            src_models.CompanyProviders.objects.select_for_update()
+            .filter(company_id=row.company_id, provider=provider)
+            .first()
+        )
+        if connection is not None:
+            src_models.PurchaseOrder.objects.filter(
+                company_provider=connection,
+                status__in=[
+                    src_enums.PurchaseOrderStatus.DRAFT.value,
+                    src_enums.PurchaseOrderStatus.QUOTED.value,
+                    src_enums.PurchaseOrderStatus.FAILED.value,
+                ],
+            ).update(
+                status=src_enums.PurchaseOrderStatus.DISCARDED.value,
+                status_name=src_enums.PurchaseOrderStatus.DISCARDED.name,
+                updated_at=timezone.now(),
+            )
+            integrations_services._deactivate_tenant_connection(connection)
+
+        now = timezone.now()
+        row.status = src_models.IntegrationRequest.STATUS_REVOKED
+        row.decided_at = now
+        row.decided_by = user
+        row.decline_reason = (reason or "").strip() or None
+        row.updated_at = now
+        row.save()
+        company = src_models.Company.objects.get(id=row.company_id)
+        transaction.on_commit(
+            lambda: _send_decision_email(src_enums.NotificationEmailType.DIRECT_BRAND_REVOKED, provider, company)
+        )
+        return _request_payload(row)

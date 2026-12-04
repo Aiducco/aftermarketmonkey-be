@@ -129,11 +129,11 @@ class BrandPortalRequestActionView(views.View):
             return _invalid_payload(e)
         except json.JSONDecodeError:
             return _json_response({"message": "Invalid JSON body"}, status=400)
-        if action == "revoke":
-            return _not_implemented()  # BE-9b
         try:
             if action == "approve":
                 data = direct_brands_service.approve_request(request.user, request_id)
+            elif action == "revoke":
+                data = direct_brands_service.revoke_request(request.user, request_id, body.get("reason"))
             else:
                 data = direct_brands_service.decline_request(request.user, request_id, body.get("reason"))
         except direct_brands_service.DirectBrandError as e:

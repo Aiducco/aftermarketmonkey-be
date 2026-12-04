@@ -66,6 +66,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.utils import timezone
 
+from src import constants as src_constants
 from src import enums as src_enums
 from src import models as src_models
 from src.api.services import integrations as integrations_services
@@ -211,6 +212,11 @@ class Command(BaseCommand):
 
                 if provider.kind in skip_kinds:
                     skipped.append("{}: --skip-kinds".format(label))
+                    continue
+
+                # A direct-brand connection exists only by the brand's approval; never copy it to another company.
+                if (src_constants.catalog_entry_for_kind(provider.kind) or {}).get("direct_brand"):
+                    skipped.append("skipped direct brand {}".format(provider.name))
                     continue
 
                 source_feed = credentials_helper.get_feed_credentials(source_cp)

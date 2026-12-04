@@ -34,6 +34,9 @@ rm -rf "$OUT/previous"; [ -d "$OUT/current" ] && mv "$OUT/current" "$OUT/previou
 echo "==> import into the staging database (replaces the catalog, then re-seeds the test companies)"
 manage app python manage.py import_catalog_subset /data/catalog-subset/current --replace --settings=conf.settings_staging
 manage app python manage.py seed_staging --settings=conf.settings_staging
+# The truncate emptied the direct-brand tables (and the seed re-linked the brand): re-ingest the brand's files from
+# /srv/staging/catalog-subset/direct-brands (outside the rotation above) so the catalog is rebuilt before the reindex.
+manage app python manage.py sync_demon --force --settings=conf.settings_staging
 # tires/wheels only index with --rebuild (without a flag they do nothing and exit with an error).
 for c in index_parts_meilisearch index_vehicles_meilisearch "index_tires_meilisearch --rebuild" "index_wheels_meilisearch --rebuild"; do
   # shellcheck disable=SC2086  # $c is a command plus its flag
