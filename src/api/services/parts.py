@@ -429,13 +429,45 @@ def _build_wheel_specs(
     return wheel_spec_display.build_wheel_specs(row)
 
 
+def _decimal_text(value: typing.Optional[decimal.Decimal]) -> typing.Optional[str]:
+    return None if value is None else str(value)
+
+
+def _direct_brand_content(row: src_models.DirectBrandPart) -> typing.Dict[str, typing.Any]:
+    """The direct brand's own content for a part (never the master's). Carries no price: shown to every shop."""
+    features = [f for f in ((line.strip() for line in (row.bullet_features or "").splitlines())) if f]
+    images = (
+        [row.image_url.strip()]
+        if row.image_url and row.image_url.strip().lower().startswith(("http://", "https://"))
+        else []
+    )
+    return {
+        "line": row.line or None,
+        "category": row.category or None,
+        "short_description": row.description or None,
+        "description": row.long_description or None,
+        "features": features,
+        "images": images,
+        "upc": row.upc or None,
+        "msrp": _decimal_text(row.msrp),
+        "weight_kg": _decimal_text(row.weight),
+        "length_cm": _decimal_text(row.length),
+        "width_cm": _decimal_text(row.width),
+        "height_cm": _decimal_text(row.height),
+        "fitment_summary": row.one_line_fitment or None,
+    }
+
+
 def _direct_brand_line_and_fitments(
     provider_parts: typing.List[src_models.ProviderPart],
-) -> typing.Tuple[typing.Optional[str], typing.List[typing.Dict[str, typing.Any]]]:
+) -> typing.Tuple[
+    typing.Optional[str], typing.List[typing.Dict[str, typing.Any]], typing.Optional[typing.Dict[str, typing.Any]]
+]:
     """
-    The direct brand's product line and raw fitment rows for a part, read through the direct brand's ProviderPart (its
-    external id is the SKU). ``provider_parts`` already omits no-price and dropped rows, so a part the brand does not
-    offer gets (None, []). Shown to every shop (no price). Year "All" rows are never returned (plan OQ-10).
+    The direct brand's product line, raw fitment rows and own content for a part, read through the direct brand's
+    ProviderPart (its external id is the SKU). ``provider_parts`` already omits no-price and dropped rows, so a part
+    the brand does not offer gets (None, [], None). Shown to every shop (no price). Year "All" rows are never returned
+    (plan OQ-10).
     """
     for pp in provider_parts:
         if not (pp.provider and (src_constants.catalog_entry_for_kind(pp.provider.kind) or {}).get("direct_brand")):
@@ -443,11 +475,8 @@ def _direct_brand_line_and_fitments(
         sku = pp.provider_external_id
         if not sku:
             continue
-        line = (
-            src_models.DirectBrandPart.objects.filter(provider_id=pp.provider_id, sku=sku)
-            .values_list("line", flat=True)
-            .first()
-        )
+        db_part = src_models.DirectBrandPart.objects.filter(provider_id=pp.provider_id, sku=sku).first()
+        line = db_part.line if db_part else None
         fitments = [
             {
                 "year_start": f.year_start,
@@ -466,8 +495,8 @@ def _direct_brand_line_and_fitments(
                 provider_id=pp.provider_id, sku=sku, all_years=False
             ).order_by("year_start", "make", "model", "id")
         ]
-        return line or None, fitments
-    return None, []
+        return line or None, fitments, _direct_brand_content(db_part) if db_part else None
+    return None, [], None
 
 
 def get_part_detail(
@@ -890,7 +919,11 @@ def get_part_detail(
         )
     )
 
-    base["direct_brand_line"], base["direct_brand_fitments"] = _direct_brand_line_and_fitments(provider_parts)
+    (
+        base["direct_brand_line"],
+        base["direct_brand_fitments"],
+        base["direct_brand_content"],
+    ) = _direct_brand_line_and_fitments(provider_parts)
     base["provider_image_urls"] = _get_all_provider_image_urls()
     base["providers"] = providers_data
     return base
