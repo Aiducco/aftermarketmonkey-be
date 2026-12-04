@@ -217,7 +217,8 @@ def package_state(
     knows this box (UPS/FedEx); False for USPS, OnTrac, trucks and numbers the carrier does not know.
     live_carrier: the signal comes from a carrier we still poll; a live carrier status wins over the age rule below
     (polling itself ends at 30 days). Without a delivered signal, a box older than DELIVERY_NOT_TRACKED_AFTER_DAYS
-    since its ship date, or one whose polling stopped, is "delivery not tracked" (never "delivered"). A reported exception stays an exception.
+    since its ship date, or one whose polling stopped, is "delivery not tracked" (never "delivered").
+    A reported exception stays an exception.
     """
     if delivered:
         return PACKAGE_DELIVERED

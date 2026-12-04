@@ -18,8 +18,8 @@ Unconfirmed, one by one:
     CC, HL and the rest in transit. Unknown codes fall back to words in the description, then to in_transit.
   - ``dateAndTimes[].type`` words: ACTUAL_DELIVERY (delivered time), ESTIMATED_DELIVERY (ETA).
   - Date strings are ISO 8601 WITH an offset ("2026-12-05T20:00:00-06:00"): scan and delivered instants are
-    converted to naive UTC (time_basis utc); the ETA keeps the date as reported (2026-12-05). One without an offset is kept as reported (local); one with only
-    a date is date.
+    converted to naive UTC (time_basis utc); the ETA keeps the date as reported
+    (2026-12-05). One without an offset is kept as reported (local); one with only a date is date.
   - The not-found marker: ``trackResults[0].error.code`` == "TRACKING.TRACKINGNUMBER.NOTFOUND" (any error code
     containing NOTFOUND, or TRACKINGNUMBER with INVALID, or a message saying "not found" / "unable to locate",
     counts). Any other per-number error is a failure, not not_found.
