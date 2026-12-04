@@ -35,7 +35,6 @@ PRICE_COLUMNS: typing.Dict[str, typing.Tuple[str, ...]] = {
     "bullet_features": ("Bullet Features",),
     "pies_features": ("Features for PIES (240 Characters)",),
     "description2": ("DESCRIPTION2",),
-    "long_description": ("New DESCRIPTION with Fitment",),
     "image_url": ("Image Link 1",),
     "one_line_fitment": ("One line fitment",),
 }
@@ -238,8 +237,7 @@ def parse_price_list(data: bytes, product_lines: typing.Optional[typing.Mapping[
                 "image_url": _text(_cell(row, cols.get("image_url"))),
                 "bullet_features": _text(_cell(row, cols.get("bullet_features"))),
                 "pies_features": _text(_cell(row, cols.get("pies_features"))),
-                "long_description": _text(_cell(row, cols.get("long_description")))
-                or _text(_cell(row, cols.get("description2"))),
+                "long_description": _text(_cell(row, cols.get("description2"))),
                 "one_line_fitment": _text(_cell(row, cols.get("one_line_fitment"))),
                 "raw_data": {
                     headers[i]: _json_safe(v)
