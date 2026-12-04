@@ -6,7 +6,7 @@
 # (hundreds of orders a month, 1-4 boxes each), so building it is instant. No Postgres-only SQL.
 # Note: the plan calls the JSON column `carrier_raw`, but `order_packages.carrier_raw` already exists (the distributor's
 # spelling of the carrier), so the new one is `carrier_tracking_raw`.
-# Reverse: drops the index and the 12 columns; carrier tracking data is lost. Only run it by name if this is the last
+# Reverse: drops the index and the 13 columns; carrier tracking data is lost. Only run it by name if this is the last
 # applied migration on the target (`showmigrations src`), otherwise leave the nullable columns in place.
 import django.core.serializers.json
 from django.db import migrations, models
