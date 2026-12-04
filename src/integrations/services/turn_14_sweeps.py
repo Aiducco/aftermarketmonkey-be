@@ -40,6 +40,7 @@ from src.integrations import rate_limit as rate_limit_base
 from src.integrations.services import master_parts
 from src.integrations.services import turn_14 as turn_14_services
 from src.integrations.services import turn_14_global
+from src.integrations.utils.fitment_writes import upsert_master_part_fitments
 
 logger = logging.getLogger(__name__)
 
@@ -416,8 +417,7 @@ def sweep_fitment(
         to_upsert = master_parts._dedupe_master_part_fitments_for_upsert(
             to_upsert, context="Turn14 fitment sweep"
         )
-        pgbulk.upsert(
-            src_models.MasterPartFitment,
+        upsert_master_part_fitments(
             to_upsert,
             unique_fields=[
                 "master_part", "year_start", "year_end", "make", "model",

@@ -27,6 +27,7 @@ from src.integrations.services import ntw as ntw_services
 from src.integrations.services import randys as randys_services
 from src.integrations.services import wps as wps_services
 from src.integrations.utils import images as image_utils
+from src.integrations.utils.fitment_writes import upsert_master_part_fitments
 from src.integrations.utils import master_part_matching as mp_matching
 from src.integrations.services.vossen import dealer_cost_from_price as vossen_dealer_cost_from_price
 from src.integrations.services.wheelpros import dealer_cost_from_msrp
@@ -3640,8 +3641,7 @@ def sync_master_part_fitments_from_thoroughbred() -> None:
             to_upsert = _dedupe_master_part_fitments_for_upsert(
                 to_upsert, context="Thoroughbred fitment batch={}".format(batch_num)
             )
-            pgbulk.upsert(
-                src_models.MasterPartFitment,
+            upsert_master_part_fitments(
                 to_upsert,
                 unique_fields=[
                     "master_part", "year_start", "year_end", "make", "model",
@@ -3946,8 +3946,7 @@ def sync_master_part_fitments_from_rough_country() -> None:
                 to_upsert = _dedupe_master_part_fitments_for_upsert(
                     to_upsert, context="Rough Country fitment batch={}".format(batch_num)
                 )
-                pgbulk.upsert(
-                    src_models.MasterPartFitment,
+                upsert_master_part_fitments(
                     to_upsert,
                     unique_fields=[
                         "master_part", "year_start", "year_end", "make", "model",
@@ -4152,8 +4151,7 @@ def sync_master_part_fitments_from_turn14_vcdb() -> None:
                 to_upsert = _dedupe_master_part_fitments_for_upsert(
                     to_upsert, context="Turn14 VCdb fitment [{}] batch={}".format(worker_label, batch_num)
                 )
-                pgbulk.upsert(
-                    src_models.MasterPartFitment,
+                upsert_master_part_fitments(
                     to_upsert,
                     unique_fields=[
                         "master_part", "year_start", "year_end", "make", "model",
@@ -4344,8 +4342,7 @@ def sync_master_part_fitments_from_pace_catalog_vcdb(
             to_upsert = _dedupe_master_part_fitments_for_upsert(
                 to_upsert, context="PaceCatalog VCdb fitment batch={}".format(batch_num)
             )
-            pgbulk.upsert(
-                src_models.MasterPartFitment,
+            upsert_master_part_fitments(
                 to_upsert,
                 unique_fields=[
                     "master_part", "year_start", "year_end", "make", "model",
@@ -15609,8 +15606,7 @@ def sync_master_part_fitments_from_sb() -> None:
                 to_upsert = _dedupe_master_part_fitments_for_upsert(
                     to_upsert, context="S&B fitment batch={}".format(batch_num)
                 )
-                pgbulk.upsert(
-                    src_models.MasterPartFitment,
+                upsert_master_part_fitments(
                     to_upsert,
                     unique_fields=[
                         "master_part", "year_start", "year_end", "make", "model",
@@ -17439,8 +17435,7 @@ def sync_master_part_fitments_from_xdp() -> None:
             to_upsert = _dedupe_master_part_fitments_for_upsert(
                 to_upsert, context="XDP fitment batch={}".format(batch_num)
             )
-            pgbulk.upsert(
-                src_models.MasterPartFitment,
+            upsert_master_part_fitments(
                 to_upsert,
                 unique_fields=[
                     "master_part", "year_start", "year_end", "make", "model",
@@ -18004,8 +17999,7 @@ def sync_master_part_fitments_from_randys() -> None:
             to_upsert = _dedupe_master_part_fitments_for_upsert(
                 to_upsert, context="RANDYS fitment batch={}".format(batch_num)
             )
-            pgbulk.upsert(
-                src_models.MasterPartFitment,
+            upsert_master_part_fitments(
                 to_upsert,
                 unique_fields=[
                     "master_part", "year_start", "year_end", "make", "model",

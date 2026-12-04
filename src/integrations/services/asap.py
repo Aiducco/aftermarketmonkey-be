@@ -26,6 +26,7 @@ from src.integrations.services.master_parts import (
     _load_category_mapping_by_source,
     _lookup_categories_from_mapping,
 )
+from src.integrations.utils.fitment_writes import upsert_master_part_fitments
 from src.integrations.utils.brand_matching import (
     best_fuzzy_brand_match,
     brands_by_compact_key,
@@ -460,8 +461,7 @@ def _upsert_master_part_fitments(
 
     rows = list(rows_by_key.values())
     if rows:
-        pgbulk.upsert(
-            src_models.MasterPartFitment,
+        upsert_master_part_fitments(
             rows,
             unique_fields=["master_part", "year_start", "year_end", "make", "model", "submodel", "engine", "drive_type"],
             update_fields=["source_provider"],
