@@ -11,8 +11,9 @@ unconfirmed until the CIE (test) credentials exist.
   - Track: GET {base}/api/track/v1/details/{inquiryNumber} with ``Authorization: Bearer``, and the required headers
     ``transId`` (unique per request) and ``transactionSrc``.
   - ``base_url`` is the host only, from UPS_API_BASE_URL: https://wwwcie.ups.com (CIE test) or
-    https://onlinetools.ups.com (production). Must be https on an allowed host (ALLOWED_HOSTS); a path, a trailing slash or ``/api`` is
-    dropped. Redirects are never followed (a 3xx is an error), so the credentials and token cannot be sent to another host.
+    https://onlinetools.ups.com (production). Must be https on an allowed host (ALLOWED_HOSTS); a path, a trailing
+    slash or ``/api`` is dropped. Redirects are never followed (a 3xx is an error), so the credentials and token
+    cannot be sent to another host.
   - Every Track call first takes a slot from ``carrier:ups:day`` and ``carrier:ups:hour`` (rate_limit.acquire raises
     RateBudgetExhausted when one is spent; nothing is sent then). A 401 gets one token refresh and one more call,
     which is charged again. There are no other retries: the poller tries the box again on its next run.
