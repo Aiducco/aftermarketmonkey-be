@@ -17,6 +17,7 @@ _LOCK_KEY = "lock:poll_carrier_tracking"
 # Above the worst run, short enough that a crashed run does not block the next ones for long. The lock holds a token,
 # so a run that outlives it never frees the lock of the run that took over.
 _LOCK_SECONDS = 1200
+_MAX_DRY_RUN_NUMBERS = 30
 
 
 class Command(BaseCommand):
@@ -24,15 +25,29 @@ class Command(BaseCommand):
         "Poll UPS and FedEx for the boxes of orders of companies whose plan includes order tracking and write the "
         "carrier status, ETA, delivered time and scan events back (one call per distinct carrier + number; FedEx in "
         "batches of 30). Exits at once unless CARRIER_TRACKING_ENABLED is true. One run at a time (cache lock). "
-        "--dry-run (with --carrier and --tracking-number) asks the carrier about those numbers, prints the answer and "
-        "writes nothing, so it also works while CARRIER_TRACKING_ENABLED is false; --dry-run alone lists what a run "
-        "would ask. See carrier_tracking's module docstring."
+        "--dry-run --carrier UPS|FEDEX --tracking-number N... (at most 30) CALLS THE CARRIER FOR REAL (one request per "
+        "number for UPS, one for the batch for FedEx, spending the carrier's API quota), prints the answer and writes "
+        "nothing to the database; it works while CARRIER_TRACKING_ENABLED is false. --dry-run alone lists what a run "
+        "would ask without calling anyone. See carrier_tracking's module docstring."
     )
 
     def add_arguments(self, parser):
-        parser.add_argument("--dry-run", action="store_true", help="Write nothing (no events, no package updates).")
-        parser.add_argument("--carrier", choices=[c.lower() for c in registry.tracked_carrier_codes()])
-        parser.add_argument("--tracking-number", nargs="+", help="Numbers to ask about (with --dry-run).")
+        parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Write nothing (no events, no package updates). With --tracking-number it still calls the carrier.",
+        )
+        parser.add_argument(
+            "--carrier",
+            type=str.lower,
+            choices=[c.lower() for c in registry.tracked_carrier_codes()],
+            help="ups or fedex, any case (with --dry-run).",
+        )
+        parser.add_argument(
+            "--tracking-number",
+            nargs="+",
+            help="At most 30 numbers to ask the carrier about FOR REAL (with --dry-run).",
+        )
         parser.add_argument("--limit", type=int, default=None, help="Most carrier requests in this run.")
 
     def handle(self, *args, **options):
@@ -89,10 +104,17 @@ class Command(BaseCommand):
         if not options["carrier"]:
             raise CommandError("--tracking-number needs --carrier ups|fedex")
         code = options["carrier"].upper()
-        provider = registry.provider_for(code)
+        provider = registry.provider_for(
+            code, charge_budget=False
+        )  # no Postgres-backed counters: dry run writes nothing
         if provider is None or not provider.is_configured():
             raise CommandError("{} is not configured (client id, secret and base URL settings are empty).".format(code))
-        numbers = list(dict.fromkeys(n.strip() for n in numbers if n.strip()))
+        numbers = list(dict.fromkeys(carrier_tracking.normalize_number(n) for n in numbers if n.strip()))
+        if len(numbers) > _MAX_DRY_RUN_NUMBERS:
+            raise CommandError("at most {} tracking numbers per dry run".format(_MAX_DRY_RUN_NUMBERS))
+        for number in [n for n in numbers if not carrier_tracking.valid_number(n)]:
+            self.stdout.write("{}: invalid (8-40 letters or digits), not sent".format(number))
+        numbers = [n for n in numbers if carrier_tracking.valid_number(n)]
         for i in range(0, len(numbers), provider.max_batch):
             batch = numbers[i : i + provider.max_batch]
             self.stdout.write("dry run: asking {} about {} number(s) in one request".format(provider.key, len(batch)))
