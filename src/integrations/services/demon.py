@@ -4,11 +4,13 @@ raw tables (``DirectBrandPart``, ``DirectBrandFitment``). Nothing here touches M
 the propagation into those (``sync_derived_from_demon``) is a separate step that runs after ``fetch_and_save_demon``.
 """
 import datetime
+import json
 import logging
 import typing
 from decimal import Decimal
 
-from django.db import transaction
+from django.db import connection, transaction
+from django.db.models import Count
 from django.utils import timezone
 
 from src import constants, enums
@@ -638,3 +640,722 @@ def fetch_and_save_demon(
     }
     run.save_state()
     return DemonIngestResult(run.lines, run.errors, parts_upserted, fitment_rows, stock_status)
+
+
+# ----------------------------------------------------------------------------------------------
+# Propagation into MasterPart / ProviderPart / inventory / house price / fitment
+#
+# Ownership on a MasterPart Meyer (or another distributor) also carries: Demon never changes brand, part_number,
+# sku or aaia_code of an existing row and only fills blank description / image_url / gtin / category; it writes only
+# its own ProviderPart, inventory and house price rows; and its fitment is authoritative for the masters it owns.
+# ----------------------------------------------------------------------------------------------
+PROPAGATE_BATCH = 500
+HOUSE_PRICE_BATCH = 1000
+FITMENT_UPSERT_BATCH = 2000
+MASTER_FITMENT_TEXT_MAX = 128  # MasterPartFitment.make / model
+
+# Command that re-adds each source's fitment after a purge, by Providers.kind (BrandProviderKind value).
+FITMENT_RESTORE_COMMANDS: typing.Dict[int, str] = {
+    enums.BrandProviderKind.TURN_14.value: "sync_turn14_fitment_sweep / sync_master_part_fitments_from_turn14_vcdb "
+    "/ sync_master_part_fitments_from_pace_catalog_vcdb",
+    enums.BrandProviderKind.THOROUGHBRED_DIESEL.value: "sync_master_part_fitments_from_thoroughbred",
+    enums.BrandProviderKind.RANDYS_WORLDWIDE.value: "sync_master_part_fitments_from_randys",
+    enums.BrandProviderKind.XDP.value: "sync_master_part_fitments_from_xdp",
+    enums.BrandProviderKind.ASAP_NETWORK.value: "sync_asap_network",
+    enums.BrandProviderKind.SB.value: "the S&B step of ingest_all_providers",
+    enums.BrandProviderKind.ROUGH_COUNTRY.value: "the Rough Country step of ingest_all_providers",
+}
+FITMENT_RESTORE_FALLBACK = (
+    "sync_turn14_fitment_sweep, sync_master_part_fitments_from_turn14_vcdb, "
+    "sync_master_part_fitments_from_pace_catalog_vcdb, sync_master_part_fitments_from_thoroughbred, "
+    "sync_master_part_fitments_from_randys, sync_master_part_fitments_from_xdp, "
+    "sync_master_part_fitments_from_summit, sync_asap_network, or the S&B / Rough Country step of ingest_all_providers"
+)
+
+
+def _decimal_text(value: typing.Optional[Decimal]) -> typing.Optional[str]:
+    return "{:g}".format(value) if value is not None else None
+
+
+def _product_details(part: src_models.DirectBrandPart) -> typing.List[typing.Dict[str, typing.Any]]:
+    dims = [part.length, part.width, part.height]
+    dimensions = " x ".join(_decimal_text(d) for d in dims) if all(d is not None for d in dims) else None
+    return [
+        {"key": "sku", "label": "SKU", "value": part.sku},
+        {"key": "upc", "label": "UPC", "value": part.upc or None},
+        {"key": "line", "label": "Line", "value": part.line},
+        {"key": "weight", "label": "Weight (kg)", "value": _decimal_text(part.weight)},
+        {"key": "dimensions", "label": "Dimensions L x W x H (cm)", "value": dimensions},
+        {"key": "fitment", "label": "Fitment", "value": part.one_line_fitment or None},
+        {"key": "features", "label": "Features", "value": part.bullet_features or None},
+    ]
+
+
+def _fill_master_blanks(rows: typing.List[typing.Tuple[typing.Any, ...]]) -> None:
+    """``rows``: (master_part_id, description, image_url, gtin, category). Fills only fields that are NULL or ''."""
+    if not rows:
+        return
+    placeholders = ", ".join(["(%s::bigint, %s::text, %s::text, %s::text, %s::text)"] * len(rows))
+    params = [x for row in rows for x in row]
+    sql = """
+        UPDATE master_parts mp SET
+            description = CASE WHEN COALESCE(mp.description, '') = '' AND COALESCE(v.description, '') <> ''
+                               THEN v.description ELSE mp.description END,
+            image_url = CASE WHEN COALESCE(mp.image_url, '') = '' AND COALESCE(v.image_url, '') <> ''
+                             THEN v.image_url ELSE mp.image_url END,
+            gtin = CASE WHEN COALESCE(mp.gtin, '') = '' AND COALESCE(v.gtin, '') <> ''
+                        THEN v.gtin ELSE mp.gtin END,
+            category = CASE WHEN COALESCE(mp.category, '') = '' AND COALESCE(v.category, '') <> ''
+                            THEN v.category ELSE mp.category END,
+            updated_at = NOW()
+        FROM (VALUES {}) AS v(id, description, image_url, gtin, category)
+        WHERE mp.id = v.id AND (
+            (COALESCE(mp.description, '') = '' AND COALESCE(v.description, '') <> '')
+            OR (COALESCE(mp.image_url, '') = '' AND COALESCE(v.image_url, '') <> '')
+            OR (COALESCE(mp.gtin, '') = '' AND COALESCE(v.gtin, '') <> '')
+            OR (COALESCE(mp.category, '') = '' AND COALESCE(v.category, '') <> '')
+        )
+    """.format(
+        placeholders
+    )
+    with connection.cursor() as cursor:
+        cursor.execute(sql, params)
+
+
+def _fill_master_data_blanks(rows: typing.List[typing.Tuple[typing.Any, ...]]) -> None:
+    """``rows``: (master_part_id, long description, images as JSON text). Fills only blank fields of an existing row."""
+    if not rows:
+        return
+    placeholders = ", ".join(["(%s::bigint, %s::text, %s::jsonb)"] * len(rows))
+    params = [x for row in rows for x in row]
+    sql = """
+        UPDATE master_part_data d SET
+            description = CASE WHEN COALESCE(d.description, '') = '' AND COALESCE(v.description, '') <> ''
+                               THEN v.description ELSE d.description END,
+            images = CASE WHEN (d.images IS NULL OR d.images = '[]'::jsonb OR d.images = 'null'::jsonb)
+                               AND v.images IS NOT NULL THEN v.images ELSE d.images END,
+            updated_at = NOW()
+        FROM (VALUES {}) AS v(master_part_id, description, images)
+        WHERE d.master_part_id = v.master_part_id AND (
+            (COALESCE(d.description, '') = '' AND COALESCE(v.description, '') <> '')
+            OR ((d.images IS NULL OR d.images = '[]'::jsonb OR d.images = 'null'::jsonb) AND v.images IS NOT NULL)
+        )
+    """.format(
+        placeholders
+    )
+    with connection.cursor() as cursor:
+        cursor.execute(sql, params)
+
+
+def _propagate_parts(
+    provider: src_models.Providers, brand_id: int, summary: typing.Dict[str, typing.Any]
+) -> typing.Set[str]:
+    """
+    Active ``DirectBrandPart`` rows -> MasterPart (exact, normalized/sku/barcode ladder, else create), blank-only
+    fills, MasterPartData, the Demon ProviderPart and its inventory. Returns the SKUs that got a ProviderPart.
+    """
+    import pgbulk
+
+    from src.integrations.services import master_parts
+    from src.integrations.utils import master_part_matching as mp_matching
+
+    category_by_source = master_parts._load_category_mapping_by_source()
+    aaia_code = src_models.Brands.objects.filter(id=brand_id).values_list("aaia_code", flat=True).first()
+    exact = ladder = created = collisions = inventory_rows = 0
+    claimed: typing.Dict[int, str] = {}
+    placed_skus: typing.Set[str] = set()
+    last_id = 0
+    while True:
+        batch = list(
+            src_models.DirectBrandPart.objects.filter(provider=provider, active=True, id__gt=last_id).order_by("id")[
+                :PROPAGATE_BATCH
+            ]
+        )
+        if not batch:
+            break
+        last_id = batch[-1].id
+        by_sku = {part.sku: part for part in batch}
+        pairs = [(brand_id, sku) for sku in by_sku]
+        existing_by_key: typing.Dict[typing.Tuple[int, str], typing.Optional[int]] = {
+            (brand_id, part_number): master_id
+            for part_number, master_id in src_models.MasterPart.objects.filter(
+                brand_id=brand_id, part_number__in=list(by_sku)
+            ).values_list("part_number", "id")
+        }
+        exact_keys = set(existing_by_key)
+        exact += len(exact_keys)
+        ladder += mp_matching.extend_with_normalized_matches(
+            existing_by_key,
+            pairs,
+            {(brand_id, sku): part.upc for sku, part in by_sku.items()},
+            provider_id=provider.id,
+            provider_kind=enums.BrandProviderKind.DEMON.value,
+            sku_by_key={(brand_id, sku): sku for sku in by_sku},
+            external_id_by_key={(brand_id, sku): sku for sku in by_sku},
+        )
+        # One master carries one Demon ProviderPart. A master already taken by another SKU (this run, or an earlier
+        # run under a different external id) is not shared: a ladder match then becomes a new master, an exact
+        # match (the part number is taken) is skipped and counted.
+        taken_in_db = dict(
+            src_models.ProviderPart.objects.filter(
+                provider=provider, master_part_id__in=[m for m in existing_by_key.values() if m]
+            ).values_list("master_part_id", "provider_external_id")
+        )
+        for key in pairs:
+            master_id = existing_by_key.get(key)
+            if master_id is None:
+                continue
+            owner_sku = claimed.get(master_id) or taken_in_db.get(master_id)
+            if owner_sku not in (None, key[1]):
+                logger.warning(
+                    "{} master {} is already Demon SKU {}; SKU {} not attached".format(
+                        _LOG_PREFIX, master_id, owner_sku, key[1]
+                    )
+                )
+                existing_by_key[key] = None
+                if key in exact_keys:
+                    collisions += 1
+                    exact -= 1
+                    existing_by_key[key] = -1  # exact part number is taken: skip, do not create
+                else:
+                    ladder -= 1
+            else:
+                claimed[master_id] = key[1]
+
+        provider_parts_by_sku: typing.Dict[str, src_models.ProviderPart] = {}
+        master_by_sku: typing.Dict[str, int] = {}
+        category_by_sku: typing.Dict[str, typing.Tuple[typing.Optional[str], typing.Optional[str]]] = {}
+        new_masters = []
+        for sku, part in by_sku.items():
+            master_id = existing_by_key.get((brand_id, sku))
+            if master_id == -1:
+                continue
+            category, overview = master_parts._lookup_categories_from_mapping(part.category, category_by_source)
+            if category is None:
+                category = (part.category or "").strip() or None
+            category_by_sku[sku] = (category, overview)
+            if master_id is not None:
+                master_by_sku[sku] = master_id
+            else:
+                new_masters.append(
+                    src_models.MasterPart(
+                        brand_id=brand_id,
+                        part_number=sku,
+                        sku=sku,
+                        gtin=part.upc or None,
+                        description=part.description or None,
+                        image_url=part.image_url or None,
+                        category=category,
+                        aaia_code=aaia_code,
+                    )
+                )
+
+        if new_masters:
+            pgbulk.upsert(src_models.MasterPart, new_masters, unique_fields=["brand", "part_number"], update_fields=[])
+            created_ids = dict(
+                src_models.MasterPart.objects.filter(
+                    brand_id=brand_id, part_number__in=[mp.part_number for mp in new_masters]
+                ).values_list("part_number", "id")
+            )
+            for sku, master_id in created_ids.items():
+                master_by_sku[sku] = master_id
+            created += len(created_ids)
+            to_mark = []
+            for sku, master_id in created_ids.items():
+                by_sku[sku].created_master_part_id = master_id
+                to_mark.append(by_sku[sku])
+            src_models.DirectBrandPart.objects.bulk_update(to_mark, ["created_master_part_id"])
+
+        # Blank-only fills on masters that already existed (a created master already carries these values).
+        new_skus = {mp.part_number for mp in new_masters}
+        _fill_master_blanks(
+            [
+                (
+                    master_by_sku[sku],
+                    by_sku[sku].description,
+                    by_sku[sku].image_url,
+                    by_sku[sku].upc,
+                    category_by_sku[sku][0],
+                )
+                for sku in master_by_sku
+                if sku not in new_skus
+            ]
+        )
+
+        data_rows = []
+        for sku, master_id in master_by_sku.items():
+            part = by_sku[sku]
+            data_rows.append(
+                src_models.MasterPartData(
+                    master_part_id=master_id,
+                    description=part.long_description or None,
+                    images=[part.image_url] if part.image_url else None,
+                    source_provider=provider,
+                    source_external_id=sku,
+                )
+            )
+        if data_rows:
+            pgbulk.upsert(src_models.MasterPartData, data_rows, unique_fields=["master_part"], update_fields=[])
+            _fill_master_data_blanks(
+                [
+                    (row.master_part_id, row.description, json.dumps(row.images) if row.images else None)
+                    for row in data_rows
+                ]
+            )
+
+        for sku, master_id in master_by_sku.items():
+            part = by_sku[sku]
+            category, overview = category_by_sku[sku]
+            provider_parts_by_sku[sku] = src_models.ProviderPart(
+                master_part=src_models.MasterPart(id=master_id),
+                provider=provider,
+                provider_external_id=sku,
+                distributor_refreshed_at=part.updated_at,
+                category=category,
+                overview_category=overview,
+                product_details=_product_details(part),
+                is_discontinued=False,
+            )
+        if provider_parts_by_sku:
+            pgbulk.upsert(
+                src_models.ProviderPart,
+                list(provider_parts_by_sku.values()),
+                unique_fields=["master_part", "provider"],
+                update_fields=[
+                    "provider_external_id",
+                    "distributor_refreshed_at",
+                    "category",
+                    "overview_category",
+                    "product_details",
+                    "is_discontinued",
+                ],
+            )
+            placed_skus.update(provider_parts_by_sku)
+
+            # Inventory: only for SKUs a stock file has named (no row, not a zero row, before the first file).
+            stocked = {sku: by_sku[sku] for sku in provider_parts_by_sku if by_sku[sku].stock_qty is not None}
+            if stocked:
+                pp_ids = dict(
+                    src_models.ProviderPart.objects.filter(
+                        provider=provider, provider_external_id__in=list(stocked)
+                    ).values_list("provider_external_id", "id")
+                )
+                now = timezone.now()
+                inventory = [
+                    src_models.ProviderPartInventory(
+                        provider_part=src_models.ProviderPart(id=pp_ids[sku]),
+                        warehouse_total_qty=part.stock_qty,
+                        manufacturer_inventory=None,
+                        manufacturer_esd=None,
+                        warehouse_availability=None,
+                        last_synced_at=part.stock_synced_at or now,
+                        updated_at=now,
+                    )
+                    for sku, part in stocked.items()
+                    if sku in pp_ids
+                ]
+                pgbulk.upsert(
+                    src_models.ProviderPartInventory,
+                    inventory,
+                    unique_fields=["provider_part"],
+                    update_fields=["warehouse_total_qty", "last_synced_at", "updated_at"],
+                )
+                inventory_rows += len(inventory)
+
+    # Dropped SKUs: only Demon's own ProviderPart is flagged (a master is never discontinued).
+    inactive = list(
+        src_models.DirectBrandPart.objects.filter(provider=provider, active=False).values_list("sku", flat=True)
+    )
+    discontinued = 0
+    for start in range(0, len(inactive), PROPAGATE_BATCH):
+        discontinued += src_models.ProviderPart.objects.filter(
+            provider=provider, provider_external_id__in=inactive[start : start + PROPAGATE_BATCH]
+        ).update(is_discontinued=True, updated_at=timezone.now())
+    summary.update(
+        exact=exact,
+        ladder=ladder,
+        created=created,
+        collisions=collisions,
+        discontinued=discontinued,
+        inventory_rows=inventory_rows,
+    )
+    return placed_skus
+
+
+def sync_demon_house_pricing() -> typing.Dict[str, int]:
+    """
+    The one stored dealer price: company 58's (the house company's) ``ProviderPartCompanyPricing`` row per active Demon
+    ``ProviderPart`` (cost = dealer price, msrp), house rows of dropped SKUs deleted, then the house connection marked
+    ``initial_sync_completed`` / CONNECTED. Idempotent; never touches another company's rows.
+    """
+    import pgbulk
+
+    provider = _provider()
+    direct_brand = src_models.DirectBrand.objects.filter(provider=provider).first()
+    if direct_brand is None:
+        raise exceptions.DemonException("Demon provider {} has no DirectBrand row.".format(provider.id))
+    house_id = direct_brand.house_company_id
+    pp_by_sku = dict(
+        src_models.ProviderPart.objects.filter(provider=provider).values_list("provider_external_id", "id")
+    )
+    now = timezone.now()
+    written = zero = 0
+    last_id = 0
+    while True:
+        parts = list(
+            src_models.DirectBrandPart.objects.filter(provider=provider, active=True, id__gt=last_id).order_by("id")[
+                :HOUSE_PRICE_BATCH
+            ]
+        )
+        if not parts:
+            break
+        last_id = parts[-1].id
+        rows = [
+            src_models.ProviderPartCompanyPricing(
+                provider_part=src_models.ProviderPart(id=pp_by_sku[part.sku]),
+                company_id=house_id,
+                cost=part.dealer_price,
+                msrp=part.msrp,
+                last_synced_at=now,
+            )
+            for part in parts
+            if part.sku in pp_by_sku
+        ]
+        zero += sum(1 for row in rows if row.cost == 0)
+        if rows:
+            pgbulk.upsert(
+                src_models.ProviderPartCompanyPricing,
+                rows,
+                unique_fields=["provider_part", "company"],
+                update_fields=["cost", "msrp", "last_synced_at", "updated_at"],
+            )
+            written += len(rows)
+    inactive = list(
+        src_models.DirectBrandPart.objects.filter(provider=provider, active=False).values_list("sku", flat=True)
+    )
+    deleted = 0
+    for start in range(0, len(inactive), HOUSE_PRICE_BATCH):
+        deleted += src_models.ProviderPartCompanyPricing.objects.filter(
+            company_id=house_id,
+            provider_part__provider=provider,
+            provider_part__provider_external_id__in=inactive[start : start + HOUSE_PRICE_BATCH],
+        )._raw_delete(src_models.ProviderPartCompanyPricing.objects.db)
+    src_models.CompanyProviders.objects.filter(company_id=house_id, provider=provider).update(
+        initial_sync_completed=True,
+        status=enums.CompanyProviderConnectionStatus.CONNECTED.value,
+        status_name=enums.CompanyProviderConnectionStatus.CONNECTED.name,
+        status_checked_at=now,
+    )
+    return {"house_price_rows": written, "zero_price": zero, "house_price_deleted": deleted}
+
+
+def _lock_fitment_exclusive() -> None:
+    from src.integrations.utils import fitment_writes
+
+    if connection.vendor == "postgresql":
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [fitment_writes.DIRECT_BRAND_FITMENT_LOCK])
+
+
+def reconcile_demon_fitment(provider: src_models.Providers) -> typing.Dict[str, typing.Any]:
+    """
+    Make every owned master's MasterPartFitment rows exactly Demon's file (the fitment authority). A master is owned when
+    its Demon ProviderPart has at least one non-"All" Demon fitment row. Model column -> ``model``; submodel, engine and
+    drive type stay empty (OQ-6); Year "All" rows create nothing (OQ-10). One transaction under the exclusive advisory
+    lock the shared fitment writer takes in shared mode.
+
+    The upsert here is Django's ``bulk_create(update_conflicts=True)`` rather than the guarded writer: the guard would
+    drop exactly the rows this reconcile owns.
+    """
+    pp_master = dict(
+        src_models.ProviderPart.objects.filter(provider=provider).values_list("provider_external_id", "master_part_id")
+    )
+    keys: typing.Set[typing.Tuple] = set()
+    all_years = skipped_blank = 0
+    no_part: typing.Set[str] = set()
+    raw = src_models.DirectBrandFitment.objects.filter(provider=provider).values_list(
+        "sku", "year_start", "year_end", "all_years", "make", "model"
+    )
+    for sku, year_start, year_end, is_all, make, model in raw.iterator():
+        if is_all:
+            all_years += 1
+            continue
+        master_id = pp_master.get(sku)
+        if master_id is None:
+            no_part.add(sku)
+            continue
+        make = (make or "").strip()[:MASTER_FITMENT_TEXT_MAX]
+        model = (model or "").strip()[:MASTER_FITMENT_TEXT_MAX]
+        if year_start is None or year_end is None or not make or not model:
+            skipped_blank += 1
+            continue
+        keys.add((master_id, year_start, year_end, make, model))
+    owned = {key[0] for key in keys}
+    sorted_keys = sorted(keys)
+
+    replaced: typing.Dict[int, int] = {}
+    with transaction.atomic():
+        _lock_fitment_exclusive()
+        previous_owners = set(
+            src_models.DirectBrandFitmentOwner.objects.filter(provider=provider).values_list(
+                "master_part_id", flat=True
+            )
+        )
+        src_models.DirectBrandFitmentOwner.objects.filter(provider=provider).exclude(master_part_id__in=owned).delete()
+        src_models.DirectBrandFitmentOwner.objects.bulk_create(
+            [
+                src_models.DirectBrandFitmentOwner(master_part_id=master_id, provider=provider)
+                for master_id in sorted(owned - previous_owners)
+            ],
+            ignore_conflicts=True,
+        )
+        # Rows first (identical rows left by another source are taken over, keeping their ids), then every other
+        # source's remaining row on an owned master goes.
+        for start in range(0, len(sorted_keys), FITMENT_UPSERT_BATCH):
+            src_models.MasterPartFitment.objects.bulk_create(
+                [
+                    src_models.MasterPartFitment(
+                        master_part_id=master_id,
+                        year_start=year_start,
+                        year_end=year_end,
+                        make=make,
+                        model=model,
+                        submodel="",
+                        engine="",
+                        drive_type="",
+                        source_provider=provider,
+                    )
+                    for master_id, year_start, year_end, make, model in sorted_keys[
+                        start : start + FITMENT_UPSERT_BATCH
+                    ]
+                ],
+                update_conflicts=True,
+                unique_fields=[
+                    "master_part",
+                    "year_start",
+                    "year_end",
+                    "make",
+                    "model",
+                    "submodel",
+                    "engine",
+                    "drive_type",
+                ],
+                update_fields=["source_provider", "updated_at"],
+            )
+        others = src_models.MasterPartFitment.objects.filter(master_part_id__in=owned).exclude(source_provider=provider)
+        for row in others.values("source_provider_id").annotate(n=Count("id")):
+            replaced[row["source_provider_id"] or 0] = row["n"]
+        others.delete()
+        # Demon rows the file no longer has (or that left the owner set).
+        stale_ids = [
+            row_id
+            for row_id, master_id, year_start, year_end, make, model, submodel, engine, drive_type in (
+                src_models.MasterPartFitment.objects.filter(
+                    master_part_id__in=owned, source_provider=provider
+                ).values_list(
+                    "id",
+                    "master_part_id",
+                    "year_start",
+                    "year_end",
+                    "make",
+                    "model",
+                    "submodel",
+                    "engine",
+                    "drive_type",
+                )
+            )
+            if (master_id, year_start, year_end, make, model) not in keys or submodel or engine or drive_type
+        ]
+        removed_stale = len(stale_ids)
+        for start in range(0, len(stale_ids), FITMENT_UPSERT_BATCH):
+            src_models.MasterPartFitment.objects.filter(id__in=stale_ids[start : start + FITMENT_UPSERT_BATCH]).delete()
+        removed_unowned, _ = (
+            src_models.MasterPartFitment.objects.filter(source_provider=provider)
+            .exclude(master_part_id__in=owned)
+            .delete()
+        )
+    names = dict(src_models.Providers.objects.filter(id__in=[i for i in replaced if i]).values_list("id", "name"))
+    return {
+        "rows": len(keys),
+        "owned": len(owned),
+        "all_years": all_years,
+        "skus_without_part": len(no_part),
+        "skipped_blank": skipped_blank,
+        "removed_stale": removed_stale,
+        "removed_unowned": removed_unowned,
+        "replaced": {
+            str(pid): {"name": names.get(pid, "none") if pid else "none", "rows": n} for pid, n in replaced.items()
+        },
+    }
+
+
+def _save_propagation_state(summary: typing.Dict[str, typing.Any], fitment: typing.Dict[str, typing.Any]) -> None:
+    direct_brand = src_models.DirectBrand.objects.get(provider=_provider())
+    state = dict(direct_brand.ingest_state or {})
+    fitment_state = dict(state.get("fitment") or {})
+    cumulative = {k: dict(v) for k, v in (fitment_state.get("replaced_by_source") or {}).items()}
+    for pid, info in fitment["replaced"].items():
+        entry = cumulative.setdefault(pid, {"name": info["name"], "rows": 0})
+        entry["rows"] += info["rows"]
+    fitment_state["replaced_by_source"] = cumulative  # every source ever replaced: what a purge must restore
+    state["fitment"] = fitment_state
+    state["propagation"] = dict(
+        summary, at=timezone.now().isoformat(), fitment={k: v for k, v in fitment.items() if k != "replaced"}
+    )
+    direct_brand.ingest_state = state
+    direct_brand.save(update_fields=["ingest_state", "updated_at"])
+
+
+def propagate_demon() -> typing.List[str]:
+    """
+    Raw Demon tables -> MasterPart / ProviderPart / inventory / house price / fitment. Returns summary lines.
+    Raises ``DemonBrandResolutionError`` (nothing written) unless the provider has exactly one brand link.
+    """
+    provider = _provider()
+    brand_id = resolve_brand_id(provider)
+    summary: typing.Dict[str, typing.Any] = {"brand_id": brand_id}
+    _propagate_parts(provider, brand_id, summary)
+    # The house price follows the ProviderPart upsert in the same call: approval shows prices at once.
+    summary.update(sync_demon_house_pricing())
+    fitment = reconcile_demon_fitment(provider)
+    summary["provider_parts"] = src_models.ProviderPart.objects.filter(provider=provider).count()
+    _save_propagation_state(summary, fitment)
+    owners = src_models.DirectBrandFitmentOwner.objects.filter(provider=provider).count()
+    return [
+        "propagated: parts={} exact={} ladder={} created={} collisions={} discontinued={}".format(
+            summary["provider_parts"],
+            summary["exact"],
+            summary["ladder"],
+            summary["created"],
+            summary["collisions"],
+            summary["discontinued"],
+        ),
+        "inventory_rows={} house_price_rows={} zero_price={}".format(
+            summary["inventory_rows"], summary["house_price_rows"], summary["zero_price"]
+        ),
+        "fitment: rows={} owned={} not_owned_demon_parts={} all_years_not_propagated={} skus_without_part={} "
+        "skipped_blank={} replaced_by_source={}".format(
+            fitment["rows"],
+            owners,
+            summary["provider_parts"] - owners,
+            fitment["all_years"],
+            fitment["skus_without_part"],
+            fitment["skipped_blank"],
+            {v["name"]: v["rows"] for v in fitment["replaced"].values()} or "none",
+        ),
+    ]
+
+
+def purge_demon(dry_run: bool = True) -> typing.List[str]:
+    """
+    Rollback aid: undo the propagation. Deletes Demon ``ProviderPart``s without PO lines (the rest are discontinued and
+    zeroed), Demon's house price rows, its MasterPartFitment rows and owner rows (the reverse of the reconcile), and a
+    ``MasterPart`` only when Demon created it and nothing else references it. Fields Demon filled on shared masters stay.
+    The raw ``DirectBrand*`` tables are not touched. Prints what restores the other sources' fitment.
+    """
+    provider = _provider()
+    demon_pps = list(src_models.ProviderPart.objects.filter(provider=provider).values_list("id", "master_part_id"))
+    pp_ids = [pp_id for pp_id, _ in demon_pps]
+    with_po: typing.Set[int] = set()
+    for start in range(0, len(pp_ids), PROPAGATE_BATCH):
+        chunk = pp_ids[start : start + PROPAGATE_BATCH]
+        with_po.update(
+            src_models.PurchaseOrderLineItem.objects.filter(provider_part_id__in=chunk).values_list(
+                "provider_part_id", flat=True
+            )
+        )
+        with_po.update(
+            src_models.PurchaseOrderLineItem.objects.filter(kit_source_provider_part_id__in=chunk)
+            .exclude(kit_source_provider_part_id=None)
+            .values_list("kit_source_provider_part_id", flat=True)
+        )
+    deletable_pp = {pp_id: master_id for pp_id, master_id in demon_pps if pp_id not in with_po}
+    kept_pp = [pp_id for pp_id in pp_ids if pp_id in with_po]
+    touched_masters = set(deletable_pp.values())
+    created_marks = set(
+        src_models.DirectBrandPart.objects.filter(provider=provider, created_master_part_id__isnull=False).values_list(
+            "created_master_part_id", flat=True
+        )
+    )
+    candidates = sorted(touched_masters & created_marks)
+    deletable_masters: typing.List[int] = []
+    for start in range(0, len(candidates), PROPAGATE_BATCH):
+        chunk = candidates[start : start + PROPAGATE_BATCH]
+        other_rows = set(
+            src_models.ProviderPart.objects.filter(master_part_id__in=chunk)
+            .exclude(id__in=list(deletable_pp))
+            .values_list("master_part_id", flat=True)
+        )
+        sm_rows = set(
+            src_models.ShopMonkeySyncPart.objects.filter(master_part_id__in=chunk).values_list(
+                "master_part_id", flat=True
+            )
+        )
+        deletable_masters.extend(m for m in chunk if m not in other_rows and m not in sm_rows)
+    shared_masters = touched_masters - set(deletable_masters)
+    fitment_qs = src_models.MasterPartFitment.objects.filter(source_provider=provider)
+    fitment_rows = fitment_qs.count()
+    owner_rows = src_models.DirectBrandFitmentOwner.objects.filter(provider=provider).count()
+
+    direct_brand = src_models.DirectBrand.objects.get(provider=provider)
+    replaced = (direct_brand.ingest_state or {}).get("fitment", {}).get("replaced_by_source") or {}
+    restore: typing.List[str] = []
+    for pid, info in sorted(replaced.items()):
+        kind = (
+            src_models.Providers.objects.filter(id=int(pid)).values_list("kind", flat=True).first()
+            if int(pid)
+            else None
+        )
+        restore.append(
+            "{} ({} rows): {}".format(
+                info["name"], info["rows"], FITMENT_RESTORE_COMMANDS.get(kind, FITMENT_RESTORE_FALLBACK)
+            )
+        )
+    restore_text = "; ".join(restore) if restore else FITMENT_RESTORE_FALLBACK
+
+    lines = [
+        "{} {} provider parts, {} masters (Demon-created, unreferenced), keep {} shared masters, "
+        "delete {} Demon fitment rows and {} owners; restore with: {}".format(
+            "would delete" if dry_run else "deleted",
+            len(deletable_pp),
+            len(deletable_masters),
+            len(shared_masters),
+            fitment_rows,
+            owner_rows,
+            restore_text,
+        )
+    ]
+    if kept_pp:
+        lines.append(
+            "{} {} provider parts referenced by purchase orders (discontinued, stock zeroed)".format(
+                "would keep" if dry_run else "kept", len(kept_pp)
+            )
+        )
+    if dry_run:
+        return lines
+
+    house_id = direct_brand.house_company_id
+    with transaction.atomic():
+        _lock_fitment_exclusive()
+        fitment_qs.delete()
+        src_models.DirectBrandFitmentOwner.objects.filter(provider=provider).delete()
+        src_models.ProviderPartCompanyPricing.objects.filter(provider_part__provider=provider).delete()
+        if kept_pp:
+            src_models.ProviderPart.objects.filter(id__in=kept_pp).update(
+                is_discontinued=True, updated_at=timezone.now()
+            )
+            src_models.ProviderPartInventory.objects.filter(provider_part_id__in=kept_pp).update(warehouse_total_qty=0)
+        ids = list(deletable_pp)
+        for start in range(0, len(ids), PROPAGATE_BATCH):
+            src_models.ProviderPart.objects.filter(id__in=ids[start : start + PROPAGATE_BATCH]).delete()
+        for start in range(0, len(deletable_masters), PROPAGATE_BATCH):
+            chunk = deletable_masters[start : start + PROPAGATE_BATCH]
+            src_models.MasterPart.objects.filter(id__in=chunk).delete()
+            src_models.DirectBrandPart.objects.filter(provider=provider, created_master_part_id__in=chunk).update(
+                created_master_part_id=None
+            )
+        state = dict(direct_brand.ingest_state or {})
+        state["propagation"] = {"purged_at": timezone.now().isoformat(), "house_company_id": house_id}
+        direct_brand.ingest_state = state
+        direct_brand.save(update_fields=["ingest_state", "updated_at"])
+    return lines

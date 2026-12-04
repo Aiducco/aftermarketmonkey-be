@@ -15829,6 +15829,24 @@ def sync_derived_from_sb(*, reindex_meilisearch: bool = False, skip_master_parts
     logger.info("{} Completed S&B-only derived sync.".format(_LOG_PREFIX))
 
 
+def sync_derived_from_demon() -> typing.List[str]:
+    """
+    Propagate Demon's raw tables (DirectBrandPart / DirectBrandFitment) into MasterPart, ProviderPart,
+    ProviderPartInventory, the house company's ProviderPartCompanyPricing and MasterPartFitment, under the shared-brand
+    ownership rules (see src.integrations.services.demon). The house price is written in this same call, right after
+    the ProviderPart upsert, so there is no separate pricing step and no per-company pricing job for Demon.
+    Returns the summary lines.
+    """
+    from src.integrations.services import demon as demon_services
+
+    logger.info("{} Starting Demon derived sync.".format(_LOG_PREFIX))
+    lines = demon_services.propagate_demon()
+    for line in lines:
+        logger.info("{} Demon: {}".format(_LOG_PREFIX, line))
+    logger.info("{} Completed Demon derived sync.".format(_LOG_PREFIX))
+    return lines
+
+
 def sync_all_master_parts() -> None:
     """
     Run each distributor's derived sync in order (master + provider parts, then inventory, then pricing
@@ -15967,6 +15985,7 @@ def sync_all_master_parts_global() -> None:
         ("tristate", lambda: sync_derived_from_tristate(skip_pricing=True)),
         ("allpro", lambda: sync_derived_from_allpro(skip_pricing=True)),
         ("sb", lambda: sync_derived_from_sb(skip_pricing=True)),
+        ("demon", lambda: sync_derived_from_demon()),
         ("atd", lambda: sync_derived_from_atd(skip_pricing=True)),
         ("thoroughbred", lambda: sync_derived_from_thoroughbred(skip_pricing=True)),
         ("xdp", lambda: sync_derived_from_xdp(skip_pricing=True)),

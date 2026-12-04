@@ -944,6 +944,7 @@ def get_parts_bulk_pricing(
             "master_part_id",
             "provider_id",
             "provider__name",
+            "provider__kind",
             "provider__kind_name",
         )
     )
@@ -970,8 +971,12 @@ def get_parts_bulk_pricing(
         ).values("provider_part_id", "warehouse_total_qty", "warehouse_availability")
     }
 
-    def _stock(pp: dict, stock_company_id: int) -> int:
-        qty, wh_avail = qty_by_provider_part_id.get(pp["id"]) or (0, None)
+    def _stock(pp: dict, stock_company_id: int) -> typing.Optional[int]:
+        inventory = qty_by_provider_part_id.get(pp["id"])
+        if inventory is None and (src_constants.catalog_entry_for_kind(pp["provider__kind"]) or {}).get("direct_brand"):
+            # A direct brand with no inventory row has not reported stock yet: unknown, not zero.
+            return None
+        qty, wh_avail = inventory or (0, None)
         qty = qty or 0
         if pp["provider__kind_name"] == "ATD":
             _, atd_total = _atd_company_inventory(wh_avail, stock_company_id)
@@ -989,7 +994,7 @@ def get_parts_bulk_pricing(
                 lambda cp: (
                     cost_by_provider_part_id.get((pp["id"], cp.company_id)),
                     _stock(pp, cp.company_id),
-                    _stock(pp, cp.company_id) > 0,
+                    (_stock(pp, cp.company_id) or 0) > 0,
                 ),
             )
             connected = picked is not None
@@ -1003,7 +1008,7 @@ def get_parts_bulk_pricing(
             stock_company_id = pricing_company_by_provider.get(pp["provider_id"], company_id)
             cost = cost_by_provider_part_id.get((pp["id"], stock_company_id)) if connected else None
             qty = _stock(pp, stock_company_id)
-        in_stock = qty > 0
+        in_stock = (qty or 0) > 0
         entry = result[mpid]
         row = {
             "provider_id": pp["provider_id"],
@@ -1012,7 +1017,7 @@ def get_parts_bulk_pricing(
             "connected": connected,
             "locked": locked,
             "cost": float(cost) if cost is not None else None,
-            "in_stock": None if locked else in_stock,
+            "in_stock": None if locked or qty is None else in_stock,
             "warehouse_total_qty": None if locked else qty,
         }
         if feeds is not None:
@@ -1020,7 +1025,7 @@ def get_parts_bulk_pricing(
         entry["providers"].append(row)
         if cost is None:
             continue
-        candidate_key = (0 if in_stock else 1, float(cost), -qty)
+        candidate_key = (0 if in_stock else 1, float(cost), -(qty or 0))
         if mpid not in best_key_by_mpid or candidate_key < best_key_by_mpid[mpid]:
             best_key_by_mpid[mpid] = candidate_key
             entry["best_cost"] = float(cost)
