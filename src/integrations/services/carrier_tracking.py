@@ -554,15 +554,19 @@ def run(now: typing.Optional[datetime.datetime] = None, limit: typing.Optional[i
         if provider is None or not provider.is_configured():
             summary.skipped_carriers.append(carrier_code)
             continue
-        pending = collections.deque(_chunks(numbers, provider.max_batch))
+        # (numbers, is a whole chunk, is one half of the first split)
+        pending = collections.deque((chunk, True, False) for chunk in _chunks(numbers, provider.max_batch))
         consecutive_failures = 0
+        rejected_chunks = 0  # whole chunks the carrier refused (4xx) since the last accepted request
+        first_split_done = False
+        first_halves_rejected = 0
         while pending:
             if calls_left is not None and calls_left <= 0:
                 break
             if time.monotonic() - started > RUN_SECONDS:
                 summary.time_limit_hit = True
                 break
-            batch = pending.popleft()
+            batch, whole_chunk, first_half = pending.popleft()
             if calls_left is not None:
                 calls_left -= 1
             batch_boxes = [pkg for number in batch for pkg in groups[(carrier_code, number)]]
@@ -570,6 +574,7 @@ def run(now: typing.Optional[datetime.datetime] = None, limit: typing.Optional[i
                 results = provider.track(batch)
                 summary.calls += 1
                 consecutive_failures = 0
+                rejected_chunks = 0
             except RateBudgetExhausted as e:
                 logger.warning(
                     "{} {} budget spent ({}); leaving its boxes due.".format(_LOG_PREFIX, carrier_code, e.scope)
@@ -593,19 +598,40 @@ def run(now: typing.Optional[datetime.datetime] = None, limit: typing.Optional[i
                     mark_failed(batch_boxes, now)
                     summary.carriers_stopped.append(carrier_code)
                     break
-                if provider.max_batch > 1 and status is not None and 400 <= status < 500:
-                    # The carrier refused the request: one bad number must not fail the others every hour.
-                    if len(batch) > 1:
-                        half = len(batch) // 2
-                        pending.appendleft(batch[half:])
-                        pending.appendleft(batch[:half])
-                        continue
+                rejected = provider.max_batch > 1 and status is not None and 400 <= status < 500
+                if rejected and len(batch) > 1:
+                    # The carrier refused the whole request: split it (breadth first) so one bad number cannot fail
+                    # the others every hour. A carrier that refuses everything is left alone: stop when both halves
+                    # of the first split are refused too, or after 3 whole chunks refused in a row.
+                    mark_failed(batch_boxes, now)
+                    if whole_chunk:
+                        rejected_chunks += 1
+                    if first_half:
+                        first_halves_rejected += 1
+                    if rejected_chunks >= MAX_CONSECUTIVE_FAILURES or first_halves_rejected >= 2:
+                        summary.carriers_stopped.append(carrier_code)
+                        break
+                    half = len(batch) // 2
+                    first = whole_chunk and not first_split_done
+                    first_split_done = first_split_done or first
+                    pending.append((batch[:half], False, first))
+                    pending.append((batch[half:], False, first))
+                    continue
+                if rejected and any(
+                    "TRACKINGNUMBER" in str(code).upper().replace(".", "").replace("_", "")
+                    for code in getattr(e, "error_codes", ())
+                ):
+                    # One number, and the error names the tracking number: the carrier does not accept this number.
                     results = {batch[0]: base.TrackingResult(tracking_number=batch[0], status=base.STATUS_NOT_FOUND)}
                 else:
+                    # A transport failure, a refusal that does not name the number, or a lone refused request: a
+                    # failure, never a not_found count.
                     summary.failed += len(batch)
                     mark_failed(batch_boxes, now)
                     consecutive_failures += 1
-                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    if first_half:
+                        first_halves_rejected += 1 if rejected else 0
+                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES or first_halves_rejected >= 2:
                         summary.carriers_stopped.append(carrier_code)
                         break
                     continue

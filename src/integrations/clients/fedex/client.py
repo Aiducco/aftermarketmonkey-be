@@ -34,6 +34,9 @@ _LOG_PREFIX = "[FEDEX-TRACK]"
 
 MAX_BATCH = 30
 MINUTE_LIMIT = 300  # our own cap (plan: carrier:fedex:minute 300); the daily cap is CARRIER_FEDEX_DAILY_BUDGET
+# One second over rate_limit.SOFT_WINDOW_MAX_SECONDS, so the bucket is HARD: a full minute raises RateBudgetExhausted
+# (the poller then leaves FedEx for the next run) instead of sleeping inside acquire.
+_MINUTE_WINDOW_SECONDS = rate_limit.SOFT_WINDOW_MAX_SECONDS + 1
 _TOKEN_MARGIN_SECONDS = 300
 _TOKEN_MIN_TTL_SECONDS = 60
 _TOKEN_DEFAULT_TTL_SECONDS = 3600
@@ -64,7 +67,7 @@ def _checked_base_url(base_url: str) -> str:
 def buckets() -> typing.List[rate_limit.Bucket]:
     return [
         rate_limit.Bucket("carrier:fedex:day", "platform", int(settings.CARRIER_FEDEX_DAILY_BUDGET), 86400),
-        rate_limit.Bucket("carrier:fedex:minute", "platform", MINUTE_LIMIT, 60),
+        rate_limit.Bucket("carrier:fedex:minute", "platform", MINUTE_LIMIT, _MINUTE_WINDOW_SECONDS),
     ]
 
 
@@ -73,6 +76,14 @@ def _retry_after(response: typing.Any) -> typing.Optional[float]:
         return float(response.headers.get("Retry-After"))
     except (TypeError, ValueError, AttributeError):
         return None
+
+
+def _error_codes(body: typing.Any) -> typing.Tuple[str, ...]:
+    """The ``errors[].code`` words of a FedEx error body (never messages: they can echo request data)."""
+    try:
+        return tuple(str(e.get("code")) for e in body["errors"] if isinstance(e, dict) and e.get("code"))
+    except (KeyError, TypeError, AttributeError):
+        return ()
 
 
 class FedExClient:
@@ -203,12 +214,12 @@ class FedExClient:
             raise exceptions.FedExRateLimitError("FedEx track rate limited", _retry_after(response))
         if status in (401, 403):
             raise exceptions.FedExAuthError("FedEx refused the track call (HTTP {})".format(status))
-        if status != 200:
-            raise exceptions.FedExAPIError("FedEx track returned HTTP {}".format(status), status)
         try:
             body = response.json()
         except ValueError:
             body = None
+        if status != 200:
+            raise exceptions.FedExAPIError("FedEx track returned HTTP {}".format(status), status, _error_codes(body))
         if not isinstance(body, dict):
             raise exceptions.FedExAPIError("FedEx track response was not a JSON object", status)
         return body

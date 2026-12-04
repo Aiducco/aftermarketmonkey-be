@@ -27,6 +27,7 @@ class FedExRateLimitError(FedExException):
 class FedExAPIError(FedExException):
     """Any other non-2xx answer, a timeout, or a body that is not JSON."""
 
-    def __init__(self, message: str, status_code=None) -> None:
+    def __init__(self, message: str, status_code=None, error_codes=()) -> None:
         FedExException.__init__(self, message)
         self.status_code = status_code
+        self.error_codes = tuple(error_codes)  # ``errors[].code`` of the body, e.g. TRACKING.TRACKINGNUMBER.INVALID
