@@ -4491,6 +4491,7 @@ class InboundEmail(django_db_models.Model):
     STATUS_IGNORED_AUTH_FAILED = "ignored_auth_failed"
     STATUS_IGNORED_NO_SPREADSHEET = "ignored_no_spreadsheet"
     STATUS_IGNORED_REJECTED_ATTACHMENT = "ignored_rejected_attachment"
+    STATUS_IGNORED_WRONG_RECIPIENT = "ignored_wrong_recipient"
     FINAL_STATUSES = (
         STATUS_STORED,
         STATUS_FAILED_FINAL,
@@ -4498,6 +4499,7 @@ class InboundEmail(django_db_models.Model):
         STATUS_IGNORED_AUTH_FAILED,
         STATUS_IGNORED_NO_SPREADSHEET,
         STATUS_IGNORED_REJECTED_ATTACHMENT,
+        STATUS_IGNORED_WRONG_RECIPIENT,
     )
 
     event_id = django_db_models.CharField(max_length=255, unique=True)
