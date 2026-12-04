@@ -681,3 +681,31 @@ def plan_run(now: typing.Optional[datetime.datetime] = None) -> typing.Dict[str,
         size = provider.max_batch if provider else 1
         calls[carrier_code] = {"numbers": len(found), "requests": -(-len(found) // size)}
     return {"boxes": len(boxes), "carriers": calls}
+
+
+def recompute_orders(apply: bool, batch_size: int = 100) -> typing.Dict[str, int]:
+    """Re-run the rollup of every order of a tracked company that holds a UPS/FedEx box, with NO carrier call: what to
+    run after switching ``CARRIER_TRACKING_ENABLED`` (the rollup reads the carrier fields only while it is on).
+    ``apply`` False counts only and writes nothing. Owners go in batches of ``batch_size``, one rollup each; a failing
+    one is logged and skipped."""
+    now = timezone.now()
+    boxes = src_models.OrderPackage.objects.filter(carrier_code__in=registry.tracked_carrier_codes()).only(
+        "company_id", "purchase_order_id", "external_purchase_order_id"
+    )
+    rows = list(boxes)
+    tracked = _tracked_company_ids(b.company_id for b in rows)
+    owners = sorted(
+        {_owner(b) for b in rows if b.company_id in tracked and (b.purchase_order_id or b.external_purchase_order_id)}
+    )
+    result = {"orders": len(owners), "recomputed": 0, "failed": 0}
+    if not apply:
+        return result
+    for i in range(0, len(owners), batch_size):
+        for owner in owners[i : i + batch_size]:
+            try:
+                rerun_rollup(owner, now)
+                result["recomputed"] += 1
+            except Exception:
+                result["failed"] += 1
+                logger.exception("{} Recompute failed for {} {}; continuing.".format(_LOG_PREFIX, owner[0], owner[1]))
+    return result

@@ -49,8 +49,30 @@ class Command(BaseCommand):
             help="At most 30 numbers to ask the carrier about FOR REAL (with --dry-run).",
         )
         parser.add_argument("--limit", type=int, default=None, help="Most carrier requests in this run.")
+        parser.add_argument(
+            "--recompute",
+            action="store_true",
+            help="Make NO carrier call: re-run the rollup of every tracked order holding a UPS/FedEx box (use it after "
+            "turning CARRIER_TRACKING_ENABLED off or on). Counts only unless --apply is given.",
+        )
+        parser.add_argument("--apply", action="store_true", help="With --recompute: write the recomputed rollups.")
 
     def handle(self, *args, **options):
+        if options["apply"] and not options["recompute"]:
+            raise CommandError("--apply only goes with --recompute.")
+        if options["recompute"]:
+            if options["dry_run"] or options["carrier"] or options["tracking_number"]:
+                raise CommandError("--recompute takes no --dry-run, --carrier or --tracking-number.")
+            result = carrier_tracking.recompute_orders(apply=options["apply"])
+            self.stdout.write(
+                "{}: {} order(s) hold a UPS/FedEx box; {} recomputed, {} failed. No carrier was called.".format(
+                    "recompute" if options["apply"] else "recompute (dry run, nothing written; add --apply)",
+                    result["orders"],
+                    result["recomputed"],
+                    result["failed"],
+                )
+            )
+            return
         if options["dry_run"]:
             return self._dry_run(options)
         if options["tracking_number"] or options["carrier"]:
