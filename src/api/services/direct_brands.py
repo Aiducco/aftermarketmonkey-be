@@ -28,6 +28,9 @@ ERROR_SHOP_PLAN_LIMIT = "shop_plan_limit"
 ERROR_ACCESS_REQUIRED = "direct_brand_access_required"
 _HOUSE_COMPANY_CACHE_KEY = "direct_brand_house_company:{}"
 _HOUSE_COMPANY_CACHE_SECONDS = 600
+_BRAND_PROVIDER_CACHE_KEY = "direct_brand_provider_for_brand:{}"
+_BRAND_PROVIDER_CACHE_SECONDS = 600
+_NO_DIRECT_BRAND = 0
 
 # The wire value of DirectBrandAccess.status when there is no request row and no connection.
 ACCESS_NONE = "none"
@@ -87,6 +90,45 @@ def _house_company_id(provider_id: int) -> int | None:
         if house_id is not None:
             cache.set(key, house_id, _HOUSE_COMPANY_CACHE_SECONDS)
     return house_id
+
+
+def direct_brand_provider_id_for_brand(brand_id: int | None) -> int | None:
+    """Providers.id of the direct brand the catalog brand is linked to (BrandProviders), cached 10 minutes; None when
+    the brand is not a direct brand's or on any failure (the audit tag is then left NULL)."""
+    if not brand_id:
+        return None
+    try:
+        key = _BRAND_PROVIDER_CACHE_KEY.format(brand_id)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached or None
+        # A savepoint, so a failing read cannot leave the caller's transaction aborted.
+        with transaction.atomic():
+            provider_id = (
+                src_models.BrandProviders.objects.filter(
+                    brand_id=brand_id, provider__kind__in=src_constants.direct_brand_kind_values()
+                )
+                .order_by("provider_id")
+                .values_list("provider_id", flat=True)
+                .first()
+            )
+        cache.set(key, provider_id or _NO_DIRECT_BRAND, _BRAND_PROVIDER_CACHE_SECONDS)
+        return provider_id
+    except Exception:
+        logger.exception("direct_brand_provider_id_for_brand failed for brand %s", brand_id)
+        return None
+
+
+def direct_brand_provider_id_for_results(results: typing.Iterable[typing.Mapping] | None) -> int | None:
+    """The first direct-brand provider id among the brands of search result rows (each carries ``brand_id``), else None."""
+    try:
+        for brand_id in dict.fromkeys(row.get("brand_id") for row in results or []):
+            provider_id = direct_brand_provider_id_for_brand(brand_id)
+            if provider_id:
+                return provider_id
+    except Exception:
+        logger.exception("direct_brand_provider_id_for_results failed")
+    return None
 
 
 def pricing_company_id(cp: src_models.CompanyProviders) -> int | None:

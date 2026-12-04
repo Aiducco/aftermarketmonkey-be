@@ -429,6 +429,47 @@ def _build_wheel_specs(
     return wheel_spec_display.build_wheel_specs(row)
 
 
+def _direct_brand_line_and_fitments(
+    provider_parts: typing.List[src_models.ProviderPart],
+) -> typing.Tuple[typing.Optional[str], typing.List[typing.Dict[str, typing.Any]]]:
+    """
+    The direct brand's product line and raw fitment rows for a part, read through the direct brand's ProviderPart (its
+    external id is the SKU). ``provider_parts`` already omits no-price and dropped rows, so a part the brand does not
+    offer gets (None, []). Shown to every shop (no price). Year "All" rows are never returned (plan OQ-10).
+    """
+    for pp in provider_parts:
+        if not (pp.provider and (src_constants.catalog_entry_for_kind(pp.provider.kind) or {}).get("direct_brand")):
+            continue
+        sku = pp.provider_external_id
+        if not sku:
+            continue
+        line = (
+            src_models.DirectBrandPart.objects.filter(provider_id=pp.provider_id, sku=sku)
+            .values_list("line", flat=True)
+            .first()
+        )
+        fitments = [
+            {
+                "year_start": f.year_start,
+                "year_end": f.year_end,
+                "all_years": f.all_years,
+                "make": f.make,
+                "model_group": f.model_group,
+                "model": f.model,
+                "submodel": f.submodel,
+                "vehicle_type": f.vehicle_type,
+                "position": f.position,
+                "note": f.note,
+                "provider_id": f.provider_id,
+            }
+            for f in src_models.DirectBrandFitment.objects.filter(
+                provider_id=pp.provider_id, sku=sku, all_years=False
+            ).order_by("year_start", "make", "model", "id")
+        ]
+        return line or None, fitments
+    return None, []
+
+
 def get_part_detail(
     master_part_id: int,
     company_id: typing.Optional[int] = None,
@@ -775,6 +816,9 @@ def get_part_detail(
                     else None
                 ),
             },
+            "direct_brand": bool((src_constants.catalog_entry_for_kind(pp.provider.kind) or {}).get("direct_brand"))
+            if pp.provider
+            else False,
             "is_discontinued": pp.is_discontinued,
             "is_special_order": pp.is_special_order,
             "inventory": None,
@@ -846,6 +890,7 @@ def get_part_detail(
         )
     )
 
+    base["direct_brand_line"], base["direct_brand_fitments"] = _direct_brand_line_and_fitments(provider_parts)
     base["provider_image_urls"] = _get_all_provider_image_urls()
     base["providers"] = providers_data
     return base
@@ -1023,6 +1068,8 @@ def get_parts_bulk_pricing(
             cost = cost_by_provider_part_id.get((pp["id"], stock_company_id)) if connected else None
             qty = _stock(pp, stock_company_id)
         in_stock = (qty or 0) > 0
+        direct_brand = bool((src_constants.catalog_entry_for_kind(pp["provider__kind"]) or {}).get("direct_brand"))
+        hide_stock = locked or (direct_brand and not connected)
         entry = result[mpid]
         row = {
             "provider_id": pp["provider_id"],
@@ -1031,8 +1078,10 @@ def get_parts_bulk_pricing(
             "connected": connected,
             "locked": locked,
             "cost": float(cost) if cost is not None else None,
-            "in_stock": None if locked or qty is None else in_stock,
-            "warehouse_total_qty": None if locked else qty,
+            "direct_brand": direct_brand,
+            # A direct brand's stock is shown only to shops with access; before any stock file it is unknown (None).
+            "in_stock": None if hide_stock or qty is None else in_stock,
+            "warehouse_total_qty": None if hide_stock else qty,
         }
         if feeds is not None:
             row["feeds"] = feeds

@@ -6,6 +6,7 @@ from django import http, views
 
 from src.api.services import billing as billing_services
 from src.api.services import company_settings as company_settings_services
+from src.api.services import direct_brands as direct_brands_services
 from src.api.services import feature_flags as feature_flags_services
 from src.api.services import parts as parts_services
 from src.api.services import spaces as spaces_services
@@ -75,6 +76,7 @@ class PartsSearchView(views.View):
                 user_id=request.user.id if request.user else None,
                 action="search",
                 search_query=sku[:512] if sku else None,
+                direct_brand_provider_id=direct_brands_services.direct_brand_provider_id_for_results(result["data"]),
             )
 
         return http.HttpResponse(
@@ -312,7 +314,11 @@ class PartDetailView(views.View):
                 company_id=company_id,
                 user_id=request.user.id if request.user else None,
                 action="detail",
+                search_query=(request.GET.get("q") or "").strip()[:512] or None,
                 master_part_id=part_id,
+                direct_brand_provider_id=direct_brands_services.direct_brand_provider_id_for_brand(
+                    data.get("brand_id")
+                ),
             )
 
         return http.HttpResponse(
