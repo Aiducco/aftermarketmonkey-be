@@ -41,6 +41,13 @@ def _not_implemented() -> http.HttpResponse:
     return _json_response({"message": "Not implemented"}, status=501)
 
 
+def _error_response(e: "direct_brands_service.DirectBrandError") -> http.HttpResponse:
+    body = {"message": e.message, "error_code": e.error_code}
+    if e.upgrade_required:
+        body["upgrade_required"] = True
+    return _json_response(body, status=e.status)
+
+
 def _validate_body(request: http.HttpRequest, schema) -> dict:
     body = json.loads(request.body) if request.body else {}
     return common_utils.validate_data_schema(data=body, schema=schema)
@@ -81,10 +88,7 @@ class DirectBrandRequestAccessView(views.View):
         try:
             access = direct_brands_service.request_access(company_id, request.user, provider_id)
         except direct_brands_service.DirectBrandError as e:
-            body = {"message": e.message, "error_code": e.error_code}
-            if e.upgrade_required:
-                body["upgrade_required"] = True
-            return _json_response(body, status=e.status)
+            return _error_response(e)
         return _json_response({"data": access})
 
 
@@ -96,7 +100,10 @@ class BrandPortalRequestsView(views.View):
         company_id, user_id, err = _auth_and_company(request)
         if err:
             return _auth_error(err)
-        return _not_implemented()
+        try:
+            return _json_response({"data": direct_brands_service.list_requests(request.user)})
+        except direct_brands_service.DirectBrandError as e:
+            return _error_response(e)
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -117,12 +124,21 @@ class BrandPortalRequestActionView(views.View):
             else direct_brands_schema.DecisionReasonSchema()
         )
         try:
-            _validate_body(request, schema)
+            body = _validate_body(request, schema)
         except common_exceptions.ValidationSchemaException as e:
             return _invalid_payload(e)
         except json.JSONDecodeError:
             return _json_response({"message": "Invalid JSON body"}, status=400)
-        return _not_implemented()
+        if action == "revoke":
+            return _not_implemented()  # BE-9b
+        try:
+            if action == "approve":
+                data = direct_brands_service.approve_request(request.user, request_id)
+            else:
+                data = direct_brands_service.decline_request(request.user, request_id, body.get("reason"))
+        except direct_brands_service.DirectBrandError as e:
+            return _error_response(e)
+        return _json_response({"data": data})
 
 
 @method_decorator(csrf_exempt, name="dispatch")

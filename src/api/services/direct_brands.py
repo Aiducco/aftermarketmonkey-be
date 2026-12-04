@@ -17,7 +17,12 @@ logger = logging.getLogger(__name__)
 
 ERROR_ADMIN_REQUIRED = "admin_required"
 ERROR_NOT_FOUND = "not_found"
+ERROR_BRAND_ACCESS_DENIED = "brand_access_denied"
+ERROR_INVALID_STATUS = "invalid_status"
+ERROR_BRAND_NOT_CONFIGURED = "brand_not_configured"
 ERROR_PLAN_LIMIT = billing_services.PLAN_LIMIT_ERROR_CODE
+# Approval of a shop at its distributor cap: 400 with this code (the shop's own request at its cap is 402).
+ERROR_SHOP_PLAN_LIMIT = "shop_plan_limit"
 
 # The wire value of DirectBrandAccess.status when there is no request row and no connection.
 ACCESS_NONE = "none"
@@ -186,3 +191,218 @@ def request_access(company_id: int, user: auth_models.User, provider_id: int) ->
         )
         transaction.on_commit(lambda: _send_request_received_email(direct_brand, provider, company, user))
         return _access_payload(request_row, None)
+
+
+def _brand_for_caller(user: auth_models.User) -> src_models.DirectBrand:
+    """
+    The direct brand the caller works for: their ``UserProfile.company_id``, read from the DB on every call
+    (never from the token), must be a ``DirectBrand.brand_company_id``. Any active user of that company passes
+    (OQ-15). Raises 403 brand_access_denied.
+    """
+    company_id = (
+        src_models.UserProfile.objects.filter(user_id=user.id, suspended_at__isnull=True)
+        .values_list("company_id", flat=True)
+        .first()
+    )
+    direct_brand = (
+        src_models.DirectBrand.objects.select_related("provider", "brand_company")
+        .filter(brand_company_id=company_id)
+        .first()
+        if company_id
+        else None
+    )
+    if direct_brand is None:
+        raise DirectBrandError("Brand access required", ERROR_BRAND_ACCESS_DENIED, 403)
+    return direct_brand
+
+
+def _request_payload(row: src_models.IntegrationRequest) -> dict:
+    """AccessRequest."""
+    requester = row.requested_by
+    return {
+        "id": row.id,
+        "status": row.status,
+        "company": {
+            "id": row.company_id,
+            "name": row.company.name,
+            "city": row.company.city or None,
+            "state": row.company.state_province or None,
+        },
+        "contact": {
+            "name": (requester.get_full_name() or None) if requester else None,
+            "email": (requester.email or None) if requester else None,
+        },
+        "requested_at": _iso(row.requested_at),
+        "decided_at": _iso(row.decided_at),
+        "decline_reason": row.decline_reason,
+    }
+
+
+def list_requests(user: auth_models.User) -> list[dict]:
+    """AccessRequest[] of the caller's brand, newest first. Legacy "notify me" rows (no status) are not requests."""
+    direct_brand = _brand_for_caller(user)
+    rows = (
+        src_models.IntegrationRequest.objects.filter(provider_id=direct_brand.provider_id, status__isnull=False)
+        .select_related("company", "requested_by")
+        .order_by("-requested_at", "-id")
+    )
+    return [_request_payload(row) for row in rows]
+
+
+def _locked_request(
+    direct_brand: src_models.DirectBrand, request_id: int, allowed_statuses: tuple[str, ...]
+) -> src_models.IntegrationRequest:
+    """The brand's own request row, locked (``select_for_update``; call inside ``transaction.atomic``). Another
+    brand's or an unknown id is 404, so a brand cannot probe other brands' ids."""
+    row = (
+        src_models.IntegrationRequest.objects.select_for_update()
+        .filter(id=request_id, provider_id=direct_brand.provider_id, status__isnull=False)
+        .first()
+    )
+    if row is None:
+        raise DirectBrandError("Request not found", ERROR_NOT_FOUND, 404)
+    if row.status not in allowed_statuses:
+        raise DirectBrandError("The request is {}".format(row.status), ERROR_INVALID_STATUS, 400)
+    return row
+
+
+def grant_connection(
+    company_id: int, provider: src_models.Providers, request_id: int | None
+) -> src_models.CompanyProviders:
+    """
+    Gives a company a usable connection to a direct brand: used by an approval (``request_id`` is the
+    IntegrationRequest id) and by configure_direct_brand for the brand's own company (no request, ``None``).
+    Creates or reactivates the connection (the feed marker makes it "connected"; initial_sync_completed and
+    CONNECTED mean no "Ingesting data..." state; no pricing job: the shop reads the house company's price rows),
+    writes the main space's SpaceProvider row explicitly (reactivation does not run the save() create hook and a
+    revoke deleted the row), and ensures the default EMAIL order account. Call inside ``transaction.atomic``.
+    """
+    now = timezone.now()
+    connection_fields = {
+        "active": True,
+        "credentials": {"feed": {"direct_brand_request_id": request_id}, "order": {}},
+        "paused_at": None,
+        "paused_reason": None,
+        "initial_sync_completed": True,
+        "status": src_enums.CompanyProviderConnectionStatus.CONNECTED.value,
+        "status_name": src_enums.CompanyProviderConnectionStatus.CONNECTED.name,
+        "status_reason": None,
+        "status_checked_at": now,
+        "status_consecutive_failures": 0,
+        "status_next_check_at": None,
+    }
+    connection = (
+        src_models.CompanyProviders.objects.select_for_update().filter(company_id=company_id, provider=provider).first()
+    )
+    if connection is None:
+        connection = src_models.CompanyProviders.objects.create(
+            company_id=company_id, provider=provider, **connection_fields
+        )
+    else:
+        for field, value in connection_fields.items():
+            setattr(connection, field, value)
+        connection.save()
+
+    src_models.SpaceProvider.objects.update_or_create(
+        space=src_models.Space.objects.main_for(company_id),
+        provider=provider,
+        defaults={"company_provider": connection},
+    )
+
+    # Revoke keeps an order account that has purchase orders (inactive), and labels are unique per connection:
+    # reuse it by label instead of inserting a second one.
+    src_models.CompanyProviderOrderAccount.objects.update_or_create(
+        company_provider=connection,
+        label="{} orders".format(provider.name),
+        defaults={
+            "active": True,
+            "is_default": True,
+            "credentials": {},
+            "order_method": src_enums.OrderMethod.EMAIL.value,
+            "order_method_name": src_enums.OrderMethod.EMAIL.name,
+        },
+    )
+    integrations_services._refresh_default_order_status(connection)
+    return connection
+
+
+def _send_decision_email(
+    email_type: src_enums.NotificationEmailType,
+    provider: src_models.Providers,
+    company: src_models.Company,
+    reason: str | None = None,
+) -> None:
+    context = {
+        "shop_name": company.name,
+        "brand_name": provider.name,
+        "app_url": "{}/parts".format(settings.FRONTEND_BASE_URL.rstrip("/")),
+        "reason": reason,
+    }
+    try:
+        notifications_services.send_company_users_email(company, email_type, context, admins_only=True)
+    except Exception:
+        # The decision is already saved; a mail failure must not surface as an error to the brand.
+        logger.exception("Could not send %s email for company_id=%s", email_type.name, company.id)
+
+
+def approve_request(user: auth_models.User, request_id: int) -> dict:
+    """
+    A brand user approves a pending or declined request: one transaction that locks the request and the shop's
+    existing connection, refuses a shop at its distributor cap, then grants the connection (see
+    ``grant_connection``). Emails the shop's admins after commit. Returns AccessRequest.
+    Raises DirectBrandError: 403 brand_access_denied, 404 not_found, 400 invalid_status, brand_not_configured,
+    shop_plan_limit.
+    """
+    direct_brand = _brand_for_caller(user)
+    with transaction.atomic():
+        row = _locked_request(
+            direct_brand,
+            request_id,
+            (src_models.IntegrationRequest.STATUS_PENDING, src_models.IntegrationRequest.STATUS_DECLINED),
+        )
+        if not (direct_brand.order_email or "").strip():
+            raise DirectBrandError("This brand has no order email configured yet", ERROR_BRAND_NOT_CONFIGURED, 400)
+        allowed, reason = billing_services.check_distributor_connection_limit(row.company_id)
+        if not allowed:
+            raise DirectBrandError(reason, ERROR_SHOP_PLAN_LIMIT, 400)
+
+        grant_connection(row.company_id, direct_brand.provider, row.id)
+
+        now = timezone.now()
+        row.status = src_models.IntegrationRequest.STATUS_APPROVED
+        row.decided_at = now
+        row.decided_by = user
+        row.decline_reason = None
+        row.updated_at = now
+        row.save()
+        company = src_models.Company.objects.get(id=row.company_id)
+        provider = direct_brand.provider
+        transaction.on_commit(
+            lambda: _send_decision_email(src_enums.NotificationEmailType.DIRECT_BRAND_APPROVED, provider, company)
+        )
+        return _request_payload(row)
+
+
+def decline_request(user: auth_models.User, request_id: int, reason: str | None) -> dict:
+    """A brand user declines a pending request (reason <= 500, validated by the view). Emails the shop's admins
+    after commit. Returns AccessRequest. Raises DirectBrandError: 403 brand_access_denied, 404 not_found,
+    400 invalid_status."""
+    direct_brand = _brand_for_caller(user)
+    with transaction.atomic():
+        row = _locked_request(direct_brand, request_id, (src_models.IntegrationRequest.STATUS_PENDING,))
+        now = timezone.now()
+        row.status = src_models.IntegrationRequest.STATUS_DECLINED
+        row.decided_at = now
+        row.decided_by = user
+        row.decline_reason = (reason or "").strip() or None
+        row.updated_at = now
+        row.save()
+        company = src_models.Company.objects.get(id=row.company_id)
+        provider = direct_brand.provider
+        decline_reason = row.decline_reason
+        transaction.on_commit(
+            lambda: _send_decision_email(
+                src_enums.NotificationEmailType.DIRECT_BRAND_DECLINED, provider, company, decline_reason
+            )
+        )
+        return _request_payload(row)
