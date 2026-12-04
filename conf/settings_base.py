@@ -202,6 +202,13 @@ SUPPORT_EMAIL_RECIPIENT_LIST = ["hajdukbet@gmail.com"]
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 NOTIFICATIONS_FROM_EMAIL = os.environ.get("NOTIFICATIONS_FROM_EMAIL", "no-reply@aftermarketscout.com")
 
+# Direct brands (Demon etc.): inbound spreadsheet email webhook and file store. Addresses are per environment
+# (production files@inbound.aftermarketscout.com; staging has its own). "" file store: get_file_store raises.
+RESEND_INBOUND_WEBHOOK_SECRET = os.environ.get("RESEND_INBOUND_WEBHOOK_SECRET", "")
+DIRECT_BRANDS_INBOUND_ADDRESS = os.environ.get("DIRECT_BRANDS_INBOUND_ADDRESS", "")
+DIRECT_BRANDS_FILE_STORE = os.environ.get("DIRECT_BRANDS_FILE_STORE", "")
+DIRECT_BRANDS_STAGING_ORDER_EMAIL = os.environ.get("DIRECT_BRANDS_STAGING_ORDER_EMAIL", "")
+
 # Always CC'd on every purchase-order email sent via EmailOrderAdapter, in addition to whichever
 # cc_email an order account itself configures (src/integrations/orders/email_order.py). Empty
 # string disables the platform-wide default and leaves CC entirely up to each order account.
