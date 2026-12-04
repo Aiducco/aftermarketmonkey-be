@@ -747,21 +747,29 @@ def _fill_master_blanks(rows: typing.List[typing.Tuple[typing.Any, ...]]) -> Non
 
 
 def _fill_master_data_blanks(rows: typing.List[typing.Tuple[typing.Any, ...]]) -> None:
-    """``rows``: (master_part_id, long description, images as JSON text). Fills only blank fields of an existing row."""
+    """
+    ``rows``: (master_part_id, long description, images as JSON text, overwrite description). Fills only blank fields of
+    an existing row; the description is also replaced when ``overwrite`` is true (a master Demon created) or the stored
+    text still carries a ``[vehicle]``/``[name]`` placeholder (earlier ingests stored the templated column).
+    """
     if not rows:
         return
-    placeholders = ", ".join(["(%s::bigint, %s::text, %s::jsonb)"] * len(rows))
+    placeholders = ", ".join(["(%s::bigint, %s::text, %s::jsonb, %s::boolean)"] * len(rows))
     params = [x for row in rows for x in row]
     sql = """
         UPDATE master_part_data d SET
-            description = CASE WHEN COALESCE(d.description, '') = '' AND COALESCE(v.description, '') <> ''
+            description = CASE WHEN COALESCE(v.description, '') <> '' AND (
+                                   COALESCE(d.description, '') = '' OR v.overwrite
+                                   OR d.description LIKE '%%[vehicle]%%' OR d.description LIKE '%%[name]%%')
                                THEN v.description ELSE d.description END,
             images = CASE WHEN (d.images IS NULL OR d.images = '[]'::jsonb OR d.images = 'null'::jsonb)
                                AND v.images IS NOT NULL THEN v.images ELSE d.images END,
             updated_at = NOW()
-        FROM (VALUES {}) AS v(master_part_id, description, images)
+        FROM (VALUES {}) AS v(master_part_id, description, images, overwrite)
         WHERE d.master_part_id = v.master_part_id AND (
-            (COALESCE(d.description, '') = '' AND COALESCE(v.description, '') <> '')
+            (COALESCE(v.description, '') <> '' AND d.description IS DISTINCT FROM v.description AND (
+                COALESCE(d.description, '') = '' OR v.overwrite
+                OR d.description LIKE '%%[vehicle]%%' OR d.description LIKE '%%[name]%%'))
             OR ((d.images IS NULL OR d.images = '[]'::jsonb OR d.images = 'null'::jsonb) AND v.images IS NOT NULL)
         )
     """.format(
@@ -927,7 +935,12 @@ def _propagate_parts(
             pgbulk.upsert(src_models.MasterPartData, data_rows, unique_fields=["master_part"], update_fields=[])
             _fill_master_data_blanks(
                 [
-                    (row.master_part_id, row.description, json.dumps(row.images) if row.images else None)
+                    (
+                        row.master_part_id,
+                        row.description,
+                        json.dumps(row.images) if row.images else None,
+                        by_sku[row.source_external_id].created_master_part_id == row.master_part_id,
+                    )
                     for row in data_rows
                 ]
             )
