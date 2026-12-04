@@ -1003,6 +1003,8 @@ def _apply_locked(
 
 
 _CARRIER_LIVE_STATUSES = ("label_created", "in_transit", "out_for_delivery", "exception")
+# carrier_stopped_reason values after which the carrier no longer tracks the box (the rest: delivered, not_in_plan)
+_CARRIER_ENDED_REASONS = ("expired", "not_found", "invalid")
 
 
 def _package_delivered(pkg: src_models.OrderPackage) -> bool:
@@ -1026,9 +1028,17 @@ def _package_facts(
     it (UPS/FedEx, not stopped), else the distributor's in-transit word. A box whose carrier polling stopped without
     a delivered signal (not found three times, or older than 30 days) is no longer carrier-tracked; with the
     distributor also done (``resolved``) it is "delivery not tracked" (OQ-10)."""
-    carrier_known = pkg.carrier_code in (carriers.UPS, carriers.FEDEX) and pkg.carrier_stopped_at is None
-    carrier_stopped = pkg.carrier_code in (carriers.UPS, carriers.FEDEX) and pkg.carrier_stopped_at is not None
-    signal = pkg.carrier_status if carrier_known and pkg.carrier_status in _CARRIER_LIVE_STATUSES else None
+    polled_code = pkg.carrier_code in (carriers.UPS, carriers.FEDEX)
+    # While carrier tracking is off, the carrier fields are not read (Phase 1 box state; AC-14): only a stored
+    # "delivered" still counts, so switching the flag never un-delivers a box.
+    use_carrier = polled_code and bool(settings.CARRIER_TRACKING_ENABLED)
+    # A box stopped as not_in_plan (company without order tracking) or delivered was never polled out: not a stop.
+    carrier_stopped = (
+        use_carrier and pkg.carrier_stopped_at is not None and pkg.carrier_stopped_reason in _CARRIER_ENDED_REASONS
+    )
+    carrier_known = polled_code and not carrier_stopped
+    live = use_carrier and not carrier_stopped and pkg.carrier_status in _CARRIER_LIVE_STATUSES
+    signal = pkg.carrier_status if live else None
     if signal is None and pkg.distributor_status == "in_transit":
         signal = "in_transit"
     delivered = _package_delivered(pkg)
@@ -1037,10 +1047,11 @@ def _package_facts(
         delivered=delivered,
         carrier_tracked=carrier_known,
         ship_date=pkg.ship_date,
-        polling_stopped=resolved and (pkg.carrier_code not in (carriers.UPS, carriers.FEDEX) or carrier_stopped),
+        polling_stopped=resolved and (not polled_code or carrier_stopped),
         today=today,
+        live_carrier=live,
     )
-    eta = pkg.carrier_eta if pkg.carrier_eta and not delivered and carrier_known else distributor_eta
+    eta = pkg.carrier_eta if pkg.carrier_eta and not delivered and live else distributor_eta
     return ts.PackageFacts(state=state, eta=eta, delivered_at=pkg.carrier_delivered_at or pkg.distributor_delivered_at)
 
 

@@ -208,13 +208,15 @@ def package_state(
     ship_date: Optional[date],
     polling_stopped: bool,
     today: date,
+    live_carrier: bool = False,
 ) -> str:
     """The one-box state.
 
     signal: the latest live carrier or distributor status (label_created | in_transit | out_for_delivery |
     exception) or None. delivered: a carrier or the distributor reported delivery. carrier_tracked: a carrier we poll
     knows this box (UPS/FedEx); False for USPS, OnTrac, trucks and numbers the carrier does not know.
-    Without a delivered signal, a box older than DELIVERY_NOT_TRACKED_AFTER_DAYS since its ship date, or one whose
+    live_carrier: the signal comes from a carrier we still poll; a live carrier status wins over the age rule below
+    (polling itself ends at 30 days). Without a delivered signal, a box older than DELIVERY_NOT_TRACKED_AFTER_DAYS since its ship date, or one whose
     polling stopped, is "delivery not tracked" (never "delivered"). A reported exception stays an exception.
     """
     if delivered:
@@ -222,7 +224,9 @@ def package_state(
     if signal == PACKAGE_EXCEPTION:
         return PACKAGE_EXCEPTION
     stale = polling_stopped or (
-        ship_date is not None and today - ship_date >= timedelta(days=DELIVERY_NOT_TRACKED_AFTER_DAYS)
+        not (live_carrier and signal is not None)
+        and ship_date is not None
+        and today - ship_date >= timedelta(days=DELIVERY_NOT_TRACKED_AFTER_DAYS)
     )
     if stale:
         return PACKAGE_DELIVERY_NOT_TRACKED
