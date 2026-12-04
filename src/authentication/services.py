@@ -34,6 +34,17 @@ def decode_jwt_token(token: str) -> dict:
         raise authentication_exceptions.InvalidJWTTokenError(msg)
 
 
+def _is_brand_user(company_id) -> bool:
+    # Navigation-only flag (the brand-portal APIs re-check server-side). Never let it break login.
+    if company_id is None:
+        return False
+    try:
+        return src_models.DirectBrand.objects.filter(brand_company_id=company_id).exists()
+    except Exception:
+        logger.exception("{} Unable to resolve is_brand_user (company_id={}).".format(_LOG_PREFIX, company_id))
+        return False
+
+
 def create_jwt_token(user: auth_models.User) -> str:
     company_id = None
     is_company_admin = False
@@ -61,6 +72,7 @@ def create_jwt_token(user: auth_models.User) -> str:
             # real backstop is the backend's own feature_not_available 403 on the API itself.
             # Plan (Inventory Management) or the per-company flag -- see inventory_access.
             "has_shopmonkey_inventory_sync": inventory_access_services.company_has_inventory_access(company_id),
+            "is_brand_user": _is_brand_user(company_id),
             "exp": datetime.datetime.utcnow() + datetime.timedelta(hours=12),
         },
         key=settings.JWT_SECRET,
