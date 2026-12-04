@@ -40,6 +40,7 @@ import typing
 
 from django.db import connection
 
+from django.core.management import call_command, get_commands
 from django.core.management.base import BaseCommand
 
 from src.audit import scheduled_tasks as audit_scheduled_tasks
@@ -48,6 +49,7 @@ from src.integrations.services import (
     allpro,
     atd,
     atech,
+    demon,
     dlg,
     elite_wheel,
     helmet_house,
@@ -177,6 +179,7 @@ class Command(BaseCommand):
             "ingest_all_providers_xdp",
             "ingest_all_providers_randys",
             "ingest_all_providers_sb",
+            "ingest_all_providers_demon",
             "ingest_all_providers_sync_all_master_parts",
             "ingest_all_providers_enqueue_pricing_jobs",
             "ingest_all_providers_meilisearch_reindex",
@@ -248,6 +251,7 @@ class Command(BaseCommand):
                 ("tristate",      self._run_tristate),
                 ("allpro",        self._run_allpro),
                 ("sb",           self._run_sb),
+                ("demon",        self._run_demon),
                 ("atd",          self._run_atd),
                 ("thoroughbred", self._run_thoroughbred),
                 ("xdp",          self._run_xdp),
@@ -468,6 +472,33 @@ class Command(BaseCommand):
             # file has actually landed.
             self._ingest_log("S&B: live inventory relay sweep")
             sb.fetch_and_save_sb_inventory(force_download=False)
+
+    def _run_demon(self) -> None:
+        with self._audited_step(
+            "ingest_all_providers_demon",
+            "Demon inbound mail + file ingest into the raw tables complete.",
+            continue_on_error=True,
+        ):
+            # Inbound mail first, so files that arrived by email are in the store before the ingest reads it.
+            # The command lands with the inbound-email work; until it exists this step only ingests the store.
+            inbound_error: typing.Optional[Exception] = None
+            if "process_inbound_emails" in get_commands():
+                self._ingest_log("Demon: processing inbound emails")
+                try:
+                    call_command("process_inbound_emails")
+                except Exception as e:
+                    inbound_error = e
+                    self._ingest_log("Demon: process_inbound_emails failed ({!s}); ingesting the store anyway".format(e))
+            else:
+                self._ingest_log("Demon: process_inbound_emails command not installed; skipping inbound mail")
+            self._ingest_log("Demon: file store ingest")
+            result = demon.fetch_and_save_demon(force=False)
+            for line in result.lines:
+                self._ingest_log("Demon: {}".format(line))
+            if inbound_error is not None:
+                raise inbound_error
+            if result.errors:
+                raise RuntimeError("Demon ingest errors: {}".format("; ".join(result.errors)))
 
     def _run_tristate(self) -> None:
         with self._audited_step(
