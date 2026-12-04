@@ -211,14 +211,23 @@ def _index_categories_for_master_part(part) -> typing.Tuple[str, str]:
     if not part or not getattr(part, "id", None):
         return "", ""
     cache = getattr(part, "_prefetched_objects_cache", None)
+    from src import constants as src_constants
+
+    hidden_kinds = src_constants.direct_brand_kind_values()
     if cache and "provider_parts" in cache:
         for pp in part.provider_parts.all():
+            if pp.is_discontinued and pp.provider.kind in hidden_kinds:
+                continue
             c = (pp.category or "").strip()
             if c:
                 return c, (pp.overview_category or "").strip()
     from src.models import ProviderPart
 
-    for pp in ProviderPart.objects.filter(master_part_id=part.id).order_by("id"):
+    for pp in (
+        ProviderPart.objects.filter(master_part_id=part.id)
+        .exclude(is_discontinued=True, provider__kind__in=hidden_kinds)
+        .order_by("id")
+    ):
         c = (pp.category or "").strip()
         if c:
             return c, (pp.overview_category or "").strip()
@@ -233,6 +242,7 @@ def _bulk_category_map_for_ids(
     ProviderPart (lowest id) with a non-empty category for each id in the list.
     Replaces the per-part N+1 lookup during bulk reindex.
     """
+    from src import constants as src_constants
     from src.models import ProviderPart
 
     result: typing.Dict[int, typing.Tuple[str, str]] = {}
@@ -241,6 +251,7 @@ def _bulk_category_map_for_ids(
     seen: typing.Set[int] = set()
     qs = (
         ProviderPart.objects.filter(master_part_id__in=master_part_ids)
+        .exclude(is_discontinued=True, provider__kind__in=src_constants.direct_brand_kind_values())
         .exclude(category__isnull=True)
         .exclude(category="")
         .order_by("master_part_id", "id")
@@ -262,6 +273,8 @@ def _bulk_distributors_map_for_ids(
     distinct distributor with at least one ProviderPart for that master part. Same one-query,
     grouped-in-Python shape as _bulk_category_map_for_ids -- no per-part N+1.
 
+    A direct brand's discontinued row (dropped or unpriced SKU) does not count: it is not offered.
+
     Small by construction: a MasterPart can only be carried by as many distinct distributors as
     exist in the system (36 today), and in practice the real distribution is tiny -- confirmed
     live against production: 74% of parts have exactly 1 distributor, average 1.43, and the
@@ -269,6 +282,7 @@ def _bulk_distributors_map_for_ids(
     fitment_keys' up-to-13,036-entry arrays, so this doesn't need the same size-aware upload
     batching consideration that field required.
     """
+    from src import constants as src_constants
     from src.models import ProviderPart
 
     result: typing.Dict[int, typing.Tuple[typing.List[int], typing.List[str]]] = {}
@@ -277,6 +291,7 @@ def _bulk_distributors_map_for_ids(
     seen: typing.Dict[int, typing.Set[int]] = {}
     qs = (
         ProviderPart.objects.filter(master_part_id__in=master_part_ids)
+        .exclude(is_discontinued=True, provider__kind__in=src_constants.direct_brand_kind_values())
         .order_by("master_part_id")
         .values("master_part_id", "provider_id", "provider__name")
         .distinct()

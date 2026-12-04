@@ -1,0 +1,16 @@
+{% autoescape off %}
+Your {{ brand_name }} access was removed
+
+{{ brand_name }} removed access for {{ shop_name }}. You no longer see {{ brand_name }} prices or
+stock, and your open draft orders for {{ brand_name }} will not be submitted. An order that
+was already being sent may still reach {{ brand_name }}.
+
+Brand: {{ brand_name }}
+Account: {{ shop_name }}
+Status: Access removed
+
+You can ask for access again from the {{ brand_name }} card. Questions? Reach us at support@aftermarketscout.com.
+
+--
+AftermarketScout
+{% endautoescape %}

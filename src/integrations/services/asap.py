@@ -33,6 +33,7 @@ from src.integrations.utils.brand_matching import (
     normalize_compact_key,
     normalize_upper_words,
 )
+from src.integrations.utils.fitment_writes import upsert_master_part_fitments
 
 logger = logging.getLogger(__name__)
 
@@ -460,8 +461,7 @@ def _upsert_master_part_fitments(
 
     rows = list(rows_by_key.values())
     if rows:
-        pgbulk.upsert(
-            src_models.MasterPartFitment,
+        upsert_master_part_fitments(
             rows,
             unique_fields=["master_part", "year_start", "year_end", "make", "model", "submodel", "engine", "drive_type"],
             update_fields=["source_provider"],

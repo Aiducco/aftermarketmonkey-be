@@ -340,3 +340,149 @@ def send_plan_lifecycle_email(
     except Exception:
         logger.exception("Sent %s email for company_id=%s but could not audit-log it.", email_type.name, company.id)
     return True
+
+
+# --- Direct brand emails (access requests, decisions, staff notices) ----------------------------
+#
+# Callers (src.api.services.direct_brands, the ingest) pass the context; this module renders,
+# delivers and audits. Never raises: a Resend outage must not undo an approval or abort an ingest.
+# The log has no body column, so a failed send keeps the rendered text in error_message.
+_DIRECT_BRAND_EMAILS = {
+    src_enums.NotificationEmailType.DIRECT_BRAND_REQUEST_RECEIVED: (
+        "direct_brand_request_received_email",
+        "{shop_name} requested access to {brand_name}",
+    ),
+    src_enums.NotificationEmailType.DIRECT_BRAND_APPROVED: (
+        "direct_brand_approved_email",
+        "{brand_name} approved your access request",
+    ),
+    src_enums.NotificationEmailType.DIRECT_BRAND_DECLINED: (
+        "direct_brand_declined_email",
+        "Your {brand_name} access request was declined",
+    ),
+    src_enums.NotificationEmailType.DIRECT_BRAND_REVOKED: (
+        "direct_brand_revoked_email",
+        "Your {brand_name} access was removed",
+    ),
+    src_enums.NotificationEmailType.DIRECT_BRAND_STAFF_NOTICE: ("direct_brand_staff_notice_email", "{subject}"),
+}
+
+
+def _send_direct_brand_email(
+    *,
+    email_type: src_enums.NotificationEmailType,
+    to_emails: list[str],
+    context: dict,
+    company: src_models.Company | None,
+) -> bool:
+    """Renders, sends and logs one direct brand email (one log row listing every recipient)."""
+    template_base, subject_template = _DIRECT_BRAND_EMAILS[email_type]
+    from_email = settings.NOTIFICATIONS_FROM_EMAIL
+    subject = subject_template.format(**context)[:255]
+    logged_to = ", ".join(to_emails)[:255]
+    html = render_to_string("{}.html".format(template_base), context)
+    text = render_to_string("{}.txt".format(template_base), context)
+
+    try:
+        response = requests.post(
+            RESEND_API_URL,
+            headers={"Authorization": "Bearer {}".format(settings.RESEND_API_KEY)},
+            json={"from": from_email, "to": to_emails, "subject": subject, "html": html, "text": text},
+            timeout=10,
+        )
+        response.raise_for_status()
+    except Exception as e:
+        logger.exception("Failed to send %s email to %s.", email_type.name, logged_to)
+        _log_email(
+            email_type=email_type,
+            to_email=logged_to,
+            from_email=from_email,
+            subject=subject,
+            company=company,
+            company_provider=None,
+            status=src_enums.NotificationEmailStatus.FAILED,
+            error_message="{}\n--- text body ---\n{}".format(e, text)[:4000],
+        )
+        return False
+
+    try:
+        _log_email(
+            email_type=email_type,
+            to_email=logged_to,
+            from_email=from_email,
+            subject=subject,
+            company=company,
+            company_provider=None,
+            status=src_enums.NotificationEmailStatus.SENT,
+            provider_message_id=response.json().get("id"),
+        )
+    except Exception:
+        logger.exception("Sent %s email to %s but could not audit-log it.", email_type.name, logged_to)
+    return True
+
+
+def _company_user_emails(company: src_models.Company, admins_only: bool) -> list[str]:
+    """Emails of the company's users who can still sign in (suspended users are skipped)."""
+    profiles = src_models.UserProfile.objects.filter(company=company, suspended_at__isnull=True)
+    if admins_only:
+        profiles = profiles.filter(is_company_admin=True)
+    emails = []
+    for profile in profiles.select_related("user").order_by("created_at", "id"):
+        email = (profile.user.email or "").strip()
+        if email and email not in emails:
+            emails.append(email)
+    return emails
+
+
+def send_staff_notice(subject: str, lines: list[str]) -> bool:
+    """Emails the support recipients (settings.SUPPORT_EMAIL_RECIPIENT_LIST). False when nothing was sent."""
+    to_emails = list(settings.SUPPORT_EMAIL_RECIPIENT_LIST)
+    if not to_emails:
+        logger.warning("Skipping staff notice %r: SUPPORT_EMAIL_RECIPIENT_LIST is empty.", subject)
+        return False
+    return _send_direct_brand_email(
+        email_type=src_enums.NotificationEmailType.DIRECT_BRAND_STAFF_NOTICE,
+        to_emails=to_emails,
+        context={"subject": subject, "lines": lines},
+        company=None,
+    )
+
+
+def send_company_users_email(
+    company: src_models.Company,
+    email_type: src_enums.NotificationEmailType,
+    context: dict,
+    admins_only: bool = False,
+) -> bool:
+    """
+    Sends a direct brand email to the company's active admins (``admins_only``) or all its active users.
+    The template and subject come from the email type. Returns False when nobody was reachable or the
+    send failed.
+    """
+    to_emails = _company_user_emails(company, admins_only)
+    if not to_emails:
+        logger.warning("Skipping %s email for company_id=%s: no recipient email found.", email_type.name, company.id)
+        return False
+    return _send_direct_brand_email(email_type=email_type, to_emails=to_emails, context=context, company=company)
+
+
+def send_brand_users_email(
+    direct_brand: src_models.DirectBrand,
+    email_type: src_enums.NotificationEmailType,
+    context: dict,
+    admins_only: bool = False,
+) -> bool:
+    """
+    Emails the brand company's users. With no brand company configured (or no reachable user) the
+    brand cannot be told, so staff get a notice instead.
+    """
+    if direct_brand.brand_company_id and send_company_users_email(
+        direct_brand.brand_company, email_type, context, admins_only
+    ):
+        return True
+    reason = "brand company not configured" if not direct_brand.brand_company_id else "no brand user reachable"
+    return send_staff_notice(
+        "Direct brand {}: {} ({})".format(direct_brand.provider.name, email_type.name, reason),
+        ["Could not email the brand: {}.".format(reason), "Email type: {}".format(email_type.name)]
+        + ["{}: {}".format(k, v) for k, v in context.items()],
+    )

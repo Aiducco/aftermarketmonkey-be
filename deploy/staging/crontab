@@ -13,3 +13,5 @@ LOG=/home/deploy/logs
 0  7 * * *  $DC exec -T app python manage.py index_tires_meilisearch --rebuild >> $LOG/index_tires.log 2>&1
 15 7 * * *  $DC exec -T app python manage.py index_wheels_meilisearch --rebuild >> $LOG/index_wheels.log 2>&1
 30 7 * * *  $DC exec -T app python manage.py demote_expired_trials       >> $LOG/demote_expired_trials.log 2>&1
+# Inbound direct-brand email (Resend webhook rows -> file store); every 10 minutes
+*/10 * * * *  $DC exec -T app python manage.py process_inbound_emails     >> $LOG/process_inbound_emails.log 2>&1
