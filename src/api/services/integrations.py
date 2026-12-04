@@ -116,6 +116,9 @@ CONNECTION_ERROR_PLAN_LIMIT_REACHED = billing_services.PLAN_LIMIT_ERROR_CODE
 CONNECTION_ERROR_INTEGRATION_PAUSED = "integration_paused"
 INTEGRATION_PAUSED_MESSAGE = "This distributor is paused on your plan. Upgrade to reactivate it."
 CONNECTION_ERROR_SPACE_ALREADY_HAS_FEED = "space_already_has_feed"
+# Direct brands (catalog entry flagged ``direct_brand``) are connected only by the brand's approval, never by the shop.
+CONNECTION_ERROR_DIRECT_BRAND_REQUIRES_APPROVAL = "direct_brand_requires_approval"
+DIRECT_BRAND_REQUIRES_APPROVAL_MESSAGE = "This brand sells direct. Request access from the Direct Brands tab."
 _SPACE_ALREADY_HAS_FEED_MESSAGE = (
     "This space already uses an account for this distributor. Stop using it first to connect another."
 )
@@ -2136,6 +2139,8 @@ def _connect_company_provider(
     catalog_entry = _get_catalog_entry_for_provider(provider_id)
     if not catalog_entry:
         return None, "Provider not found in catalog", CONNECTION_ERROR_NOT_FOUND
+    if catalog_entry.get("direct_brand"):
+        return None, DIRECT_BRAND_REQUIRES_APPROVAL_MESSAGE, CONNECTION_ERROR_DIRECT_BRAND_REQUIRES_APPROVAL
 
     existing = src_models.CompanyProviders.objects.filter(
         company_id=company_id,
@@ -4055,6 +4060,12 @@ def get_execution_run_parts_history(
 # ---------------------------------------------------------------------------
 # Integration requests
 # ---------------------------------------------------------------------------
+
+
+def is_direct_brand_provider(provider_id: int) -> bool:
+    """True when the provider's catalog entry is flagged ``direct_brand``."""
+    entry = _get_catalog_entry_for_provider(provider_id)
+    return bool(entry and entry.get("direct_brand"))
 
 
 def create_integration_request(company_id: int, provider_id: int) -> typing.Tuple[bool, typing.Optional[str]]:

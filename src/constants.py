@@ -42,6 +42,7 @@ PROVIDER_DISPLAY_NAMES = {
     "NTW": "NTW",
     "SB": "S&B Filters",
     "RANDYS_WORLDWIDE": "RANDYS Worldwide",
+    "DEMON": "Demon",
 }
 
 # Provider kind_name -> image URL (used by parts API)
@@ -86,6 +87,7 @@ PROVIDER_IMAGE_URLS = {
     "NTW": "https://api.aftermarketscout.com/uploads/ntw_logo.png",
     "SB": "https://api.aftermarketscout.com/uploads/sb_logo.png",
     "RANDYS_WORLDWIDE": "https://api.aftermarketscout.com/uploads/randys_logo.png",
+    "DEMON": "https://api.aftermarketscout.com/uploads/demon_logo.png",
 }
 
 # Public "open in distributor" links (parts API ``provider_go_to_link``); ``urllib.parse.quote`` at call sites.
@@ -2955,6 +2957,26 @@ PROVIDER_CATALOG = [
             "<li>Save the connection.</li>"
             "</ol>"
         ),
+    },
+    # Direct brand: Demon (powersports, product lines Demon and Rugged) sells direct to shops it approves.
+    # Never self-connected (see the direct_brand refusals in the integrations service and views); never listed.
+    {
+        "kind": enums.BrandProviderKind.DEMON,
+        "name": "Demon",
+        "description": "Demon and Rugged powersports parts, sold direct to approved shops.",
+        "icon_url": "https://api.aftermarketscout.com/uploads/demon_logo.png",
+        "category": "Direct Brands",
+        "direct_brand": True,
+        "hidden": True,
+        "product_lines": {"DEMON": "Demon", "RUGGED": "Rugged"},
+        # File-name patterns for the files in the house relay folder (price list, fitment); stock has no
+        # sample yet (stays None until one arrives).
+        "price_list_file_pattern": "Website Upload File*.xlsx",
+        "fitment_file_patterns": {"DEMON": "Demon MC*.xlsx", "RUGGED": "Rugged MC*.xlsx"},
+        "stock_file_pattern": None,
+        "connection_required_fields": [],
+        "email_order_connection_required_fields": ["rep_email"],
+        "email_order_connection_optional_fields": ["account_number", "cc_email", "reply_to_email"],
     },
 ]
 

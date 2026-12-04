@@ -1135,6 +1135,18 @@ class IntegrationRequestsView(views.View):
                 status=400,
             )
 
+        if integrations_services.is_direct_brand_provider(provider_id):
+            return http.HttpResponse(
+                headers={"Content-Type": "application/json"},
+                content=simplejson.dumps(
+                    {
+                        "message": integrations_services.DIRECT_BRAND_REQUIRES_APPROVAL_MESSAGE,
+                        "error_code": integrations_services.CONNECTION_ERROR_DIRECT_BRAND_REQUIRES_APPROVAL,
+                    }
+                ),
+                status=400,
+            )
+
         ok, error = integrations_services.create_integration_request(
             company_id=request.company_id,
             provider_id=provider_id,

@@ -120,6 +120,7 @@ class BrandProviderKind(enum.Enum):
     THOROUGHBRED_DIESEL = 40
     NTW = 41
     RANDYS_WORLDWIDE = 42
+    DEMON = 43
 
 
 class ProductType(enum.Enum):
