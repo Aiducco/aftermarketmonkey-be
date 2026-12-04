@@ -49,6 +49,7 @@ from django.utils import timezone
 
 from src import enums as src_enums
 from src import models as src_models
+from src.api.services import direct_brands as direct_brands_services
 from src.api.services import feature_flags as feature_flags_services
 from src.api.services import inventory_access as inventory_access_services
 from src.api.services import spaces as spaces_services
@@ -970,11 +971,16 @@ def sync_brand_parts(
         seen_master_part_ids.add(master_part.id)
         pp_ids = [pp.id for pp in pp_by_provider.values()]
         # Prices are the connection's own company's: the company itself, or the feed tenant of the space's own feed.
-        pricing_company_by_pp_id = {pp.id: feeds[provider_id].company_id for provider_id, pp in pp_by_provider.items()}
+        # A direct brand is priced from its house company's rows; None (access not active) pushes no cost.
+        pricing_company_by_pp_id = {
+            pp.id: direct_brands_services.pricing_company_id(feeds[provider_id])
+            for provider_id, pp in pp_by_provider.items()
+        }
         pricing_by_pp_id = {
             p.provider_part_id: p
             for p in src_models.ProviderPartCompanyPricing.objects.filter(
-                provider_part_id__in=pp_ids, company_id__in=set(pricing_company_by_pp_id.values())
+                provider_part_id__in=pp_ids,
+                company_id__in={cid for cid in pricing_company_by_pp_id.values() if cid is not None},
             )
             if p.company_id == pricing_company_by_pp_id[p.provider_part_id]
         }

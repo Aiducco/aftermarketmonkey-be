@@ -3,6 +3,7 @@ import typing
 
 from django.conf import settings
 from django.contrib.auth import models as auth_models
+from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone
 
@@ -23,6 +24,10 @@ ERROR_BRAND_NOT_CONFIGURED = "brand_not_configured"
 ERROR_PLAN_LIMIT = billing_services.PLAN_LIMIT_ERROR_CODE
 # Approval of a shop at its distributor cap: 400 with this code (the shop's own request at its cap is 402).
 ERROR_SHOP_PLAN_LIMIT = "shop_plan_limit"
+
+ERROR_ACCESS_REQUIRED = "direct_brand_access_required"
+_HOUSE_COMPANY_CACHE_KEY = "direct_brand_house_company:{}"
+_HOUSE_COMPANY_CACHE_SECONDS = 600
 
 # The wire value of DirectBrandAccess.status when there is no request row and no connection.
 ACCESS_NONE = "none"
@@ -50,6 +55,106 @@ def _feed_connection(company_id: int, provider_id: int) -> src_models.CompanyPro
         if (cp.credentials or {}).get("feed"):
             return cp
     return None
+
+
+def is_direct_brand_connection(cp: src_models.CompanyProviders) -> bool:
+    """Whether the connection's provider kind is a direct brand (catalog constants, no query when provider is loaded)."""
+    return bool((src_constants.catalog_entry_for_kind(cp.provider.kind) or {}).get("direct_brand"))
+
+
+def is_direct_brand_provider(provider_id: int) -> bool:
+    """Same as is_direct_brand_connection, for a provider id (one query; for refusal paths only)."""
+    kind = src_models.Providers.objects.filter(id=provider_id).values_list("kind", flat=True).first()
+    return bool(kind is not None and (src_constants.catalog_entry_for_kind(kind) or {}).get("direct_brand"))
+
+
+def _usable(cp: src_models.CompanyProviders) -> bool:
+    return bool(cp.active and (cp.credentials or {}).get("feed") and cp.paused_at is None)
+
+
+def _house_company_id(provider_id: int) -> int | None:
+    """The house company that holds the brand's shared price rows (DirectBrand, cached 10 minutes); None if unset."""
+    key = _HOUSE_COMPANY_CACHE_KEY.format(provider_id)
+    house_id = cache.get(key)
+    if house_id is None:
+        # A savepoint, so a failing read cannot leave the caller's transaction aborted (fail closed, never a 500).
+        with transaction.atomic():
+            house_id = (
+                src_models.DirectBrand.objects.filter(provider_id=provider_id)
+                .values_list("house_company_id", flat=True)
+                .first()
+            )
+        if house_id is not None:
+            cache.set(key, house_id, _HOUSE_COMPANY_CACHE_SECONDS)
+    return house_id
+
+
+def pricing_company_id(cp: src_models.CompanyProviders) -> int | None:
+    """The company whose ProviderPartCompanyPricing rows price this connection. A non-direct-brand connection: its
+    own company (no query). A direct-brand one: the house company, only while the connection is active, feed-set and
+    unpaused. Any failure or missing row is None, which callers treat as "no cost" (fail closed)."""
+    try:
+        if not is_direct_brand_connection(cp):
+            return cp.company_id
+        if not _usable(cp):
+            return None
+        return _house_company_id(cp.provider_id)
+    except Exception:
+        logger.exception("pricing_company_id failed for company_provider %s", getattr(cp, "id", None))
+        return None
+
+
+def order_recipient(cp: src_models.CompanyProviders) -> str:
+    """The address a direct brand's purchase orders go to (DirectBrand.order_email, read at call time). Raises
+    ValueError unless the connection is active, feed-set and unpaused and the address is set."""
+    if not _usable(cp):
+        raise ValueError("Access to this brand is not active for this connection.")
+    try:
+        with transaction.atomic():  # a savepoint: a failing read must not abort the caller's transaction
+            order_email = (
+                src_models.DirectBrand.objects.filter(provider_id=cp.provider_id)
+                .values_list("order_email", flat=True)
+                .first()
+            )
+    except Exception:
+        logger.exception("order_recipient failed for company_provider %s", cp.id)
+        raise ValueError("The brand's order email could not be read.")
+    order_email = (order_email or "").strip()
+    if not order_email:
+        raise ValueError("The brand has no order email configured.")
+    return order_email
+
+
+def require_active_access(cp: src_models.CompanyProviders, master_part_id: int | None = None) -> None:
+    """Gate for cart and ordering on a direct-brand connection: re-reads the row under a lock (inside the caller's
+    transaction) and refuses unless it is active, feed-set, unpaused and, when ``master_part_id`` names a part the
+    brand lists, the house price row exists. A no-op for every other kind."""
+    from src.api.services import purchase_orders as purchase_orders_services
+
+    if not is_direct_brand_connection(cp):
+        return
+    refusal = purchase_orders_services.PurchaseOrderServiceError(
+        "Access to this brand is not active for your company.", error_code=ERROR_ACCESS_REQUIRED
+    )
+    with transaction.atomic():
+        fresh = src_models.CompanyProviders.objects.select_for_update().filter(id=cp.id).first()
+        if fresh is None or not _usable(fresh):
+            raise refusal
+        if master_part_id is not None:
+            provider_part_id = (
+                src_models.ProviderPart.objects.filter(master_part_id=master_part_id, provider_id=cp.provider_id)
+                .values_list("id", flat=True)
+                .first()
+            )
+            if provider_part_id is not None:
+                house_id = _house_company_id(cp.provider_id)
+                if (
+                    house_id is None
+                    or not src_models.ProviderPartCompanyPricing.objects.filter(
+                        provider_part_id=provider_part_id, company_id=house_id
+                    ).exists()
+                ):
+                    raise refusal
 
 
 def _access_payload(

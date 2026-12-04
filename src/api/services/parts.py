@@ -14,6 +14,7 @@ from src import constants as src_constants
 from src import enums as src_enums
 from src import models as src_models
 from src.api.services import billing as billing_services
+from src.api.services import direct_brands as direct_brands_services
 from src.api.services import spaces as spaces_services
 from src.domain import tire_spec_display, wheel_spec_display
 from src.integrations import credentials as credentials_helper
@@ -168,13 +169,18 @@ def _company_provider_info(cp: src_models.CompanyProviders) -> typing.Dict[str, 
 
 
 def _feed_cost_and_stock(
-    pp: src_models.ProviderPart, inv_obj: typing.Optional[src_models.ProviderPartInventory], pricing_company_id: int
+    pp: src_models.ProviderPart,
+    inv_obj: typing.Optional[src_models.ProviderPartInventory],
+    pricing_company_id: int,
+    cost_company_id: typing.Optional[int],
 ) -> typing.Tuple[typing.Optional[float], typing.Optional[int], typing.Optional[bool]]:
     """(cost, warehouse_total_qty, in_stock) of one feed for a provider part, as get_part_detail shows them: the
-    pricing company's price row, and the stock (ATD's own entry for that company, else the shared total)."""
+    pricing company's price row, and the stock (ATD's own entry for that company, else the shared total).
+    ``cost_company_id`` is the company whose price row is read (the connection's own, or the direct-brand resolver's
+    answer; None means no cost); ``pricing_company_id`` keeps deciding the stock."""
     cost = None
     for row in pp.company_pricing.all():
-        if row.company_id == pricing_company_id:
+        if row.company_id == cost_company_id:
             cost = float(row.cost) if row.cost else None
             break
     if inv_obj is None:
@@ -638,7 +644,9 @@ def get_part_detail(
             # Flagged "all": every connection a visible space uses is a feed; the row reads from the best one.
             feeds, row_cp, _picked = _pick_all_mode_connection(
                 all_mode_candidates.get(pp.provider_id, []),
-                lambda cp: _feed_cost_and_stock(pp, inv_obj, cp.company_id),
+                lambda cp: _feed_cost_and_stock(
+                    pp, inv_obj, cp.company_id, direct_brands_services.pricing_company_id(cp)
+                ),
             )
             company_provider_objs.pop(pp.provider_id, None)
             company_provider_map.pop(pp.provider_id, None)
@@ -779,6 +787,7 @@ def get_part_detail(
             # Prices and ATD stock are read with the connection's own company: the real company for every
             # unflagged connection, a feed tenant for a space's own feed.
             pricing_company_id = company_provider_objs[pp.provider_id].company_id
+            price_company_id = direct_brands_services.pricing_company_id(company_provider_objs[pp.provider_id])
             provider_info["product_details"] = pp.product_details
             if inv_obj:
                 wh_avail = inv_obj.warehouse_availability
@@ -806,7 +815,7 @@ def get_part_detail(
             pricing_row = None
             if company_id is not None:
                 for p in pp.company_pricing.all():
-                    if p.company_id == pricing_company_id:
+                    if p.company_id == price_company_id:
                         pricing_row = p
                         break
             if pricing_row:
@@ -923,16 +932,18 @@ def get_parts_bulk_pricing(
     for cp in connections.by_provider.values():
         if not (cp.credentials or {}).get("feed"):
             continue
-        pricing_company_by_provider[cp.provider_id] = cp.company_id
+        pricing_company_by_provider[cp.provider_id] = direct_brands_services.pricing_company_id(cp)
         (paused_provider_ids if cp.paused_at is not None else connected_provider_ids).add(cp.provider_id)
-    pricing_company_ids = set(pricing_company_by_provider.values())
+    pricing_company_ids = {cid for cid in pricing_company_by_provider.values() if cid is not None}
     for provider_id, candidates in (connections.candidates or {}).items():
         for cp, _spaces in candidates:
             if not (cp.credentials or {}).get("feed"):
                 continue
             if cp.paused_at is None:
                 connected_provider_ids.add(provider_id)
-                pricing_company_ids.add(cp.company_id)
+                cost_company_id = direct_brands_services.pricing_company_id(cp)
+                if cost_company_id is not None:
+                    pricing_company_ids.add(cost_company_id)
             else:
                 paused_provider_ids.add(provider_id)
     # A distributor with a usable feed is connected; the paused ones only lock a row that has none.
@@ -992,7 +1003,7 @@ def get_parts_bulk_pricing(
             feeds, row_cp, picked = _pick_all_mode_connection(
                 connections.candidates.get(pp["provider_id"], []),
                 lambda cp: (
-                    cost_by_provider_part_id.get((pp["id"], cp.company_id)),
+                    cost_by_provider_part_id.get((pp["id"], direct_brands_services.pricing_company_id(cp))),
                     _stock(pp, cp.company_id),
                     (_stock(pp, cp.company_id) or 0) > 0,
                 ),

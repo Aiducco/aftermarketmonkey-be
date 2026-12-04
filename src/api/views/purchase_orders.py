@@ -73,7 +73,8 @@ def _error_response_for(e: purchase_orders_services.PurchaseOrderServiceError) -
         content=simplejson.dumps(
             {
                 "message": str(e),
-                **({"error_code": error_code, "upgrade_required": True} if is_plan_limit else {}),
+                **({"error_code": error_code} if error_code else {}),
+                **({"upgrade_required": True} if is_plan_limit else {}),
             }
         ),
         status=402 if is_plan_limit else 400,

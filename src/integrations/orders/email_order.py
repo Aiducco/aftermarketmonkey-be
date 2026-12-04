@@ -55,9 +55,17 @@ class EmailOrderAdapter(base.DistributorOrderAdapter):
         company_provider: src_models.CompanyProviders,
         order_account: typing.Optional[src_models.CompanyProviderOrderAccount] = None,
     ) -> None:
+        # Imported here: the direct brand service imports the integrations service, which imports the order registry.
+        from src.api.services import direct_brands as direct_brands_services
+
         base.DistributorOrderAdapter.__init__(self, company_provider, order_account)
         creds = credentials_helper.get_order_credentials(company_provider, order_account)
         self.rep_email = (creds.get("rep_email") or "").strip()
+        if direct_brands_services.is_direct_brand_connection(company_provider):
+            # A direct brand's purchase orders go to the address the brand's DirectBrand row holds, never to
+            # anything on the shop's account; refused unless the connection is active, feed-set and unpaused.
+            creds = {}
+            self.rep_email = direct_brands_services.order_recipient(company_provider)
         # Raw, un-defaulted values from the stored credentials -- CC/reply-to defaulting (CC to
         # the submitting user's own email, reply-to to the resolved CC) depends on the
         # PurchaseOrder being submitted, which isn't known yet at construction time, so it's
