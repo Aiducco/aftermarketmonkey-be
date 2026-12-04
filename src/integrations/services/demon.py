@@ -10,7 +10,7 @@ import typing
 from decimal import Decimal
 
 from django.db import connection, transaction
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.utils import timezone
 
 from src import constants, enums
@@ -32,6 +32,7 @@ _LOG_PREFIX = "[DEMON]"
 PRICE_CHANGE_HOLD_PCT = 10.0  # more than this share of current SKUs changing dealer price
 SKU_DROP_HOLD_PCT = 5.0  # more than this share of current SKUs missing from the new list
 STOCK_COVERAGE_HOLD_PCT = 50.0  # a stock file naming fewer than this share of active SKUs
+NO_PRICE_SUMMARY_SKUS = 10  # part numbers shown in the run summary line (the staff notice lists all)
 UPSERT_BATCH = 500
 FITMENT_BATCH = 2000
 NOT_IN_PRICE_LIST_LISTED_MAX = 500
@@ -247,16 +248,25 @@ def _ingest_price_list(
         run.say("price list {} not readable: {}".format(stored.name, parse_error))
         _record_format_error(run, "price_list", stored, sha, parse_error, "Demon price list not readable")
         return 0, None
+    no_price_skus = sorted(row["sku"] for row in result.rows if row["dealer_price"] <= 0)
     run.say(
-        "price list {}: rows={} skipped_price={} skipped_line={} msrp_text={} zero_price={}".format(
+        "price list {}: rows={} skipped_price={} skipped_line={} msrp_text={} no_price={}".format(
             stored.name,
             len(result.rows),
             result.skipped_price,
             result.skipped_line,
             result.msrp_text,
-            result.zero_price,
+            len(no_price_skus),
         )
     )
+    if no_price_skus:
+        run.say(
+            "no_price={} (dealer price 0, blank or not a number; not offered): {}{}".format(
+                len(no_price_skus),
+                ", ".join(no_price_skus[:NO_PRICE_SUMMARY_SKUS]),
+                " ..." if len(no_price_skus) > NO_PRICE_SUMMARY_SKUS else "",
+            )
+        )
 
     new_by_sku = {row["sku"]: row for row in result.rows}
     current = dict(
@@ -320,6 +330,7 @@ def _ingest_price_list(
                 provider=run.provider, sku__in=dropped[start : start + UPSERT_BATCH]
             ).update(active=False, updated_at=timezone.now())
 
+    previous_no_price = set(state.get("no_price_skus") or [])
     run.state["price_list"] = {
         "file": stored.name,
         "sha256": sha,
@@ -329,7 +340,8 @@ def _ingest_price_list(
         "skipped_price": result.skipped_price,
         "skipped_line": result.skipped_line,
         "msrp_text": result.msrp_text,
-        "zero_price": result.zero_price,
+        "no_price": len(no_price_skus),
+        "no_price_skus": no_price_skus,
         "changed": changed,
         "dropped": len(dropped),
         "reactivated": len(inactive_back),
@@ -338,10 +350,22 @@ def _ingest_price_list(
     if use_held:
         run.say("applied held price list")
     run.say(
-        "price list applied: changed={} dropped={} reactivated={} zero_price={}".format(
-            changed, len(dropped), len(inactive_back), result.zero_price
+        "price list applied: changed={} dropped={} reactivated={} no_price={}".format(
+            changed, len(dropped), len(inactive_back), len(no_price_skus)
         )
     )
+    if set(no_price_skus) != previous_no_price:  # unchanged runs stay quiet
+        gone = sorted(previous_no_price - set(no_price_skus))
+        _staff_notice(
+            "Demon price list: {} SKUs without a dealer price".format(len(no_price_skus)),
+            [
+                "File: {}".format(stored.name),
+                "{} SKUs have a dealer price of 0, blank or not a number. They are not offered: no Demon price, "
+                "search entry, part detail row or cart.".format(len(no_price_skus)),
+                "No price: {}".format(", ".join(no_price_skus) or "none"),
+                "Priced now (were without a price): {}".format(", ".join(gone) or "none"),
+            ],
+        )
     return len(result.rows), set(new_by_sku)
 
 
@@ -747,6 +771,11 @@ def _fill_master_data_blanks(rows: typing.List[typing.Tuple[typing.Any, ...]]) -
         cursor.execute(sql, params)
 
 
+def _unoffered_part_qs(provider: src_models.Providers):
+    """Raw rows Demon does not offer: dropped from the latest list, or listed with a dealer price of 0 (no price)."""
+    return src_models.DirectBrandPart.objects.filter(Q(active=False) | Q(dealer_price__lte=0), provider=provider)
+
+
 def _propagate_parts(
     provider: src_models.Providers, brand_id: int, summary: typing.Dict[str, typing.Any]
 ) -> typing.Set[str]:
@@ -767,9 +796,9 @@ def _propagate_parts(
     last_id = 0
     while True:
         batch = list(
-            src_models.DirectBrandPart.objects.filter(provider=provider, active=True, id__gt=last_id).order_by("id")[
-                :PROPAGATE_BATCH
-            ]
+            src_models.DirectBrandPart.objects.filter(
+                provider=provider, active=True, dealer_price__gt=0, id__gt=last_id
+            ).order_by("id")[:PROPAGATE_BATCH]
         )
         if not batch:
             break
@@ -962,10 +991,8 @@ def _propagate_parts(
                 )
                 inventory_rows += len(inventory)
 
-    # Dropped SKUs: only Demon's own ProviderPart is flagged (a master is never discontinued).
-    inactive = list(
-        src_models.DirectBrandPart.objects.filter(provider=provider, active=False).values_list("sku", flat=True)
-    )
+    # Dropped and unpriced SKUs: only Demon's own ProviderPart is flagged (a master is never discontinued).
+    inactive = list(_unoffered_part_qs(provider).values_list("sku", flat=True))
     discontinued = 0
     for start in range(0, len(inactive), PROPAGATE_BATCH):
         discontinued += src_models.ProviderPart.objects.filter(
@@ -985,8 +1012,9 @@ def _propagate_parts(
 def sync_demon_house_pricing() -> typing.Dict[str, int]:
     """
     The one stored dealer price: company 58's (the house company's) ``ProviderPartCompanyPricing`` row per active Demon
-    ``ProviderPart`` (cost = dealer price, msrp), house rows of dropped SKUs deleted, then the house connection marked
-    ``initial_sync_completed`` / CONNECTED. Idempotent; never touches another company's rows.
+    ``ProviderPart`` with a dealer price above 0 (cost = dealer price, msrp), house rows of dropped and unpriced SKUs
+    deleted, then the house connection marked ``initial_sync_completed`` / CONNECTED. Idempotent; never touches another
+    company's rows.
     """
     import pgbulk
 
@@ -999,13 +1027,13 @@ def sync_demon_house_pricing() -> typing.Dict[str, int]:
         src_models.ProviderPart.objects.filter(provider=provider).values_list("provider_external_id", "id")
     )
     now = timezone.now()
-    written = zero = 0
+    written = 0
     last_id = 0
     while True:
         parts = list(
-            src_models.DirectBrandPart.objects.filter(provider=provider, active=True, id__gt=last_id).order_by("id")[
-                :HOUSE_PRICE_BATCH
-            ]
+            src_models.DirectBrandPart.objects.filter(
+                provider=provider, active=True, dealer_price__gt=0, id__gt=last_id
+            ).order_by("id")[:HOUSE_PRICE_BATCH]
         )
         if not parts:
             break
@@ -1021,7 +1049,6 @@ def sync_demon_house_pricing() -> typing.Dict[str, int]:
             for part in parts
             if part.sku in pp_by_sku
         ]
-        zero += sum(1 for row in rows if row.cost == 0)
         if rows:
             pgbulk.upsert(
                 src_models.ProviderPartCompanyPricing,
@@ -1030,9 +1057,7 @@ def sync_demon_house_pricing() -> typing.Dict[str, int]:
                 update_fields=["cost", "msrp", "last_synced_at", "updated_at"],
             )
             written += len(rows)
-    inactive = list(
-        src_models.DirectBrandPart.objects.filter(provider=provider, active=False).values_list("sku", flat=True)
-    )
+    inactive = list(_unoffered_part_qs(provider).values_list("sku", flat=True))
     deleted = 0
     for start in range(0, len(inactive), HOUSE_PRICE_BATCH):
         deleted += src_models.ProviderPartCompanyPricing.objects.filter(
@@ -1046,7 +1071,8 @@ def sync_demon_house_pricing() -> typing.Dict[str, int]:
         status_name=enums.CompanyProviderConnectionStatus.CONNECTED.name,
         status_checked_at=now,
     )
-    return {"house_price_rows": written, "zero_price": zero, "house_price_deleted": deleted}
+    no_price = src_models.DirectBrandPart.objects.filter(provider=provider, active=True, dealer_price__lte=0).count()
+    return {"house_price_rows": written, "no_price": no_price, "house_price_deleted": deleted}
 
 
 def _lock_fitment_exclusive() -> None:
@@ -1060,15 +1086,21 @@ def _lock_fitment_exclusive() -> None:
 def reconcile_demon_fitment(provider: src_models.Providers) -> typing.Dict[str, typing.Any]:
     """
     Make every owned master's MasterPartFitment rows exactly Demon's file (the fitment authority). A master is owned when
-    its Demon ProviderPart has at least one non-"All" Demon fitment row. Model column -> ``model``; submodel, engine and
+    its Demon ProviderPart has at least one non-"All" Demon fitment row and its SKU has a dealer price (an unpriced part
+    is not offered by Demon, so other sources keep their fitment there). Model column -> ``model``; submodel, engine and
     drive type stay empty (OQ-6); Year "All" rows create nothing (OQ-10). One transaction under the exclusive advisory
     lock the shared fitment writer takes in shared mode.
 
     The upsert here is Django's ``bulk_create(update_conflicts=True)`` rather than the guarded writer: the guard would
     drop exactly the rows this reconcile owns.
     """
+    no_price_skus = list(
+        src_models.DirectBrandPart.objects.filter(provider=provider, dealer_price__lte=0).values_list("sku", flat=True)
+    )
     pp_master = dict(
-        src_models.ProviderPart.objects.filter(provider=provider).values_list("provider_external_id", "master_part_id")
+        src_models.ProviderPart.objects.filter(provider=provider)
+        .exclude(provider_external_id__in=no_price_skus)
+        .values_list("provider_external_id", "master_part_id")
     )
     keys: typing.Set[typing.Tuple] = set()
     all_years = skipped_blank = 0
@@ -1230,8 +1262,8 @@ def propagate_demon() -> typing.List[str]:
             summary["collisions"],
             summary["discontinued"],
         ),
-        "inventory_rows={} house_price_rows={} zero_price={}".format(
-            summary["inventory_rows"], summary["house_price_rows"], summary["zero_price"]
+        "inventory_rows={} house_price_rows={} no_price={}".format(
+            summary["inventory_rows"], summary["house_price_rows"], summary["no_price"]
         ),
         "fitment: rows={} owned={} not_owned_demon_parts={} all_years_not_propagated={} skus_without_part={} "
         "skipped_blank={} replaced_by_source={}".format(

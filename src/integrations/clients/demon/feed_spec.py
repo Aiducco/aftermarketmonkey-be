@@ -157,7 +157,7 @@ class PriceListResult(typing.NamedTuple):
     skipped_price: int
     skipped_line: int
     msrp_text: int
-    zero_price: int  # rows kept with a dealer price of exactly 0 (the file has 77, all with MSRP "#N/A")
+    no_price: int  # rows kept with dealer price 0, blank or non-numeric (stored as 0; the file has 77)
 
 
 def _pick_price_sheet(names: typing.List[str]) -> str:
@@ -172,10 +172,10 @@ def parse_price_list(data: bytes, product_lines: typing.Optional[typing.Mapping[
     Parse the price list's master sheet. ``product_lines`` maps line key -> display name (default: the DEMON
     catalog entry's ``product_lines``); the Brand column names the line, case-insensitively.
 
-    A row with no dealer price (missing, non-numeric or negative) is skipped and counted in ``skipped_price``; a row
-    whose Brand is not a known line is skipped and counted in ``skipped_line``. A non-numeric MSRP becomes None
-    and is counted in ``msrp_text``. A dealer price of exactly 0 is kept and counted in ``zero_price`` (the caller
-    decides what an unpriced SKU means). Rows with no SKU (blank trailing rows) are ignored.
+    A row whose dealer price is 0, blank, non-numeric or negative means "no price": it is kept with ``dealer_price``
+    0 and counted in ``no_price`` (the caller treats <= 0 as not offered). A row whose Brand is not a known line is
+    skipped and counted in ``skipped_line``. A non-numeric MSRP becomes None and is counted in ``msrp_text``. A row
+    with no SKU is skipped (``skipped_price`` counts those that carry other data; blank trailing rows are ignored).
     """
     if product_lines is None:
         from src import constants, enums
@@ -192,22 +192,22 @@ def parse_price_list(data: bytes, product_lines: typing.Optional[typing.Mapping[
     headers = [str(h).strip() if h is not None else "" for h in header]
 
     out: typing.List[typing.Dict[str, typing.Any]] = []
-    skipped_price = skipped_line = msrp_text = zero_price = 0
+    skipped_price = skipped_line = msrp_text = no_price = 0
     seen: typing.Set[str] = set()
     for row in rows_iter:
         sku = _text(_cell(row, cols["sku"]))
         if not sku:
+            if any(_text(cell) for cell in row):
+                skipped_price += 1
             continue
         line = by_brand.get(normalize_header(_cell(row, cols["brand"])))
         if line is None:
             skipped_line += 1
             continue
         dealer_price = _decimal(_cell(row, cols["dealer_price"]))
-        if dealer_price is None or dealer_price < 0:
-            skipped_price += 1
-            continue
-        if dealer_price == 0:
-            zero_price += 1
+        if dealer_price is None or dealer_price <= 0:
+            dealer_price = Decimal("0")
+            no_price += 1
         raw_msrp = _cell(row, cols.get("msrp"))
         msrp = _decimal(raw_msrp)
         if msrp is None and _text(raw_msrp):
@@ -248,7 +248,7 @@ def parse_price_list(data: bytes, product_lines: typing.Optional[typing.Mapping[
                 },
             }
         )
-    return PriceListResult(out, skipped_price, skipped_line, msrp_text, zero_price)
+    return PriceListResult(out, skipped_price, skipped_line, msrp_text, no_price)
 
 
 # ----------------------------------------------------------------------------------------------

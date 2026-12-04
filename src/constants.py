@@ -2998,6 +2998,11 @@ def catalog_entry_for_kind(provider_kind: int) -> typing.Optional[typing.Dict[st
     return None
 
 
+def direct_brand_kind_values() -> typing.List[int]:
+    """BrandProviderKind values of the direct-brand catalog entries (their discontinued rows are never offered)."""
+    return [getattr(entry["kind"], "value", entry["kind"]) for entry in PROVIDER_CATALOG if entry.get("direct_brand")]
+
+
 def visible_provider_catalog() -> typing.List[typing.Dict[str, typing.Any]]:
     """
     PROVIDER_CATALOG minus entries flagged ``hidden`` — for the two places that list providers a

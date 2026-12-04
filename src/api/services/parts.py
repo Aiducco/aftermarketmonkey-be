@@ -606,6 +606,7 @@ def get_part_detail(
 
     provider_parts = list(
         src_models.ProviderPart.objects.filter(master_part=part)
+        .exclude(is_discontinued=True, provider__kind__in=src_constants.direct_brand_kind_values())
         .select_related("provider")
         .prefetch_related("inventory", "company_pricing")
     )
@@ -950,7 +951,9 @@ def get_parts_bulk_pricing(
     paused_provider_ids -= connected_provider_ids
 
     provider_parts = list(
-        src_models.ProviderPart.objects.filter(master_part_id__in=ids).values(
+        src_models.ProviderPart.objects.filter(master_part_id__in=ids)
+        .exclude(is_discontinued=True, provider__kind__in=src_constants.direct_brand_kind_values())
+        .values(
             "id",
             "master_part_id",
             "provider_id",

@@ -141,15 +141,17 @@ def require_active_access(cp: src_models.CompanyProviders, master_part_id: int |
         if fresh is None or not _usable(fresh):
             raise refusal
         if master_part_id is not None:
-            provider_part_id = (
+            provider_part = (
                 src_models.ProviderPart.objects.filter(master_part_id=master_part_id, provider_id=cp.provider_id)
-                .values_list("id", flat=True)
+                .values("id", "is_discontinued")
                 .first()
             )
-            if provider_part_id is not None:
+            if provider_part is not None:
+                provider_part_id = provider_part["id"]
                 house_id = _house_company_id(cp.provider_id)
                 if (
-                    house_id is None
+                    provider_part["is_discontinued"]
+                    or house_id is None
                     or not src_models.ProviderPartCompanyPricing.objects.filter(
                         provider_part_id=provider_part_id, company_id=house_id
                     ).exists()
