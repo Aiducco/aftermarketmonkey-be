@@ -241,8 +241,9 @@ class UPSTrackingProvider(base.CarrierTrackingProvider):
     carriers = (carriers.UPS,)
     max_batch = 1  # UPS Track by inquiry number is one number per request
 
-    def __init__(self, client: typing.Optional[ups_client.UPSClient] = None) -> None:
+    def __init__(self, client: typing.Optional[ups_client.UPSClient] = None, charge_budget: bool = True) -> None:
         self._client = client
+        self._charge_budget = charge_budget
 
     def is_configured(self) -> bool:
         return self._client is not None or bool(
@@ -253,7 +254,10 @@ class UPSTrackingProvider(base.CarrierTrackingProvider):
         if self._client is None:
             try:
                 self._client = ups_client.UPSClient(
-                    settings.UPS_CLIENT_ID, settings.UPS_CLIENT_SECRET, settings.UPS_API_BASE_URL
+                    settings.UPS_CLIENT_ID,
+                    settings.UPS_CLIENT_SECRET,
+                    settings.UPS_API_BASE_URL,
+                    charge_budget=self._charge_budget,
                 )
             except ups_exceptions.UPSNotConfiguredError as e:
                 raise base.CarrierNotConfigured(str(e)) from None

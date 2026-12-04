@@ -11,9 +11,13 @@ class UPSNotConfiguredError(UPSException):
 class UPSAuthError(UPSException):
     """The OAuth token request, or a Track call after one token refresh, was rejected (401/403)."""
 
+    stops_carrier = True  # the poller stops this carrier for the rest of the run
+
 
 class UPSRateLimitError(UPSException):
     """HTTP 429 from UPS (or its token endpoint). ``retry_after_seconds`` is the Retry-After header when present."""
+
+    stops_carrier = True
 
     def __init__(self, message: str, retry_after_seconds=None) -> None:
         UPSException.__init__(self, message)

@@ -87,6 +87,7 @@ class UPSClient:
         client_secret: str,
         base_url: str,
         session: typing.Optional[typing.Any] = None,
+        charge_budget: bool = True,
     ) -> None:
         if not (client_id and client_secret and base_url):
             raise exceptions.UPSNotConfiguredError("UPS client id, secret and base URL must all be set.")
@@ -94,6 +95,7 @@ class UPSClient:
         self._client_id = client_id
         self._client_secret = client_secret
         self._base = base
+        self._charge_budget = charge_budget  # False only for the --dry-run command (no Postgres-backed counters)
         self._session = session or requests.Session()
         self._cache_key = "carrier:ups:token:{}".format(rate_limit.identity_for(client_id + "|" + base))
 
@@ -171,7 +173,8 @@ class UPSClient:
         refreshed = False
         while True:
             token = self._token()
-            rate_limit.acquire(buckets(), meter_key="carrier:ups")
+            if self._charge_budget:
+                rate_limit.acquire(buckets(), meter_key="carrier:ups")
             try:
                 response = self._session.get(
                     url,

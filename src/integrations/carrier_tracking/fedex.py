@@ -20,7 +20,7 @@ Unconfirmed, one by one:
   - Date strings are ISO 8601 WITH an offset ("2026-12-05T20:00:00-06:00"): scan and delivered instants are
     converted to naive UTC (time_basis utc); the ETA keeps the date as reported (2026-12-05). One without an offset is kept as reported (local); one with only a date is date.
   - The not-found marker: ``trackResults[0].error.code`` == "TRACKING.TRACKINGNUMBER.NOTFOUND" (any error code
-    containing NOTFOUND, or a message saying "not found" / "unable to locate", counts). Any other per-number error
+    containing NOTFOUND, or TRACKINGNUMBER with INVALID, or a message saying "not found" / "unable to locate", counts). Any other per-number error
     is a failure, not not_found.
   - Whether ``trackResults`` can hold several entries for one number: the first without an ``error`` is used.
   - Whether the whole-request error shape (``errors[]``) comes with HTTP 4xx (it raises in the client).
@@ -115,8 +115,12 @@ def _is_not_found(error: typing.Any) -> bool:
         return False
     code = (_text(error.get("code")) or "").upper()
     message = (_text(error.get("message")) or "").lower()
+    squashed = code.replace("_", "").replace(".", "")
     return (
-        "NOTFOUND" in code.replace("_", "").replace(".", "") or "not found" in message or "unable to locate" in message
+        "NOTFOUND" in squashed
+        or ("TRACKINGNUMBER" in squashed and "INVALID" in squashed)  # TRACKING.TRACKINGNUMBER.INVALID
+        or "not found" in message
+        or "unable to locate" in message
     )
 
 
@@ -212,8 +216,9 @@ class FedExTrackingProvider(base.CarrierTrackingProvider):
     carriers = (carriers.FEDEX,)
     max_batch = fedex_client.MAX_BATCH
 
-    def __init__(self, client: typing.Optional[fedex_client.FedExClient] = None) -> None:
+    def __init__(self, client: typing.Optional[fedex_client.FedExClient] = None, charge_budget: bool = True) -> None:
         self._client = client
+        self._charge_budget = charge_budget
 
     def is_configured(self) -> bool:
         return self._client is not None or bool(
@@ -224,7 +229,10 @@ class FedExTrackingProvider(base.CarrierTrackingProvider):
         if self._client is None:
             try:
                 self._client = fedex_client.FedExClient(
-                    settings.FEDEX_CLIENT_ID, settings.FEDEX_CLIENT_SECRET, settings.FEDEX_API_BASE_URL
+                    settings.FEDEX_CLIENT_ID,
+                    settings.FEDEX_CLIENT_SECRET,
+                    settings.FEDEX_API_BASE_URL,
+                    charge_budget=self._charge_budget,
                 )
             except fedex_exceptions.FedExNotConfiguredError as e:
                 raise base.CarrierNotConfigured(str(e)) from None

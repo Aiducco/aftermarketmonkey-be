@@ -15,10 +15,17 @@ _PROVIDERS: typing.Dict[str, typing.Tuple[str, str]] = {
 _instances: typing.Dict[str, base.CarrierTrackingProvider] = {}
 
 
-def provider_for(carrier_code: typing.Optional[str]) -> typing.Optional[base.CarrierTrackingProvider]:
+def provider_for(
+    carrier_code: typing.Optional[str], charge_budget: bool = True
+) -> typing.Optional[base.CarrierTrackingProvider]:
+    """The provider for a carrier code. ``charge_budget=False`` (the --dry-run command) builds a fresh provider whose
+    client skips the rate-limit counters, and does not cache it."""
     entry = _PROVIDERS.get(carrier_code or "")
     if entry is None:
         return None
+    if not charge_budget:
+        module_name, class_name = entry
+        return getattr(importlib.import_module(module_name), class_name)(charge_budget=False)
     if entry[1] not in _instances:
         module_name, class_name = entry
         _instances[entry[1]] = getattr(importlib.import_module(module_name), class_name)()
@@ -27,8 +34,3 @@ def provider_for(carrier_code: typing.Optional[str]) -> typing.Optional[base.Car
 
 def tracked_carrier_codes() -> typing.Tuple[str, ...]:
     return tuple(_PROVIDERS)
-
-
-def reset_for_tests() -> None:
-    """Drop cached providers (a verification script that changes settings between runs)."""
-    _instances.clear()
