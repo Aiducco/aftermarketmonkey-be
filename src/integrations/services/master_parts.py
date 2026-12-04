@@ -27,8 +27,8 @@ from src.integrations.services import ntw as ntw_services
 from src.integrations.services import randys as randys_services
 from src.integrations.services import wps as wps_services
 from src.integrations.utils import images as image_utils
-from src.integrations.utils.fitment_writes import upsert_master_part_fitments
 from src.integrations.utils import master_part_matching as mp_matching
+from src.integrations.utils.fitment_writes import upsert_master_part_fitments
 from src.integrations.services.vossen import dealer_cost_from_price as vossen_dealer_cost_from_price
 from src.integrations.services.wheelpros import dealer_cost_from_msrp
 

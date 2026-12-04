@@ -2671,8 +2671,6 @@ def _disconnect_provider(
     is_tenant = cp.company_id != company_id
     if scope is not None:
         spaces_services.ensure_connection_visible(scope, cp)
-    if cp.provider and _is_direct_brand_connection(cp):
-        return False, DIRECT_BRAND_MANAGED_MESSAGE
         if scope.enabled and namespace in (None, "feed"):
             others = spaces_services.other_spaces_using(cp, scope)
             if others:
@@ -2683,6 +2681,8 @@ def _disconnect_provider(
                     spaces_services.ERROR_FEED_IN_USE,
                     extra={"spaces": others},
                 )
+    if cp.provider and _is_direct_brand_connection(cp):
+        return False, DIRECT_BRAND_MANAGED_MESSAGE
 
     if namespace is None:
         _delete_connection(cp, is_tenant)

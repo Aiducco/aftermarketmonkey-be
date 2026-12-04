@@ -7,6 +7,7 @@ from django.conf import settings
 from django.contrib.auth import authenticate
 from django.contrib.auth import models as auth_models
 from django.contrib.auth.hashers import check_password
+from django.db import transaction
 
 from common import utils as common_utils
 from src import enums as src_enums
@@ -39,7 +40,8 @@ def _is_brand_user(company_id) -> bool:
     if company_id is None:
         return False
     try:
-        return src_models.DirectBrand.objects.filter(brand_company_id=company_id).exists()
+        with transaction.atomic():  # a savepoint: a failed query must not abort the caller's transaction
+            return src_models.DirectBrand.objects.filter(brand_company_id=company_id).exists()
     except Exception:
         logger.exception("{} Unable to resolve is_brand_user (company_id={}).".format(_LOG_PREFIX, company_id))
         return False

@@ -207,6 +207,9 @@ NOTIFICATIONS_FROM_EMAIL = os.environ.get("NOTIFICATIONS_FROM_EMAIL", "no-reply@
 RESEND_INBOUND_WEBHOOK_SECRET = os.environ.get("RESEND_INBOUND_WEBHOOK_SECRET", "")
 # Base URL of Resend's API for fetching received emails and their attachments (a local fake in verification).
 RESEND_API_BASE_URL = os.environ.get("RESEND_API_BASE_URL", "https://api.resend.com")
+# authserv-id our receiver stamps on the Authentication-Results header it adds. Only that header is trusted for the
+# sender's DKIM/SPF result; "" (unset) means no inbound mail passes (fail closed).
+RESEND_INBOUND_AUTHSERV_ID = os.environ.get("RESEND_INBOUND_AUTHSERV_ID", "")
 DIRECT_BRANDS_INBOUND_ADDRESS = os.environ.get("DIRECT_BRANDS_INBOUND_ADDRESS", "")
 DIRECT_BRANDS_FILE_STORE = os.environ.get("DIRECT_BRANDS_FILE_STORE", "")
 DIRECT_BRANDS_STAGING_ORDER_EMAIL = os.environ.get("DIRECT_BRANDS_STAGING_ORDER_EMAIL", "")

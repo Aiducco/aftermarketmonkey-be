@@ -81,7 +81,11 @@ def _usable(cp: src_models.CompanyProviders) -> bool:
 def _house_company_id(provider_id: int) -> int | None:
     """The house company that holds the brand's shared price rows (DirectBrand, cached 10 minutes); None if unset."""
     key = _HOUSE_COMPANY_CACHE_KEY.format(provider_id)
-    house_id = cache.get(key)
+    try:
+        house_id = cache.get(key)
+    except Exception:
+        logger.exception("house company cache read failed for provider %s", provider_id)
+        house_id = None
     if house_id is None:
         # A savepoint, so a failing read cannot leave the caller's transaction aborted (fail closed, never a 500).
         with transaction.atomic():
@@ -91,7 +95,10 @@ def _house_company_id(provider_id: int) -> int | None:
                 .first()
             )
         if house_id is not None:
-            cache.set(key, house_id, _HOUSE_COMPANY_CACHE_SECONDS)
+            try:
+                cache.set(key, house_id, _HOUSE_COMPANY_CACHE_SECONDS)
+            except Exception:
+                logger.exception("house company cache write failed for provider %s", provider_id)
     return house_id
 
 

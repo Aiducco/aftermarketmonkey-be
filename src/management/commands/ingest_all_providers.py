@@ -38,9 +38,9 @@ import contextlib
 import logging
 import typing
 
+from django.core.management import call_command, get_commands
 from django.db import connection
 
-from django.core.management import call_command, get_commands
 from django.core.management.base import BaseCommand
 
 from src.audit import scheduled_tasks as audit_scheduled_tasks
@@ -488,7 +488,9 @@ class Command(BaseCommand):
                     call_command("process_inbound_emails")
                 except Exception as e:
                     inbound_error = e
-                    self._ingest_log("Demon: process_inbound_emails failed ({!s}); ingesting the store anyway".format(e))
+                    self._ingest_log(
+                        "Demon: process_inbound_emails failed ({!s}); ingesting the store anyway".format(e)
+                    )
             else:
                 self._ingest_log("Demon: process_inbound_emails command not installed; skipping inbound mail")
             self._ingest_log("Demon: file store ingest")

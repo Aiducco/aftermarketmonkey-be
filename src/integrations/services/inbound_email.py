@@ -141,15 +141,24 @@ def _header_values(headers: typing.Any, name: str) -> typing.List[str]:
     return values
 
 
+def _authserv_id(value: str) -> str:
+    return value.split(";", 1)[0].strip().lower()
+
+
 def sender_authenticated(headers: typing.Any, from_address: str) -> bool:
     """
-    True when the first (topmost, receiver-added) ``Authentication-Results`` header shows ``dkim=pass`` with
-    ``header.d`` equal to or a parent of the From domain, or ``spf=pass`` with ``smtp.mailfrom`` in the From domain.
-    Missing header -> False (fail closed).
+    True when the one ``Authentication-Results`` header added by our receiver (its authserv-id, the token before the
+    first ``;``, equals ``settings.RESEND_INBOUND_AUTHSERV_ID``) shows ``dkim=pass`` with ``header.d`` equal to or a
+    parent of the From domain, or ``spf=pass`` with ``smtp.mailfrom`` in the From domain. A sender can forge such a
+    header, so headers from any other authserv-id are ignored. Fails closed: the setting empty, or zero or more than
+    one header from our authserv-id -> False.
     """
+    trusted_id = (settings.RESEND_INBOUND_AUTHSERV_ID or "").strip().lower()
     from_domain = _domain(from_address)
-    values = _header_values(headers, "authentication-results")
-    if not from_domain or not values:
+    if not trusted_id or not from_domain:
+        return False
+    values = [v for v in _header_values(headers, "authentication-results") if _authserv_id(v) == trusted_id]
+    if len(values) != 1:
         return False
     value = re.sub(r"\([^)]*\)", " ", values[0])
     for segment in value.split(";")[1:]:  # the first segment is the authserv-id
@@ -430,15 +439,14 @@ def _process(row: models.InboundEmail) -> typing.Tuple[str, str]:
     row.direct_brand = brand
     row.save(update_fields=["direct_brand", "updated_at"])
     if not sender_authenticated(message.get("headers"), from_address):
-        _notice(
-            "Inbound email failed sender authentication",
-            _row_lines(
-                row,
-                "Authentication-Results: {}".format(
-                    _header_values(message.get("headers"), "authentication-results") or "missing"
-                ),
-            ),
+        reason = (
+            "Authentication-Results: {}".format(
+                _header_values(message.get("headers"), "authentication-results") or "missing"
+            )
+            if settings.RESEND_INBOUND_AUTHSERV_ID
+            else "authserv-id not configured"
         )
+        _notice("Inbound email failed sender authentication", _row_lines(row, reason))
         return models.InboundEmail.STATUS_IGNORED_AUTH_FAILED, "ignored_auth_failed"
     return _handle_attachments(row, brand, list_attachments(row.email_id))
 
