@@ -141,43 +141,144 @@ def _header_values(headers: typing.Any, name: str) -> typing.List[str]:
     return values
 
 
-def _authserv_id(value: str) -> str:
-    return value.split(";", 1)[0].strip().lower()
+_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+_UNSAFE_VALUE_CHARS = frozenset('"();')
+
+
+def _split_resinfos(value: str) -> typing.Optional[typing.List[typing.List[str]]]:
+    """
+    RFC 8601 aware split of an Authentication-Results value: one list of whitespace-separated tokens per ``;``-separated
+    part, splitting only on ``;`` outside quoted strings and (nested) comments. Comments are dropped (they separate
+    tokens); quoted strings stay in their token with the quotes. None (fail closed) on an unterminated quote, an
+    unbalanced comment, or a quote inside a comment (receivers disagree on whether ``)`` in it closes the comment).
+    """
+    segments: typing.List[typing.List[str]] = []
+    tokens: typing.List[str] = []
+    current: typing.List[str] = []
+
+    def end_token() -> None:
+        if current:
+            tokens.append("".join(current))
+            current.clear()
+
+    i, n = 0, len(value)
+    while i < n:
+        c = value[i]
+        if c == '"':
+            current.append(c)
+            i += 1
+            while True:
+                if i >= n:
+                    return None
+                c = value[i]
+                current.append(c)
+                i += 1
+                if c == "\\":
+                    if i >= n:
+                        return None
+                    current.append(value[i])
+                    i += 1
+                elif c == '"':
+                    break
+        elif c == "(":
+            end_token()
+            depth = 1
+            i += 1
+            while depth:
+                if i >= n:
+                    return None
+                c = value[i]
+                i += 1
+                if c == "\\":
+                    i += 1
+                elif c == '"':
+                    return None
+                elif c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+        elif c == ")":
+            return None
+        elif c == ";":
+            end_token()
+            segments.append(tokens[:])
+            tokens.clear()
+            i += 1
+        elif c.isspace():
+            end_token()
+            i += 1
+        else:
+            current.append(c)
+            i += 1
+    end_token()
+    segments.append(tokens[:])
+    return segments
+
+
+def _authserv_id(first_segment: typing.List[str]) -> typing.Optional[str]:
+    """``authserv-id [CFWS authres-version]``; None when the segment has any other shape."""
+    if not first_segment or len(first_segment) > 2:
+        return None
+    if len(first_segment) == 2 and not first_segment[1].isdigit():
+        return None
+    return first_segment[0].lower()
+
+
+def _clean_domain(value: str) -> str:
+    """The lower-cased domain when ``value`` is a plain dotted hostname, else an empty string."""
+    value = value.lower()
+    if value.endswith("."):
+        value = value[:-1]
+    return value if _DOMAIN_RE.match(value) else ""
+
+
+def _plain_property(props: typing.Dict[str, typing.Optional[str]], key: str) -> str:
+    """A property's value, or an empty string when it is missing, repeated, quoted or holds a delimiter."""
+    value = props.get(key)
+    if not value or any(ch in _UNSAFE_VALUE_CHARS for ch in value):
+        return ""
+    return value
 
 
 def sender_authenticated(headers: typing.Any, from_address: str) -> bool:
     """
-    True when the one ``Authentication-Results`` header added by our receiver (its authserv-id, the token before the
-    first ``;``, equals ``settings.RESEND_INBOUND_AUTHSERV_ID``) shows ``dkim=pass`` with ``header.d`` equal to or a
-    parent of the From domain, or ``spf=pass`` with ``smtp.mailfrom`` in the From domain. A sender can forge such a
-    header, so headers from any other authserv-id are ignored. Fails closed: the setting empty, or zero or more than
-    one header from our authserv-id -> False.
+    True when the one ``Authentication-Results`` header added by our receiver (its authserv-id, the first token before
+    the first top-level ``;``, equals ``settings.RESEND_INBOUND_AUTHSERV_ID``) shows ``dkim=pass`` with ``header.d``
+    equal to or a parent of the From domain, or ``spf=pass`` with ``smtp.mailfrom`` in the From domain. A sender can
+    forge such a header, so headers from any other authserv-id are ignored. Fails closed: the setting empty, zero or
+    more than one header from our authserv-id, or any header that does not parse (RFC 8601 tokens, quotes, comments)
+    -> False.
     """
     trusted_id = (settings.RESEND_INBOUND_AUTHSERV_ID or "").strip().lower()
     from_domain = _domain(from_address)
     if not trusted_id or not from_domain:
         return False
-    values = [v for v in _header_values(headers, "authentication-results") if _authserv_id(v) == trusted_id]
-    if len(values) != 1:
+    trusted: typing.List[typing.List[typing.List[str]]] = []
+    for raw in _header_values(headers, "authentication-results"):
+        segments = _split_resinfos(raw)
+        if segments is None:
+            return False
+        if _authserv_id(segments[0]) == trusted_id:
+            trusted.append(segments)
+    if len(trusted) != 1:
         return False
-    value = re.sub(r"\([^)]*\)", " ", values[0])
-    for segment in value.split(";")[1:]:  # the first segment is the authserv-id
-        tokens = segment.split()
+    for tokens in trusted[0][1:]:  # the first segment is the authserv-id
         if not tokens:
             continue
         method, _, result = tokens[0].lower().partition("=")
-        props = {}
-        for token in tokens[1:]:
-            key, _, val = token.partition("=")
-            props[key.lower()] = val.strip("\"'").lower()
         if result != "pass":
             continue
+        props: typing.Dict[str, typing.Optional[str]] = {}
+        for token in tokens[1:]:
+            key, _, val = token.partition("=")
+            key = key.lower()
+            props[key] = None if key in props else val  # a repeated property is ambiguous: unusable
         if method == "dkim":
-            signer = props.get("header.d", "").rstrip(".")
+            signer = _clean_domain(_plain_property(props, "header.d"))
             if signer and (from_domain == signer or from_domain.endswith("." + signer)):
                 return True
         elif method == "spf":
-            mail_from_domain = _domain(props.get("smtp.mailfrom", ""))
+            mail_from_domain = _clean_domain(_plain_property(props, "smtp.mailfrom").rpartition("@")[2])
             if mail_from_domain and (mail_from_domain == from_domain or mail_from_domain.endswith("." + from_domain)):
                 return True
     return False
