@@ -1,3 +1,4 @@
+import datetime
 import logging
 import typing
 
@@ -5,6 +6,7 @@ from django.conf import settings
 from django.contrib.auth import models as auth_models
 from django.core.cache import cache
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from src import constants as src_constants
@@ -21,6 +23,7 @@ ERROR_NOT_FOUND = "not_found"
 ERROR_BRAND_ACCESS_DENIED = "brand_access_denied"
 ERROR_INVALID_STATUS = "invalid_status"
 ERROR_BRAND_NOT_CONFIGURED = "brand_not_configured"
+ERROR_INVALID_RANGE = "invalid_range"
 ERROR_PLAN_LIMIT = billing_services.PLAN_LIMIT_ERROR_CODE
 # Approval of a shop at its distributor cap: 400 with this code (the shop's own request at its cap is 402).
 ERROR_SHOP_PLAN_LIMIT = "shop_plan_limit"
@@ -603,3 +606,188 @@ def revoke_request(user: auth_models.User, request_id: int, reason: str | None) 
             lambda: _send_decision_email(src_enums.NotificationEmailType.DIRECT_BRAND_REVOKED, provider, company)
         )
         return _request_payload(row)
+
+
+ACTIVITY_DEFAULT_DAYS = 30
+ACTIVITY_MAX_DAYS = 366
+# A search that extends the previous one by the same user within this many seconds is the same typing burst.
+_KEYSTROKE_WINDOW_SECONDS = 60
+_ORDER_STATUSES = [
+    src_enums.PurchaseOrderStatus.SUBMITTED.value,
+    src_enums.PurchaseOrderStatus.CONFIRMED.value,
+    src_enums.PurchaseOrderStatus.PARTIALLY_FULFILLED.value,
+    src_enums.PurchaseOrderStatus.FULFILLED.value,
+    src_enums.PurchaseOrderStatus.CANCELLED.value,
+]
+
+
+def _activity_range(
+    from_date: datetime.date | None, to_date: datetime.date | None
+) -> tuple[datetime.date, datetime.date]:
+    """Inclusive UTC dates. Defaults: to = today, from = the 30 days ending on ``to``. 400 invalid_range when
+    from > to or the range spans more than 366 days."""
+    to_date = to_date or datetime.datetime.now(datetime.timezone.utc).date()
+    from_date = from_date or to_date - datetime.timedelta(days=ACTIVITY_DEFAULT_DAYS - 1)
+    if from_date > to_date or (to_date - from_date).days + 1 > ACTIVITY_MAX_DAYS:
+        raise DirectBrandError(
+            f"Date range must be from <= to and at most {ACTIVITY_MAX_DAYS} days", ERROR_INVALID_RANGE, 400
+        )
+    return from_date, to_date
+
+
+def _collapse_keystrokes(rows: list[tuple[int | None, datetime.datetime, str]]) -> list[tuple[datetime.datetime, str]]:
+    """rows: (user_id, at, query), any order. Per user, a query that extends the previous one (startswith, case
+    insensitive) within 60 s of it replaces it, so a typing burst keeps its longest query. Returns (at, query)."""
+    kept: list[tuple[datetime.datetime, str]] = []
+    by_user: dict[int | None, list[tuple[datetime.datetime, str]]] = {}
+    for user_id, at, query in sorted(rows, key=lambda r: r[1]):
+        by_user.setdefault(user_id, []).append((at, query))
+    for user_rows in by_user.values():
+        burst: list[tuple[datetime.datetime, str]] = []
+        for at, query in user_rows:
+            if burst:
+                prev_at, prev_query = burst[-1]
+                if (at - prev_at).total_seconds() <= _KEYSTROKE_WINDOW_SECONDS and query.lower().startswith(
+                    prev_query.lower()
+                ):
+                    burst[-1] = (at, query)
+                    continue
+            burst.append((at, query))
+        kept.extend(burst)
+    return sorted(kept, key=lambda r: r[0])
+
+
+def activity(user: auth_models.User, from_date: datetime.date | None, to_date: datetime.date | None) -> dict:
+    """
+    ActivityResponse data for the caller's brand: only shops whose access is currently approved, only events since that
+    approval (``decided_at``, so a revoke and re-approval resets it) and inside the UTC date range. Per shop: detail
+    views of the brand's parts, searches (``returned`` = tagged /search/ rows, ``opened`` = tagged detail rows that
+    carry the search text; keystroke prefixes collapsed) and the brand-direct purchase orders by ``submitted_at``.
+    A fixed number of queries whatever the number of views. Shops without any event are omitted.
+    Raises DirectBrandError: 403 brand_access_denied, 400 invalid_range.
+    """
+    direct_brand = _brand_for_caller(user)
+    from_date, to_date = _activity_range(from_date, to_date)
+    # The project runs with USE_TZ = False, TIME_ZONE = "UTC": stored datetimes are naive UTC.
+    start = datetime.datetime.combine(from_date, datetime.time.min)
+    end = datetime.datetime.combine(to_date + datetime.timedelta(days=1), datetime.time.min)
+    provider_id = direct_brand.provider_id
+
+    approvals = {
+        row.company_id: (row.company, max(row.decided_at or start, start))
+        for row in src_models.IntegrationRequest.objects.filter(
+            provider_id=provider_id, status=src_models.IntegrationRequest.STATUS_APPROVED
+        ).select_related("company")
+    }
+    shops: dict[int, dict] = {}
+    if approvals:
+        since = Q()
+        for company_id, (_company, company_start) in approvals.items():
+            since |= Q(company_id=company_id, created_at__gte=company_start)
+
+        audits = list(
+            src_models.PartRequestAudit.objects.filter(
+                since, direct_brand_provider_id=provider_id, created_at__lt=end, action__in=("search", "detail")
+            )
+            .select_related("user")
+            .order_by("created_at", "id")
+        )
+        master_ids = {a.master_part_id for a in audits if a.action == "detail" and a.master_part_id}
+        masters = {m.id: m for m in src_models.MasterPart.objects.filter(id__in=master_ids).select_related("brand")}
+        # The line comes through the brand's own ProviderPart (its external id is the SKU); a part the brand does not
+        # offer has no row there, so its line is None.
+        sku_lines = {
+            (sku): line
+            for sku, line in src_models.DirectBrandPart.objects.filter(provider_id=provider_id).values_list(
+                "sku", "line"
+            )
+        }
+        line_by_master = {
+            master_id: sku_lines.get(sku) or None
+            for master_id, sku in src_models.ProviderPart.objects.filter(
+                provider_id=provider_id, master_part_id__in=master_ids
+            ).values_list("master_part_id", "provider_external_id")
+        }
+
+        def shop(company_id: int) -> dict:
+            if company_id not in shops:
+                company = approvals[company_id][0]
+                shops[company_id] = {
+                    "company": {
+                        "id": company.id,
+                        "name": company.name,
+                        "city": company.city or None,
+                        "state": company.state_province or None,
+                    },
+                    "part_views": [],
+                    "searches": [],
+                    "orders": [],
+                }
+            return shops[company_id]
+
+        searches: dict[tuple[int, str], list[tuple[int | None, datetime.datetime, str]]] = {}
+        for a in audits:
+            if a.action == "detail":
+                master = masters.get(a.master_part_id)
+                shop(a.company_id)["part_views"].append(
+                    {
+                        "at": _iso(a.created_at),
+                        "user": {
+                            "name": (a.user.get_full_name() or None) if a.user else None,
+                            "email": (a.user.email or None) if a.user else None,
+                        },
+                        "part_number": master.part_number if master else None,
+                        "brand": master.brand.name if master else None,
+                        "line": line_by_master.get(a.master_part_id),
+                        "master_part_id": a.master_part_id,
+                        "search_query": a.search_query,
+                    }
+                )
+            if a.search_query:
+                kind = "opened" if a.action == "detail" else "returned"
+                searches.setdefault((a.company_id, kind), []).append((a.user_id, a.created_at, a.search_query))
+        for (company_id, kind), rows in searches.items():
+            shop(company_id)["searches"].extend(
+                {"at": _iso(at), "query": query, "kind": kind} for at, query in _collapse_keystrokes(rows)
+            )
+
+        orders = (
+            src_models.PurchaseOrder.objects.filter(
+                company_id__in=list(approvals),
+                company_provider__provider_id=provider_id,
+                status__in=_ORDER_STATUSES,
+                submitted_at__gte=start,
+                submitted_at__lt=end,
+            )
+            .prefetch_related("line_items__provider_part__master_part__brand")
+            .order_by("submitted_at", "id")
+        )
+        for po in orders:
+            if po.submitted_at < approvals[po.company_id][1]:
+                continue
+            shop(po.company_id)["orders"].append(
+                {
+                    "submitted_at": _iso(po.submitted_at),
+                    "po_number": po.po_number,
+                    "status_name": po.status_name,
+                    "total": po.total,
+                    "lines": [
+                        {
+                            "part_number": li.provider_part.master_part.part_number,
+                            "brand": li.provider_part.master_part.brand.name,
+                            "quantity": li.quantity,
+                            "unit_cost": li.unit_cost,
+                            "line_total": li.line_total,
+                        }
+                        for li in po.line_items.all()
+                    ],
+                }
+            )
+        for entry in shops.values():
+            entry["searches"].sort(key=lambda s: s["at"])
+    return {
+        "from": from_date.isoformat(),
+        "to": to_date.isoformat(),
+        "timezone": "UTC",
+        "shops": sorted(shops.values(), key=lambda s: (s["company"]["name"] or "").lower()),
+    }

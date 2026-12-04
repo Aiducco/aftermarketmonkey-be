@@ -150,10 +150,14 @@ class BrandPortalActivityView(views.View):
         if err:
             return _auth_error(err)
         try:
-            common_utils.validate_data_schema(
+            query = common_utils.validate_data_schema(
                 data=request.GET.dict(),
                 schema=direct_brands_schema.ActivityQuerySchema(),
             )
         except common_exceptions.ValidationSchemaException as e:
             return _invalid_payload(e)
-        return _not_implemented()
+        try:
+            data = direct_brands_service.activity(request.user, query.get("from_date"), query.get("to_date"))
+        except direct_brands_service.DirectBrandError as e:
+            return _error_response(e)
+        return _json_response({"data": data})
