@@ -234,6 +234,12 @@ class NotificationEmailType(enum.Enum):
     TRIAL_ENDING_1D = 4
     TRIAL_ENDED = 5
     PLAN_RESTORED = 6
+    # Direct brand access workflow (src.integrations.services.notifications).
+    DIRECT_BRAND_REQUEST_RECEIVED = 7
+    DIRECT_BRAND_APPROVED = 8
+    DIRECT_BRAND_DECLINED = 9
+    DIRECT_BRAND_REVOKED = 10
+    DIRECT_BRAND_STAFF_NOTICE = 11
 
 
 class NotificationEmailStatus(enum.Enum):

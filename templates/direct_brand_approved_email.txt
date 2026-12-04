@@ -1,0 +1,17 @@
+{% autoescape off %}
+{{ brand_name }} approved your request
+
+{{ brand_name }} approved {{ shop_name }}. {{ brand_name }} prices and stock now show in your
+search, and you can add {{ brand_name }} parts to purchase orders.
+
+Brand: {{ brand_name }}
+Account: {{ shop_name }}
+Status: Approved
+
+Search {{ brand_name }} parts: {{ app_url }}
+
+Questions? Reach us at support@aftermarketscout.com.
+
+--
+AftermarketScout
+{% endautoescape %}
