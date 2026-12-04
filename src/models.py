@@ -4829,7 +4829,7 @@ class OrderPackage(django_db_models.Model):
     # Live carrier tracking (UPS / FedEx; src.integrations.services.carrier_tracking). All nullable. carrier_status is
     # label_created | in_transit | out_for_delivery | delivered | exception | not_found. carrier_tracking_raw keeps the
     # latest trimmed response only (no secrets, no addresses); carrier_raw above is the distributor's own spelling.
-    # carrier_stopped_reason is delivered | expired | not_found.
+    # carrier_stopped_reason is delivered | expired | not_found | invalid | not_in_plan.
     carrier_tracking_provider = django_db_models.CharField(max_length=24, null=True, blank=True)
     carrier_status = django_db_models.CharField(max_length=24, null=True, blank=True)
     carrier_status_detail = django_db_models.CharField(max_length=255, null=True, blank=True)

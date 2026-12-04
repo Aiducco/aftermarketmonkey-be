@@ -16,18 +16,26 @@ One run (``run``):
   4. Re-run the rollup of every order that holds a changed box, app-placed (``PurchaseOrder``) or external, so the
      order's delivery state follows the carrier.
 
-Schedule after a successful answer: label_created 6 h, in_transit 3 h, out_for_delivery 1 h, exception 3 h; not_found
-6 h (a label can be unknown to the carrier until its first scan). Stop rules: delivered; older than 30 days
-(``expired``); three not_found in a row (``not_found``). A stopped box keeps its last known data and still
-serializes (AC-14). A failed call changes nothing but the next check (+1 h; AC-24) and the run continues.
+Schedule after a successful answer: label_created 6 h, in_transit 3 h, out_for_delivery 1 h, exception 3 h. A
+not_found is NOT counted while the box is younger than 48 h (a label can be unknown to the carrier until its first
+scan; retry in 12 h); from 48 h on each not_found counts and the retry is 24 h. Stop rules (``carrier_stopped_reason``):
+``delivered``; ``expired`` (older than 30 days); ``not_found`` (three counted in a row); ``invalid`` (the number is not
+8-40 letters/digits: never sent); ``not_in_plan`` (the company's plan has no order tracking; re-selected when it
+upgrades, see ``reactivate_upgraded``). A stopped box keeps its last known data and still serializes (AC-14). A failed
+call changes nothing but the next check (+1 h; AC-24) and the run continues, except that the carrier is left alone for
+the rest of the run after an auth or rate-limit error, after 3 failures in a row, or when the run passed 15 minutes
+(the lock is 20). At most 25 numbers per company per run, never-checked boxes first.
 """
+import collections
 import dataclasses
 import datetime
 import logging
+import re
+import time
 import typing
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 
 from src import enums as src_enums
@@ -42,13 +50,19 @@ _LOG_PREFIX = "[CARRIER-TRACKING]"
 
 MAX_AGE_DAYS = 30
 NOT_FOUND_STOP_AFTER = 3
+NOT_FOUND_GRACE = datetime.timedelta(hours=48)  # a not_found on a box younger than this is not counted
+NOT_FOUND_YOUNG_RETRY = datetime.timedelta(hours=12)
+MAX_NUMBERS_PER_COMPANY = 25  # per run; expected volume is a handful per company per 15 min
+RUN_SECONDS = 900  # stop starting requests after this (the command lock is 1200 s)
+MAX_CONSECUTIVE_FAILURES = 3
+_NUMBER_RE = re.compile(r"^[A-Za-z0-9]{8,40}$")
 FAILURE_RETRY = datetime.timedelta(hours=1)
 NEXT_CHECK = {
     base.STATUS_LABEL_CREATED: datetime.timedelta(hours=6),
     base.STATUS_IN_TRANSIT: datetime.timedelta(hours=3),
     base.STATUS_OUT_FOR_DELIVERY: datetime.timedelta(hours=1),
     base.STATUS_EXCEPTION: datetime.timedelta(hours=3),
-    base.STATUS_NOT_FOUND: datetime.timedelta(hours=6),
+    base.STATUS_NOT_FOUND: datetime.timedelta(hours=24),
 }
 _EVENT_KIND = {
     base.STATUS_LABEL_CREATED: src_enums.OrderEventKind.LABEL_CREATED,
@@ -72,8 +86,12 @@ class RunSummary:
     events_created: int = 0
     rollups: int = 0
     rollup_failures: int = 0
+    invalid: int = 0
+    deferred_by_cap: int = 0
+    time_limit_hit: bool = False
     skipped_carriers: typing.List[str] = dataclasses.field(default_factory=list)
     budget_stopped: typing.List[str] = dataclasses.field(default_factory=list)
+    carriers_stopped: typing.List[str] = dataclasses.field(default_factory=list)
 
     def as_dict(self) -> typing.Dict[str, typing.Any]:
         return dataclasses.asdict(self)
@@ -98,9 +116,22 @@ def _older_than_window(pkg: src_models.OrderPackage, now: datetime.datetime) -> 
     return pkg.ship_date is not None and pkg.ship_date < cutoff.date()
 
 
-def select_due_boxes(now: datetime.datetime) -> typing.List[src_models.OrderPackage]:
-    """Due UPS/FedEx boxes of tracked companies, oldest check first. Boxes past the 30-day window are NOT returned
-    (``expire_old_boxes`` stops them)."""
+def normalize_number(number: typing.Optional[str]) -> str:
+    """The number as grouped, sent and keyed: all whitespace removed."""
+    return "".join((number or "").split())
+
+
+def valid_number(number: typing.Optional[str]) -> bool:
+    return bool(_NUMBER_RE.match(normalize_number(number)))
+
+
+def _number(pkg: src_models.OrderPackage) -> str:
+    return normalize_number(pkg.tracking_number)
+
+
+def _candidates(now: datetime.datetime) -> typing.List[src_models.OrderPackage]:
+    """Due UPS/FedEx boxes of tracked companies inside the 30-day window, never-checked first (distributor-delivered
+    boxes are stopped by ``stop_delivered_boxes``; boxes of other companies by ``stop_not_in_plan``)."""
     candidates = (
         src_models.OrderPackage.objects.filter(
             carrier_code__in=registry.tracked_carrier_codes(),
@@ -110,11 +141,89 @@ def select_due_boxes(now: datetime.datetime) -> typing.List[src_models.OrderPack
         )
         .exclude(distributor_status="delivered")
         .filter(Q(carrier_next_check_at__isnull=True) | Q(carrier_next_check_at__lte=now))
-        .order_by("carrier_next_check_at", "id")
+        .order_by(F("carrier_next_check_at").asc(nulls_first=True), "id")
     )
-    boxes = [b for b in candidates if (b.tracking_number or "").strip()]
+    boxes = [b for b in candidates if _number(b)]
     tracked = _tracked_company_ids(b.company_id for b in boxes)
     return [b for b in boxes if b.company_id in tracked and not _older_than_window(b, now)]
+
+
+def select_due_boxes(now: datetime.datetime) -> typing.List[src_models.OrderPackage]:
+    """The boxes a run would ask about: ``_candidates`` with a valid number and within the per-company cap."""
+    boxes, _, _ = _split_candidates(_candidates(now))
+    return boxes
+
+
+def _split_candidates(
+    boxes: typing.Sequence[src_models.OrderPackage],
+) -> typing.Tuple[typing.List[src_models.OrderPackage], typing.List[src_models.OrderPackage], int]:
+    """(boxes to ask about, boxes with an invalid number, boxes left for a later run by the per-company cap)."""
+    valid: typing.List[src_models.OrderPackage] = []
+    invalid: typing.List[src_models.OrderPackage] = []
+    accepted: typing.Dict[int, typing.Set[typing.Tuple[str, str]]] = {}
+    deferred = 0
+    for pkg in boxes:
+        if not valid_number(pkg.tracking_number):
+            invalid.append(pkg)
+            continue
+        key = (pkg.carrier_code, _number(pkg))
+        seen = accepted.setdefault(pkg.company_id, set())
+        if key not in seen and len(seen) >= MAX_NUMBERS_PER_COMPANY:
+            deferred += 1
+            continue
+        seen.add(key)
+        valid.append(pkg)
+    return valid, invalid, deferred
+
+
+def _stop(pkg: src_models.OrderPackage, now: datetime.datetime, reason: str) -> None:
+    pkg.carrier_stopped_at, pkg.carrier_stopped_reason, pkg.carrier_next_check_at = now, reason, None
+    pkg.save(update_fields=["carrier_stopped_at", "carrier_stopped_reason", "carrier_next_check_at", "updated_at"])
+
+
+def stop_delivered_boxes(now: datetime.datetime) -> int:
+    """Stop (reason ``delivered``) UPS/FedEx boxes the distributor already reports delivered: nothing to poll."""
+    boxes = src_models.OrderPackage.objects.filter(
+        carrier_code__in=registry.tracked_carrier_codes(), carrier_stopped_at__isnull=True
+    ).filter(Q(distributor_delivered_at__isnull=False) | Q(distributor_status="delivered"))
+    count = 0
+    for pkg in boxes:
+        _stop(pkg, now, "delivered")
+        count += 1
+    return count
+
+
+def stop_not_in_plan(now: datetime.datetime) -> int:
+    """Stop (reason ``not_in_plan``) every polled-carrier box of a company without order tracking (Scout, Tracker), so
+    the next runs do not load them again. The rollup ignores this stop (order_tracking._CARRIER_ENDED_REASONS)."""
+    boxes = list(
+        src_models.OrderPackage.objects.filter(
+            carrier_code__in=registry.tracked_carrier_codes(), carrier_stopped_at__isnull=True
+        )
+    )
+    tracked = _tracked_company_ids(b.company_id for b in boxes)
+    count = 0
+    for pkg in boxes:
+        if pkg.company_id not in tracked:
+            _stop(pkg, now, "not_in_plan")
+            count += 1
+    return count
+
+
+def reactivate_upgraded(now: datetime.datetime) -> int:
+    """A company that upgraded to a plan with order tracking: boxes stopped ``not_in_plan`` and still inside the 30-day
+    window become due again (stop cleared). One query for the distinct companies, one plan check per company."""
+    window = now - datetime.timedelta(days=MAX_AGE_DAYS)
+    stopped = src_models.OrderPackage.objects.filter(
+        carrier_stopped_reason="not_in_plan", carrier_stopped_at__isnull=False, created_at__gte=window
+    )
+    company_ids = set(stopped.values_list("company_id", flat=True))
+    tracked = _tracked_company_ids(company_ids)
+    if not tracked:
+        return 0
+    return stopped.filter(company_id__in=tracked).update(
+        carrier_stopped_at=None, carrier_stopped_reason=None, carrier_next_check_at=None, updated_at=now
+    )
 
 
 def expire_old_boxes(now: datetime.datetime, summary: RunSummary) -> typing.Set[typing.Tuple[str, int]]:
@@ -132,10 +241,48 @@ def expire_old_boxes(now: datetime.datetime, summary: RunSummary) -> typing.Set[
     for pkg in boxes:
         if pkg.company_id not in tracked:
             continue
-        pkg.carrier_stopped_at, pkg.carrier_stopped_reason, pkg.carrier_next_check_at = now, "expired", None
-        pkg.save(update_fields=["carrier_stopped_at", "carrier_stopped_reason", "carrier_next_check_at", "updated_at"])
+        _stop(pkg, now, "expired")
         owners.add(_owner(pkg))
         summary.stopped += 1
+    return owners
+
+
+def stop_invalid_boxes(
+    boxes: typing.Sequence[src_models.OrderPackage], now: datetime.datetime, summary: RunSummary
+) -> typing.Set[typing.Tuple[str, int]]:
+    owners: typing.Set[typing.Tuple[str, int]] = set()
+    for pkg in boxes:
+        _stop(pkg, now, "invalid")
+        owners.add(_owner(pkg))
+        summary.invalid += 1
+        summary.stopped += 1
+    return owners
+
+
+def stale_rollup_owners(now: datetime.datetime) -> typing.Set[typing.Tuple[str, int]]:
+    """Owners whose box was written by a carrier check after the order's last rollup (the rollup failed or the run
+    died between the box write and the rollup). Looked at for the last 2 days of checks only."""
+    since = now - datetime.timedelta(days=2)
+    boxes = src_models.OrderPackage.objects.filter(carrier_checked_at__gte=since)
+    owners: typing.Set[typing.Tuple[str, int]] = set()
+    for pk in (
+        boxes.filter(purchase_order__isnull=False)
+        .filter(
+            Q(purchase_order__tracking_updated_at__isnull=True)
+            | Q(purchase_order__tracking_updated_at__lt=F("carrier_checked_at"))
+        )
+        .values_list("purchase_order_id", flat=True)
+    ):
+        owners.add(("po", pk))
+    for pk in (
+        boxes.filter(external_purchase_order__isnull=False)
+        .filter(
+            Q(external_purchase_order__tracking_updated_at__isnull=True)
+            | Q(external_purchase_order__tracking_updated_at__lt=F("carrier_checked_at"))
+        )
+        .values_list("external_purchase_order_id", flat=True)
+    ):
+        owners.add(("ext", pk))
     return owners
 
 
@@ -169,7 +316,7 @@ def _record_events(pkg: src_models.OrderPackage, result: base.TrackingResult, no
         if kind is None or event.occurred_at is None:
             continue
         stamp = event.occurred_at.strftime("%Y-%m-%dT%H:%M:%S")
-        key = "{}:{}:{}:{}".format(pkg.carrier_code, pkg.tracking_number, event.status, stamp)
+        key = "{}:{}:{}:{}".format(pkg.carrier_code, _number(pkg), event.status, stamp)
         if key in rows:
             continue
         detail = " · ".join(p for p in (event.description, event.location) if p) or None
@@ -201,6 +348,49 @@ def _record_events(pkg: src_models.OrderPackage, result: base.TrackingResult, no
     return len(new_rows)
 
 
+_FORWARD_ORDER = (
+    base.STATUS_LABEL_CREATED,
+    base.STATUS_IN_TRANSIT,
+    base.STATUS_OUT_FOR_DELIVERY,
+    base.STATUS_DELIVERED,
+)
+
+
+def _stored_time(value: typing.Any) -> typing.Optional[datetime.datetime]:
+    if isinstance(value, datetime.datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.datetime.fromisoformat(value.replace("Z", ""))
+        except ValueError:
+            return None
+    return None
+
+
+def _is_stale(pkg: src_models.OrderPackage, result: base.TrackingResult) -> bool:
+    """True when the answer would move the box backwards: its newest scan is older than the stored latest scan, or
+    (no comparable times) it goes back in the label_created < in_transit < out_for_delivery < delivered order.
+    An exception may come and go; a delivered box never leaves delivered."""
+    old = pkg.carrier_status
+    if old == base.STATUS_DELIVERED and result.status != base.STATUS_DELIVERED:
+        return True
+    last = pkg.carrier_last_event if isinstance(pkg.carrier_last_event, dict) else {}
+    old_at = _stored_time(last.get("occurred_at"))
+    newest = next((e for e in result.events if e.occurred_at is not None), None)
+    if old_at is not None and newest is not None:
+        return _sort_at(newest.occurred_at, newest.time_basis) < _sort_at(old_at, last.get("time_basis") or "utc")
+    if old in _FORWARD_ORDER and result.status in _FORWARD_ORDER:
+        return _FORWARD_ORDER.index(result.status) < _FORWARD_ORDER.index(old)
+    return False
+
+
+def _box_age(pkg: src_models.OrderPackage, now: datetime.datetime) -> datetime.timedelta:
+    first = pkg.created_at or now
+    if pkg.ship_date is not None:
+        first = min(first, datetime.datetime.combine(pkg.ship_date, datetime.time()))
+    return now - first
+
+
 def apply_result(
     pkg: src_models.OrderPackage, provider_key: str, result: base.TrackingResult, now: datetime.datetime
 ) -> typing.Tuple[bool, int]:
@@ -219,7 +409,10 @@ def apply_result(
     stopped_reason = None
 
     if result.status == base.STATUS_NOT_FOUND:
-        count = (pkg.carrier_not_found_count or 0) + 1
+        young = _box_age(pkg, now) < NOT_FOUND_GRACE
+        count = pkg.carrier_not_found_count or 0
+        if not young:
+            count += 1
         pkg.carrier_not_found_count = count
         fields.add("carrier_not_found_count")
         if pkg.carrier_status is None:
@@ -228,50 +421,53 @@ def apply_result(
         if count >= NOT_FOUND_STOP_AFTER:
             stopped_reason = "not_found"
         events_created = 0
+        retry = NOT_FOUND_YOUNG_RETRY if young else NEXT_CHECK[base.STATUS_NOT_FOUND]
     else:
+        retry = NEXT_CHECK.get(result.status, FAILURE_RETRY)  # delivered is stopped below; the default is unused
         pkg.carrier_not_found_count = 0
-        pkg.carrier_status = result.status
-        pkg.carrier_status_detail = result.status_detail
-        pkg.carrier_eta = result.eta
-        pkg.carrier_last_event = (
-            {
-                "status": result.events[0].status,
-                "label": order_tracking._EVENT_LABELS[_EVENT_KIND[result.events[0].status]],
-                "occurred_at": result.events[0].occurred_at,
-                "time_basis": result.events[0].time_basis,
-                "detail": result.events[0].description,
-                "location": result.events[0].location,
-            }
-            if result.events and result.events[0].status in _EVENT_KIND
-            else pkg.carrier_last_event
-        )
-        pkg.carrier_tracking_raw = result.raw
-        fields.update(
-            {
-                "carrier_not_found_count",
-                "carrier_status",
-                "carrier_status_detail",
-                "carrier_eta",
-                "carrier_last_event",
-                "carrier_tracking_raw",
-            }
-        )
-        if result.delivered_at is not None or result.status == base.STATUS_DELIVERED:
-            pkg.carrier_delivered_at = result.delivered_at or now
-            fields.add("carrier_delivered_at")
+        fields.add("carrier_not_found_count")
+        events_created = _record_events(pkg, result, now)  # idempotent; an old scan is still history
+        if not _is_stale(pkg, result):
+            pkg.carrier_status = result.status
+            pkg.carrier_status_detail = result.status_detail
+            pkg.carrier_eta = result.eta
+            if result.events and result.events[0].status in _EVENT_KIND:
+                first = result.events[0]
+                pkg.carrier_last_event = {
+                    "status": first.status,
+                    "label": order_tracking._EVENT_LABELS[_EVENT_KIND[first.status]],
+                    "occurred_at": first.occurred_at,
+                    "time_basis": first.time_basis,
+                    "detail": first.description,
+                    "location": first.location,
+                }
+            pkg.carrier_tracking_raw = result.raw
+            fields.update(
+                {
+                    "carrier_status",
+                    "carrier_status_detail",
+                    "carrier_eta",
+                    "carrier_last_event",
+                    "carrier_tracking_raw",
+                }
+            )
+            # Delivered with no time: carrier_status says delivered, the time stays empty. The poll time is never
+            # shown as the carrier's time.
+            if result.delivered_at is not None:
+                pkg.carrier_delivered_at = result.delivered_at
+                fields.add("carrier_delivered_at")
+            if result.status == base.STATUS_DELIVERED:
+                stopped_reason = "delivered"
         if result.service and not pkg.service:
             pkg.service = result.service[:64]
             fields.add("service")
-        if result.status == base.STATUS_DELIVERED:
-            stopped_reason = "delivered"
-        events_created = _record_events(pkg, result, now)
 
     if stopped_reason is None and _older_than_window(pkg, now):
         stopped_reason = "expired"
     if stopped_reason is not None:
         pkg.carrier_stopped_at, pkg.carrier_stopped_reason, pkg.carrier_next_check_at = now, stopped_reason, None
     else:
-        pkg.carrier_next_check_at = now + NEXT_CHECK[result.status]
+        pkg.carrier_next_check_at = now + retry
     fields.update({"carrier_stopped_at", "carrier_stopped_reason", "carrier_next_check_at", "updated_at"})
     pkg.save(update_fields=sorted(fields))
     after = (
@@ -313,20 +509,39 @@ def _chunks(items: typing.Sequence[str], size: int) -> typing.Iterator[typing.Li
         yield list(items[i : i + size])
 
 
+def _failure_status(exc: Exception) -> typing.Optional[int]:
+    status = getattr(exc, "status_code", None)
+    return status if isinstance(status, int) else None
+
+
 def run(now: typing.Optional[datetime.datetime] = None, limit: typing.Optional[int] = None) -> RunSummary:
     now = now or timezone.now()
+    started = time.monotonic()
     summary = RunSummary()
     owners_to_roll: typing.Set[typing.Tuple[str, int]] = set()
+    for step in (stop_delivered_boxes, stop_not_in_plan, reactivate_upgraded):
+        try:
+            step(now)
+        except Exception:
+            logger.exception("{} {} failed; continuing.".format(_LOG_PREFIX, step.__name__))
     try:
         owners_to_roll |= expire_old_boxes(now, summary)
     except Exception:
         logger.exception("{} Expiring old boxes failed; continuing.".format(_LOG_PREFIX))
+    try:
+        owners_to_roll |= stale_rollup_owners(now)  # a box write that committed before its rollup did
+    except Exception:
+        logger.exception("{} Looking for unrolled orders failed; continuing.".format(_LOG_PREFIX))
 
-    boxes = select_due_boxes(now)
+    boxes, invalid, summary.deferred_by_cap = _split_candidates(_candidates(now))
+    try:
+        owners_to_roll |= stop_invalid_boxes(invalid, now, summary)
+    except Exception:
+        logger.exception("{} Stopping invalid numbers failed; continuing.".format(_LOG_PREFIX))
     summary.boxes_selected = len(boxes)
     groups: typing.Dict[typing.Tuple[str, str], typing.List[src_models.OrderPackage]] = {}
     for pkg in boxes:
-        groups.setdefault((pkg.carrier_code, pkg.tracking_number.strip()), []).append(pkg)
+        groups.setdefault((pkg.carrier_code, _number(pkg)), []).append(pkg)
     summary.numbers = len(groups)
 
     by_carrier: typing.Dict[str, typing.List[str]] = {}
@@ -339,39 +554,61 @@ def run(now: typing.Optional[datetime.datetime] = None, limit: typing.Optional[i
         if provider is None or not provider.is_configured():
             summary.skipped_carriers.append(carrier_code)
             continue
-        stop_carrier = False
-        for batch in _chunks(numbers, provider.max_batch):
-            if stop_carrier or (calls_left is not None and calls_left <= 0):
+        pending = collections.deque(_chunks(numbers, provider.max_batch))
+        consecutive_failures = 0
+        while pending:
+            if calls_left is not None and calls_left <= 0:
                 break
+            if time.monotonic() - started > RUN_SECONDS:
+                summary.time_limit_hit = True
+                break
+            batch = pending.popleft()
             if calls_left is not None:
                 calls_left -= 1
             batch_boxes = [pkg for number in batch for pkg in groups[(carrier_code, number)]]
             try:
                 results = provider.track(batch)
                 summary.calls += 1
+                consecutive_failures = 0
             except RateBudgetExhausted as e:
                 logger.warning(
                     "{} {} budget spent ({}); leaving its boxes due.".format(_LOG_PREFIX, carrier_code, e.scope)
                 )
                 summary.budget_stopped.append(carrier_code)
-                stop_carrier = True
-                continue
+                break
             except base.CarrierNotConfigured:
                 summary.skipped_carriers.append(carrier_code)
-                stop_carrier = True
-                continue
+                break
             except Exception as e:
-                summary.calls += 1
-                summary.failed += len(batch)
+                if not getattr(e, "token_stage", False):  # a token failure made no Track call
+                    summary.calls += 1
+                status = _failure_status(e)
                 logger.warning(
                     "{} {} call failed for {} number(s): {}".format(
                         _LOG_PREFIX, carrier_code, len(batch), type(e).__name__
                     )
                 )
-                mark_failed(batch_boxes, now)
-                if hasattr(e, "retry_after_seconds"):  # the client's RateLimitError types
-                    stop_carrier = True  # the carrier told us to back off: leave the rest of its boxes for later
-                continue
+                if getattr(e, "stops_carrier", False):  # auth error or 429: leave the rest of its boxes for later
+                    summary.failed += len(batch)
+                    mark_failed(batch_boxes, now)
+                    summary.carriers_stopped.append(carrier_code)
+                    break
+                if provider.max_batch > 1 and status is not None and 400 <= status < 500:
+                    # The carrier refused the request: one bad number must not fail the others every hour.
+                    if len(batch) > 1:
+                        half = len(batch) // 2
+                        pending.appendleft(batch[half:])
+                        pending.appendleft(batch[:half])
+                        continue
+                    results = {batch[0]: base.TrackingResult(tracking_number=batch[0], status=base.STATUS_NOT_FOUND)}
+                else:
+                    summary.failed += len(batch)
+                    mark_failed(batch_boxes, now)
+                    consecutive_failures += 1
+                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                        summary.carriers_stopped.append(carrier_code)
+                        break
+                    continue
             for number in batch:
                 group = groups[(carrier_code, number)]
                 result = results.get(number)
@@ -393,7 +630,7 @@ def run(now: typing.Optional[datetime.datetime] = None, limit: typing.Optional[i
                     summary.updated += 1
                     if pkg.carrier_stopped_at is not None:
                         summary.stopped += 1
-                    if changed:
+                    if changed or pkg.carrier_stopped_at is not None:
                         owners_to_roll.add(_owner(pkg))
 
     for owner in sorted(owners_to_roll):
@@ -412,7 +649,7 @@ def plan_run(now: typing.Optional[datetime.datetime] = None) -> typing.Dict[str,
     boxes = select_due_boxes(now)
     numbers: typing.Dict[str, typing.Set[str]] = {}
     for pkg in boxes:
-        numbers.setdefault(pkg.carrier_code, set()).add(pkg.tracking_number.strip())
+        numbers.setdefault(pkg.carrier_code, set()).add(_number(pkg))
     calls = {}
     for carrier_code, found in numbers.items():
         provider = registry.provider_for(carrier_code)
