@@ -10,6 +10,7 @@ from django.views.decorators.csrf import csrf_exempt
 from common import exceptions as common_exceptions
 from common import utils as common_utils
 from src.api.schemas import direct_brands as direct_brands_schema
+from src.api.services import direct_brands as direct_brands_service
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +61,7 @@ class DirectBrandCatalogView(views.View):
         company_id, user_id, err = _auth_and_company(request)
         if err:
             return _auth_error(err)
-        return _not_implemented()
+        return _json_response({"data": direct_brands_service.catalog(company_id)})
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -77,7 +78,14 @@ class DirectBrandRequestAccessView(views.View):
             return _invalid_payload(e)
         except json.JSONDecodeError:
             return _json_response({"message": "Invalid JSON body"}, status=400)
-        return _not_implemented()
+        try:
+            access = direct_brands_service.request_access(company_id, request.user, provider_id)
+        except direct_brands_service.DirectBrandError as e:
+            body = {"message": e.message, "error_code": e.error_code}
+            if e.upgrade_required:
+                body["upgrade_required"] = True
+            return _json_response(body, status=e.status)
+        return _json_response({"data": access})
 
 
 @method_decorator(csrf_exempt, name="dispatch")
