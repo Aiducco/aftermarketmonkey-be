@@ -55,6 +55,11 @@ class Migration(migrations.Migration):
         ),
         migrations.AddField(
             model_name="orderpackage",
+            name="carrier_changed_at",
+            field=models.DateTimeField(blank=True, null=True),
+        ),
+        migrations.AddField(
+            model_name="orderpackage",
             name="carrier_next_check_at",
             field=models.DateTimeField(blank=True, null=True),
         ),

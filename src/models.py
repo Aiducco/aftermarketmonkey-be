@@ -4837,6 +4837,9 @@ class OrderPackage(django_db_models.Model):
     carrier_delivered_at = django_db_models.DateTimeField(null=True, blank=True)
     carrier_last_event = django_db_models.JSONField(null=True, blank=True, encoder=DjangoJSONEncoder)
     carrier_checked_at = django_db_models.DateTimeField(null=True, blank=True)
+    # Set when a carrier answer changed the box and cleared once the order's rollup was recomputed; a value left over
+    # means the recompute did not complete and the next poller run retries it.
+    carrier_changed_at = django_db_models.DateTimeField(null=True, blank=True)
     carrier_next_check_at = django_db_models.DateTimeField(null=True, blank=True)
     carrier_not_found_count = django_db_models.SmallIntegerField(null=True, blank=True)
     carrier_stopped_at = django_db_models.DateTimeField(null=True, blank=True)

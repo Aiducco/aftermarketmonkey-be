@@ -176,9 +176,15 @@ def _split_candidates(
     return valid, invalid, deferred
 
 
-def _stop(pkg: src_models.OrderPackage, now: datetime.datetime, reason: str) -> None:
+def _stop(pkg: src_models.OrderPackage, now: datetime.datetime, reason: str, changed: bool = False) -> None:
+    """Stop polling a box. ``changed``: the stop changes the order's rollup (expired, invalid), so it is marked for a
+    recompute that a failed rollup retries."""
     pkg.carrier_stopped_at, pkg.carrier_stopped_reason, pkg.carrier_next_check_at = now, reason, None
-    pkg.save(update_fields=["carrier_stopped_at", "carrier_stopped_reason", "carrier_next_check_at", "updated_at"])
+    fields = ["carrier_stopped_at", "carrier_stopped_reason", "carrier_next_check_at", "updated_at"]
+    if changed:
+        pkg.carrier_changed_at = now
+        fields.append("carrier_changed_at")
+    pkg.save(update_fields=fields)
 
 
 def stop_delivered_boxes(now: datetime.datetime) -> int:
@@ -241,7 +247,7 @@ def expire_old_boxes(now: datetime.datetime, summary: RunSummary) -> typing.Set[
     for pkg in boxes:
         if pkg.company_id not in tracked:
             continue
-        _stop(pkg, now, "expired")
+        _stop(pkg, now, "expired", changed=True)
         owners.add(_owner(pkg))
         summary.stopped += 1
     return owners
@@ -252,7 +258,7 @@ def stop_invalid_boxes(
 ) -> typing.Set[typing.Tuple[str, int]]:
     owners: typing.Set[typing.Tuple[str, int]] = set()
     for pkg in boxes:
-        _stop(pkg, now, "invalid")
+        _stop(pkg, now, "invalid", changed=True)
         owners.add(_owner(pkg))
         summary.invalid += 1
         summary.stopped += 1
@@ -260,30 +266,16 @@ def stop_invalid_boxes(
 
 
 def stale_rollup_owners(now: datetime.datetime) -> typing.Set[typing.Tuple[str, int]]:
-    """Owners whose box was written by a carrier check after the order's last rollup (the rollup failed or the run
-    died between the box write and the rollup). Looked at for the last 2 days of checks only."""
+    """Owners with a box a carrier answer CHANGED whose recompute did not complete (``carrier_changed_at`` is cleared
+    by ``rerun_rollup``), looked at for the last 2 days, tracked companies only. Unchanged answers never queue one."""
     since = now - datetime.timedelta(days=2)
-    boxes = src_models.OrderPackage.objects.filter(carrier_checked_at__gte=since)
-    owners: typing.Set[typing.Tuple[str, int]] = set()
-    for pk in (
-        boxes.filter(purchase_order__isnull=False)
-        .filter(
-            Q(purchase_order__tracking_updated_at__isnull=True)
-            | Q(purchase_order__tracking_updated_at__lt=F("carrier_checked_at"))
+    boxes = list(
+        src_models.OrderPackage.objects.filter(carrier_changed_at__gte=since).only(
+            "company_id", "purchase_order_id", "external_purchase_order_id"
         )
-        .values_list("purchase_order_id", flat=True)
-    ):
-        owners.add(("po", pk))
-    for pk in (
-        boxes.filter(external_purchase_order__isnull=False)
-        .filter(
-            Q(external_purchase_order__tracking_updated_at__isnull=True)
-            | Q(external_purchase_order__tracking_updated_at__lt=F("carrier_checked_at"))
-        )
-        .values_list("external_purchase_order_id", flat=True)
-    ):
-        owners.add(("ext", pk))
-    return owners
+    )
+    tracked = _tracked_company_ids(b.company_id for b in boxes)
+    return {_owner(b) for b in boxes if b.company_id in tracked}
 
 
 def _owner(pkg: src_models.OrderPackage) -> typing.Tuple[str, int]:
@@ -468,8 +460,6 @@ def apply_result(
         pkg.carrier_stopped_at, pkg.carrier_stopped_reason, pkg.carrier_next_check_at = now, stopped_reason, None
     else:
         pkg.carrier_next_check_at = now + retry
-    fields.update({"carrier_stopped_at", "carrier_stopped_reason", "carrier_next_check_at", "updated_at"})
-    pkg.save(update_fields=sorted(fields))
     after = (
         pkg.carrier_status,
         pkg.carrier_status_detail,
@@ -477,7 +467,13 @@ def apply_result(
         pkg.carrier_delivered_at,
         pkg.carrier_stopped_at,
     )
-    return (before != after or events_created > 0), events_created
+    changed = before != after or events_created > 0
+    if changed:
+        pkg.carrier_changed_at = now  # cleared by rerun_rollup; left set when the recompute fails
+        fields.add("carrier_changed_at")
+    fields.update({"carrier_stopped_at", "carrier_stopped_reason", "carrier_next_check_at", "updated_at"})
+    pkg.save(update_fields=sorted(fields))
+    return changed, events_created
 
 
 def mark_failed(boxes: typing.Sequence[src_models.OrderPackage], now: datetime.datetime) -> None:
@@ -496,7 +492,10 @@ def rerun_rollup(owner: typing.Tuple[str, int], now: datetime.datetime) -> None:
         order_tracking.apply_distributor_status(po, [], None, now=now, record_seen=False)
     else:
         row = src_models.ExternalPurchaseOrder.objects.select_related("company_provider__provider").get(pk=owner_id)
+        # None = the stored evidence says nothing (nothing to recompute): complete, never retried forever.
         order_tracking.apply_external_evidence(row, row.company_provider.provider.kind, now, record_seen=False)
+    owner_kw = {"purchase_order_id": owner_id} if kind == "po" else {"external_purchase_order_id": owner_id}
+    src_models.OrderPackage.objects.filter(carrier_changed_at__isnull=False, **owner_kw).update(carrier_changed_at=None)
 
 
 # ---------------------------------------------------------------------------
