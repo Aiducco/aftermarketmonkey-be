@@ -18,9 +18,10 @@ DEMON_POLICY = {
     "notes": (
         "Free standard shipping on orders over $75 to the lower 48 US states and non-rural areas of Canada. "
         "Expedited 2-day delivery to the lower 48 for $35 extra. Physical street address required (no PO boxes). "
-        "US and Canada shipments include duties and brokerage fees. Taken from "
-        "demonpowersports.com/pages/shipping-policy; to be confirmed with Demon."
+        "US and Canada shipments include duties and brokerage fees."
     ),
+    # Source: demonpowersports.com/pages/shipping-policy (retail policy). Unconfirmed by Demon until a brand user saves
+    # it (confirmed=False shows them a "please review" notice); kept out of the notes because shops see the notes.
     "confirmed": False,
     "updated_at": None,
 }
