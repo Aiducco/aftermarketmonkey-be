@@ -88,6 +88,16 @@ class EmailOrderAdapter(base.DistributorOrderAdapter):
         # Optional -- shown on the PO PDF/email so the distributor knows which of the company's
         # accounts to bill, independent of which email account placed the order.
         self.account_number = (creds.get("account_number") or "").strip() or None
+        if self.direct_brand is not None:
+            # The number the brand assigned this shop when it approved it (the shop never types its own).
+            self.account_number = (
+                src_models.IntegrationRequest.objects.filter(
+                    company_id=company_provider.company_id, provider_id=company_provider.provider_id
+                )
+                .values_list("dealer_account_number", flat=True)
+                .first()
+                or None
+            )
         if not self.rep_email:
             raise ValueError("rep_email is required for email-based ordering.")
 

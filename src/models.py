@@ -627,6 +627,9 @@ class IntegrationRequest(django_db_models.Model):
         related_name="direct_brand_decisions",
     )
     decline_reason = django_db_models.TextField(null=True, blank=True)
+    # The shop's account number at the brand, set by the brand when it approves (required then) and editable after.
+    # Printed on the shop's purchase orders to the brand; kept on revoke so a re-approval can reuse it.
+    dealer_account_number = django_db_models.CharField(max_length=64, null=True, blank=True)
 
     class Meta:
         db_table = "integration_requests"
