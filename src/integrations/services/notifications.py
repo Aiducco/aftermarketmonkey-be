@@ -186,6 +186,8 @@ def send_purchase_order_email(
         "provider_name": provider.name,
         "company_name": company.name,
         "po_number": po_reference,
+        # Served by the fe app (public/email/); emails cannot show SVG or data: URIs.
+        "logo_url": "{}/email/aftermarketscout-logo@2x.png".format(settings.FRONTEND_BASE_URL.rstrip("/")),
     }
 
     cc_list = [addr for addr in (cc_email, settings.PURCHASE_ORDER_INTERNAL_CC_EMAIL) if addr]
