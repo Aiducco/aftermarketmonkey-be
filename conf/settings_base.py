@@ -201,6 +201,9 @@ SUPPORT_EMAIL_RECIPIENT_LIST = ["hajdukbet@gmail.com"]
 # Resend (transactional notification emails, e.g. "first sync completed") — https://resend.com
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 NOTIFICATIONS_FROM_EMAIL = os.environ.get("NOTIFICATIONS_FROM_EMAIL", "no-reply@aftermarketscout.com")
+# Staging only: every Resend email goes to this one inbox instead (see notifications._post_to_resend). Always empty
+# in production, whatever the environment says.
+EMAIL_REDIRECT_TO = ""
 
 # Direct brands (Demon etc.): inbound spreadsheet email webhook and file store. Addresses are per environment
 # (production files@inbound.aftermarketscout.com; staging has its own). "" file store: get_file_store raises.

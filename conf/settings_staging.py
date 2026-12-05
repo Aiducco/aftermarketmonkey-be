@@ -92,5 +92,10 @@ if STRIPE_SECRET_KEY.startswith(("sk_live_", "rk_live_")):
 # (only ever a key restricted to an allowlisted test address).
 EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
+# With a key, every Resend email (purchase orders, access decisions, plan emails) goes to EMAIL_REDIRECT_TO instead of
+# its recipients, so a staging send never reaches a shop, a brand or a distributor. A key without it refuses to start.
+EMAIL_REDIRECT_TO = os.environ.get("EMAIL_REDIRECT_TO", "").strip()
+if RESEND_API_KEY and "@" not in EMAIL_REDIRECT_TO:
+    raise ImproperlyConfigured("RESEND_API_KEY is set on staging without EMAIL_REDIRECT_TO (one test inbox)")
 LOGGING_EMAIL_RECIPIENT_LIST = []
 SUPPORT_EMAIL_RECIPIENT_LIST = []
