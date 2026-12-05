@@ -1,9 +1,12 @@
 import datetime
+import decimal
 import logging
 import typing
 
 from django.conf import settings
 from django.contrib.auth import models as auth_models
+from django.core import exceptions as django_exceptions
+from django.core import validators as django_validators
 from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Q
@@ -24,6 +27,7 @@ ERROR_BRAND_ACCESS_DENIED = "brand_access_denied"
 ERROR_INVALID_STATUS = "invalid_status"
 ERROR_BRAND_NOT_CONFIGURED = "brand_not_configured"
 ERROR_INVALID_RANGE = "invalid_range"
+ERROR_INVALID_FIELD = "invalid_field"
 ERROR_PLAN_LIMIT = billing_services.PLAN_LIMIT_ERROR_CODE
 # Approval of a shop at its distributor cap: 400 with this code (the shop's own request at its cap is 402).
 ERROR_SHOP_PLAN_LIMIT = "shop_plan_limit"
@@ -42,16 +46,37 @@ ACCESS_NONE = "none"
 class DirectBrandError(Exception):
     """A refused direct brand call. ``status`` is the HTTP status the view answers with."""
 
-    def __init__(self, message: str, error_code: str, status: int, upgrade_required: bool = False):
+    def __init__(
+        self, message: str, error_code: str, status: int, upgrade_required: bool = False, field: str | None = None
+    ):
         super().__init__(message)
         self.message = message
         self.error_code = error_code
         self.status = status
         self.upgrade_required = upgrade_required
+        self.field = field
 
 
 def _iso(value) -> str | None:
     return value.isoformat() if value else None
+
+
+_POLICY_MONEY_FIELDS = ("free_shipping_threshold", "standard_shipping_fee", "expedited_shipping_fee")
+_POLICY_TEXT_LIMITS = {"expedited_label": 100, "handling_time": 200, "transit_time": 200, "notes": 2000}
+_POLICY_MAX_MONEY = decimal.Decimal("10000")
+_ORDER_EMAIL_MAX_LENGTH = 255
+
+
+def shipping_policy_payload(direct_brand: src_models.DirectBrand) -> dict:
+    """ShippingPolicy for a direct brand: the stored JSON with defaults for every missing key (money null, text "",
+    confirmed false, updated_at null). The one place the shape is built."""
+    stored = direct_brand.shipping_policy if isinstance(direct_brand.shipping_policy, dict) else {}
+    payload: dict = {name: stored.get(name) for name in _POLICY_MONEY_FIELDS}
+    for name in _POLICY_TEXT_LIMITS:
+        payload[name] = stored.get(name) or ""
+    payload["confirmed"] = bool(stored.get("confirmed"))
+    payload["updated_at"] = stored.get("updated_at") or None
+    return payload
 
 
 def _feed_connection(company_id: int, provider_id: int) -> src_models.CompanyProviders | None:
@@ -231,6 +256,10 @@ def _access_payload(
     }
 
 
+def _empty_policy() -> dict:
+    return shipping_policy_payload(src_models.DirectBrand())
+
+
 def _direct_brand_providers() -> list[src_models.Providers]:
     kinds = [entry["kind"].value for entry in src_constants.PROVIDER_CATALOG if entry.get("direct_brand")]
     return list(src_models.Providers.objects.filter(kind__in=kinds).order_by("id"))
@@ -239,7 +268,9 @@ def _direct_brand_providers() -> list[src_models.Providers]:
 def catalog(company_id: int) -> list[dict]:
     """DirectBrandCatalogItem for every direct-brand provider with a Providers row, with the company's access."""
     items = []
+    configs = {db.provider_id: db for db in src_models.DirectBrand.objects.all()}
     for provider in _direct_brand_providers():
+        direct_brand = configs.get(provider.id)
         entry = integrations_services._get_catalog_entry_for_provider(provider.id) or {}
         request_row = src_models.IntegrationRequest.objects.filter(company_id=company_id, provider=provider).first()
         connection = _feed_connection(company_id, provider.id)
@@ -255,6 +286,7 @@ def catalog(company_id: int) -> list[dict]:
                 "brands": list((entry.get("product_lines") or {}).values()),
                 "access": _access_payload(request_row, connection),
                 "company_provider_id": connection.id if connection else None,
+                "shipping_policy": shipping_policy_payload(direct_brand) if direct_brand else _empty_policy(),
             }
         )
     return items
@@ -373,6 +405,114 @@ def _brand_for_caller(user: auth_models.User) -> src_models.DirectBrand:
     if direct_brand is None:
         raise DirectBrandError("Brand access required", ERROR_BRAND_ACCESS_DENIED, 403)
     return direct_brand
+
+
+def _settings_payload(direct_brand: src_models.DirectBrand) -> dict:
+    updater = direct_brand.settings_updated_by
+    return {
+        "order_email": direct_brand.order_email or None,
+        "shipping_policy": shipping_policy_payload(direct_brand),
+        "updated_by": (
+            {"name": (updater.get_full_name() or "").strip() or None, "email": updater.email or None}
+            if updater
+            else None
+        ),
+    }
+
+
+def get_settings(user: auth_models.User) -> dict:
+    """The caller's brand settings (order email, ShippingPolicy, who last saved). Raises 403 brand_access_denied."""
+    direct_brand = _brand_for_caller(user)
+    return _settings_payload(direct_brand)
+
+
+def _invalid_field(field: str, message: str) -> DirectBrandError:
+    return DirectBrandError(message, ERROR_INVALID_FIELD, 400, field=field)
+
+
+def _clean_money(field: str, value) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise _invalid_field(field, "Enter an amount")
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+    try:
+        amount = decimal.Decimal(str(value))
+    except decimal.InvalidOperation:
+        raise _invalid_field(field, "Enter an amount")
+    if not amount.is_finite() or amount < 0 or amount > _POLICY_MAX_MONEY:
+        raise _invalid_field(field, "Enter an amount from 0 to 10000")
+    return str(amount.quantize(decimal.Decimal("0.01"), rounding=decimal.ROUND_HALF_UP))
+
+
+def _clean_policy_patch(patch) -> dict:
+    if not isinstance(patch, dict):
+        raise _invalid_field("shipping_policy", "shipping_policy must be an object")
+    editable = set(_POLICY_MONEY_FIELDS) | set(_POLICY_TEXT_LIMITS)
+    cleaned = {}
+    for name, value in patch.items():
+        if name not in editable:
+            raise _invalid_field(name, "Unknown field")
+        if name in _POLICY_MONEY_FIELDS:
+            cleaned[name] = _clean_money(name, value)
+            continue
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            raise _invalid_field(name, "Enter text")
+        value = value.strip()
+        if len(value) > _POLICY_TEXT_LIMITS[name]:
+            raise _invalid_field(name, "Use at most {} characters".format(_POLICY_TEXT_LIMITS[name]))
+        cleaned[name] = value
+    return cleaned
+
+
+def _clean_order_email(value) -> str:
+    email = value.strip() if isinstance(value, str) else ""
+    if not email:
+        raise _invalid_field("order_email", "Enter an order email")
+    try:
+        django_validators.validate_email(email)
+    except django_exceptions.ValidationError:
+        raise _invalid_field("order_email", "Enter a valid email address")
+    if len(email) > _ORDER_EMAIL_MAX_LENGTH:
+        raise _invalid_field("order_email", "Use at most {} characters".format(_ORDER_EMAIL_MAX_LENGTH))
+    return email
+
+
+def update_settings(user: auth_models.User, body: dict) -> dict:
+    """
+    Saves the caller's brand settings. ``body`` may hold ``order_email`` and/or ``shipping_policy`` (the editable
+    fields only). Saving ``shipping_policy`` marks it confirmed and records who and when. Returns what
+    ``get_settings`` returns. Raises DirectBrandError: 403 brand_access_denied, 400 invalid_field (with ``field``).
+    """
+    direct_brand = _brand_for_caller(user)
+    if not isinstance(body, dict):
+        raise _invalid_field("body", "Expected an object")
+    for key in body:
+        if key not in ("order_email", "shipping_policy"):
+            raise _invalid_field(key, "Unknown field")
+    order_email = _clean_order_email(body["order_email"]) if "order_email" in body else None
+    patch = _clean_policy_patch(body["shipping_policy"]) if "shipping_policy" in body else None
+
+    update_fields = []
+    if order_email is not None:
+        direct_brand.order_email = order_email
+        update_fields.append("order_email")
+    if patch is not None:
+        policy = shipping_policy_payload(direct_brand)
+        policy.update(patch)
+        policy["confirmed"] = True
+        policy["updated_at"] = timezone.now().isoformat()
+        direct_brand.shipping_policy = policy
+        direct_brand.settings_updated_by = user
+        update_fields += ["shipping_policy", "settings_updated_by"]
+    if update_fields:
+        direct_brand.save(update_fields=update_fields + ["updated_at"])
+    return _settings_payload(direct_brand)
 
 
 def _request_payload(row: src_models.IntegrationRequest) -> dict:
@@ -520,7 +660,9 @@ def approve_request(user: auth_models.User, request_id: int) -> dict:
             (src_models.IntegrationRequest.STATUS_PENDING, src_models.IntegrationRequest.STATUS_DECLINED),
         )
         if not (direct_brand.order_email or "").strip():
-            raise DirectBrandError("This brand has no order email configured yet", ERROR_BRAND_NOT_CONFIGURED, 400)
+            raise DirectBrandError(
+                "Set your order email in Settings before approving shops.", ERROR_BRAND_NOT_CONFIGURED, 400
+            )
         allowed, reason = billing_services.check_distributor_connection_limit(row.company_id)
         if not allowed:
             raise DirectBrandError(reason, ERROR_SHOP_PLAN_LIMIT, 400)

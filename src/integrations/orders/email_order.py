@@ -42,6 +42,11 @@ from src.integrations.services import notifications, purchase_order_pdf
 logger = logging.getLogger(__name__)
 
 
+_STANDARD_CODE = "STANDARD"
+_EXPEDITED_CODE = "EXPEDITED"
+_BRAND_WAREHOUSE_CODE = "BRAND"
+
+
 def _decimal_to_str(value: typing.Optional[decimal.Decimal]) -> typing.Optional[str]:
     """String, not float, in the PDF-rendering context — keeps the exact decimal the PO was
     quoted at (see PurchaseOrderLineItem.unit_cost/line_total, both DecimalFields) rather than
@@ -61,11 +66,15 @@ class EmailOrderAdapter(base.DistributorOrderAdapter):
         base.DistributorOrderAdapter.__init__(self, company_provider, order_account)
         creds = credentials_helper.get_order_credentials(company_provider, order_account)
         self.rep_email = (creds.get("rep_email") or "").strip()
+        self.direct_brand: typing.Optional[src_models.DirectBrand] = None
+        self.default_ship_option_code: typing.Optional[str] = None
         if direct_brands_services.is_direct_brand_connection(company_provider):
             # A direct brand's purchase orders go to the address the brand's DirectBrand row holds, never to
             # anything on the shop's account; refused unless the connection is active, feed-set and unpaused.
             creds = {}
             self.rep_email = direct_brands_services.order_recipient(company_provider)
+            self.direct_brand = src_models.DirectBrand.objects.filter(provider_id=company_provider.provider_id).first()
+            self.default_ship_option_code = _STANDARD_CODE
         # Raw, un-defaulted values from the stored credentials -- CC/reply-to defaulting (CC to
         # the submitting user's own email, reply-to to the resolved CC) depends on the
         # PurchaseOrder being submitted, which isn't known yet at construction time, so it's
@@ -116,8 +125,9 @@ class EmailOrderAdapter(base.DistributorOrderAdapter):
         po.subtotal falls back to our own frozen catalog unit_cost/line_total, the same fallback
         every other adapter uses before it has per-item quoted pricing.
         """
+        lines = self._direct_brand_quote_lines(line_items)
         return base.ShippingQuoteResult(
-            lines=[],
+            lines=lines,
             raw_response={
                 "channel": "email",
                 "note": "No live distributor quote available for email-based ordering; "
@@ -137,6 +147,109 @@ class EmailOrderAdapter(base.DistributorOrderAdapter):
                 ],
             },
         )
+
+    def _policy(self) -> typing.Optional[typing.Dict]:
+        """The brand's ShippingPolicy for a direct brand connection, else None."""
+        if self.direct_brand is None:
+            return None
+        from src.api.services import direct_brands as direct_brands_services
+
+        return direct_brands_services.shipping_policy_payload(self.direct_brand)
+
+    @staticmethod
+    def _money(value: typing.Optional[str]) -> typing.Optional[decimal.Decimal]:
+        return decimal.Decimal(value) if value not in (None, "") else None
+
+    def _direct_brand_ship_options(
+        self, subtotal: decimal.Decimal, policy: typing.Dict
+    ) -> typing.List[base.ShipOption]:
+        """STANDARD (free at or over the threshold, else the standard fee, None when unset) and, when an expedited fee
+        is set, EXPEDITED (standard cost + fee, None when standard is None)."""
+        brand_name = self.company_provider.provider.name
+        threshold = self._money(policy["free_shipping_threshold"])
+        fee = self._money(policy["standard_shipping_fee"])
+        expedited_fee = self._money(policy["expedited_shipping_fee"])
+        standard_cost = decimal.Decimal("0") if threshold is not None and subtotal >= threshold else fee
+        if standard_cost is None:
+            eta = "Shipping billed by {}".format(brand_name)
+            if threshold is not None:
+                eta += " on orders under ${:.2f}".format(threshold)
+        else:
+            eta = "; ".join(part for part in (policy["handling_time"], policy["transit_time"]) if part) or None
+        options = [
+            base.ShipOption(
+                service_level_code=_STANDARD_CODE,
+                service_level_name="Standard shipping",
+                cost=standard_cost,
+                verbose_eta=eta,
+                quote_option_id=_STANDARD_CODE,
+            )
+        ]
+        if expedited_fee is not None:
+            options.append(
+                base.ShipOption(
+                    service_level_code=_EXPEDITED_CODE,
+                    service_level_name=policy["expedited_label"] or "Expedited shipping",
+                    cost=standard_cost + expedited_fee if standard_cost is not None else None,
+                    verbose_eta=eta,
+                    quote_option_id=_EXPEDITED_CODE,
+                )
+            )
+        return options
+
+    def _direct_brand_quote_lines(
+        self, line_items: typing.List[base.OrderLineItemRequest]
+    ) -> typing.List[base.ShippingQuoteLine]:
+        """One line per item, all in the same pseudo warehouse so the quote yields exactly one shipment carrying the
+        brand's shipping options. Empty for every other email-order provider."""
+        policy = self._policy()
+        if policy is None:
+            return []
+        totals = {
+            li.id: li.line_total
+            for li in src_models.PurchaseOrderLineItem.objects.filter(
+                id__in=[li.line_item_id for li in line_items], line_total__isnull=False
+            )
+        }
+        subtotal = sum(totals.values(), decimal.Decimal("0"))
+        return [
+            base.ShippingQuoteLine(
+                line_item_id=li.line_item_id,
+                provider_external_id=li.provider_part.provider_external_id,
+                quantity_available=li.quantity,
+                warehouse_code=_BRAND_WAREHOUSE_CODE,
+                warehouse_name=self.company_provider.provider.name,
+                ship_options=self._direct_brand_ship_options(subtotal, policy),
+            )
+            for li in line_items
+        ]
+
+    def _direct_brand_pdf_shipping(
+        self, purchase_order: src_models.PurchaseOrder, subtotal: decimal.Decimal
+    ) -> typing.Optional[typing.Dict]:
+        """The selected shipping option (name, cost or None), the policy notes and the total for the PDF; None for
+        a provider that is not a direct brand."""
+        policy = self._policy()
+        if policy is None:
+            return None
+        option = None
+        for shipment in purchase_order.shipments or []:
+            selected_id = shipment.get("selected_ship_option_id")
+            option = next((o for o in (shipment.get("ship_options") or []) if o.get("id") == selected_id), None)
+            if option:
+                break
+        if option is None:
+            option = {"name": "Standard shipping", "cost": None}
+            standard = self._direct_brand_ship_options(subtotal, policy)[0]
+            option["cost"] = standard.cost
+        cost = decimal.Decimal(str(option["cost"])) if option.get("cost") is not None else None
+        return {
+            "name": option.get("name") or "Standard shipping",
+            "cost": _decimal_to_str(cost.quantize(decimal.Decimal("0.01"))) if cost is not None else None,
+            "total": _decimal_to_str((subtotal + cost).quantize(decimal.Decimal("0.01"))) if cost is not None else None,
+            "brand_name": self.company_provider.provider.name,
+            "notes": policy["notes"],
+        }
 
     # -- Submit -----------------------------------------------------------------------------
 
@@ -176,7 +289,7 @@ class EmailOrderAdapter(base.DistributorOrderAdapter):
             decimal.Decimal("0"),
         )
 
-        return {
+        context = {
             "po_reference": po_reference,
             "company_name": self.company_provider.company.customer_company.name,
             "provider_name": self.company_provider.provider.name,
@@ -199,6 +312,11 @@ class EmailOrderAdapter(base.DistributorOrderAdapter):
             "rep_email": self.rep_email,
             "cc_email": cc_email,
         }
+        if by_line_item_id:
+            shipping = self._direct_brand_pdf_shipping(purchase_order, subtotal)
+            if shipping:
+                context["shipping"] = shipping
+        return context
 
     def submit_order(
         self,

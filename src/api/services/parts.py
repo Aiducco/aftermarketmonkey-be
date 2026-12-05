@@ -441,6 +441,7 @@ def _direct_brand_content(row: src_models.DirectBrandPart) -> typing.Dict[str, t
         if row.image_url and row.image_url.strip().lower().startswith(("http://", "https://"))
         else []
     )
+    direct_brand = src_models.DirectBrand.objects.filter(provider_id=row.provider_id).first()
     return {
         "line": row.line or None,
         "category": row.category or None,
@@ -455,6 +456,7 @@ def _direct_brand_content(row: src_models.DirectBrandPart) -> typing.Dict[str, t
         "width_cm": _decimal_text(row.width),
         "height_cm": _decimal_text(row.height),
         "fitment_summary": row.one_line_fitment or None,
+        "shipping_policy": direct_brands_services.shipping_policy_payload(direct_brand or src_models.DirectBrand()),
     }
 
 

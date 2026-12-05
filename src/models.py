@@ -3747,6 +3747,11 @@ class DirectBrand(django_db_models.Model):
     order_email = django_db_models.CharField(max_length=255, null=True, blank=True)
     inbound_sender_emails = django_db_models.JSONField(default=list, blank=True)
     ingest_state = django_db_models.JSONField(default=dict, blank=True)
+    # ShippingPolicy (see the API contract); missing keys are filled by direct_brands.shipping_policy_payload.
+    shipping_policy = django_db_models.JSONField(default=dict, blank=True)
+    settings_updated_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
 
     created_at = django_db_models.DateTimeField(auto_now_add=True)
     updated_at = django_db_models.DateTimeField(auto_now=True)
