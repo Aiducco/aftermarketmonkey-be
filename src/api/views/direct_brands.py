@@ -121,7 +121,7 @@ class BrandPortalRequestActionView(views.View):
         if err:
             return _auth_error(err)
         schema = (
-            direct_brands_schema.RequestAccessSchema()
+            direct_brands_schema.DealerAccountSchema()
             if action == "approve"
             else direct_brands_schema.DecisionReasonSchema()
         )
@@ -133,11 +133,34 @@ class BrandPortalRequestActionView(views.View):
             return _json_response({"message": "Invalid JSON body"}, status=400)
         try:
             if action == "approve":
-                data = direct_brands_service.approve_request(request.user, request_id)
+                data = direct_brands_service.approve_request(request.user, request_id, body["dealer_account_number"])
             elif action == "revoke":
                 data = direct_brands_service.revoke_request(request.user, request_id, body.get("reason"))
             else:
                 data = direct_brands_service.decline_request(request.user, request_id, body.get("reason"))
+        except direct_brands_service.DirectBrandError as e:
+            return _error_response(e)
+        return _json_response({"data": data})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class BrandPortalRequestView(views.View):
+    """PATCH /api/brand-portal/requests/<request_id>/ — Change an approved shop's dealer account number"""
+
+    def patch(self, request: http.HttpRequest, request_id: int, *args: typing.Any, **kwargs: typing.Any):
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            body = _validate_body(request, direct_brands_schema.DealerAccountSchema())
+        except common_exceptions.ValidationSchemaException as e:
+            return _invalid_payload(e)
+        except json.JSONDecodeError:
+            return _json_response({"message": "Invalid JSON body"}, status=400)
+        try:
+            data = direct_brands_service.update_dealer_account_number(
+                request.user, request_id, body["dealer_account_number"]
+            )
         except direct_brands_service.DirectBrandError as e:
             return _error_response(e)
         return _json_response({"data": data})

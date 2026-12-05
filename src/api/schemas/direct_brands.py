@@ -2,7 +2,14 @@ from marshmallow import Schema, fields, validate
 
 
 class RequestAccessSchema(Schema):
-    """POST /api/direct-brands/<provider_id>/request-access/ and /api/brand-portal/requests/<id>/approve/: empty body."""
+    """POST /api/direct-brands/<provider_id>/request-access/: empty body."""
+
+
+class DealerAccountSchema(Schema):
+    """POST /api/brand-portal/requests/<id>/approve/ and PATCH /api/brand-portal/requests/<id>/: the shop's account
+    number at the brand. Required; trimmed by the service, which refuses a blank value."""
+
+    dealer_account_number = fields.String(required=True, validate=validate.Length(min=1, max=64))
 
 
 class DecisionReasonSchema(Schema):

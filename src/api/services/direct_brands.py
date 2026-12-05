@@ -253,6 +253,12 @@ def _access_payload(
         "requested_at": _iso(request_row.requested_at) if has_request else None,
         "decided_at": _iso(request_row.decided_at) if has_request else None,
         "decline_reason": request_row.decline_reason if has_request else None,
+        # Only an approved shop sees the number its brand assigned it.
+        "dealer_account_number": (
+            request_row.dealer_account_number
+            if request_row is not None and status == src_models.IntegrationRequest.STATUS_APPROVED
+            else None
+        ),
     }
 
 
@@ -534,7 +540,20 @@ def _request_payload(row: src_models.IntegrationRequest) -> dict:
         "requested_at": _iso(row.requested_at),
         "decided_at": _iso(row.decided_at),
         "decline_reason": row.decline_reason,
+        "dealer_account_number": row.dealer_account_number,
     }
+
+
+def _clean_account_number(value: str) -> str:
+    cleaned = (value or "").strip()
+    if not cleaned or len(cleaned) > 64:
+        raise DirectBrandError(
+            "Enter the shop's dealer account number (up to 64 characters).",
+            ERROR_INVALID_FIELD,
+            400,
+            field="dealer_account_number",
+        )
+    return cleaned
 
 
 def list_requests(user: auth_models.User) -> list[dict]:
@@ -644,14 +663,16 @@ def _send_decision_email(
         logger.exception("Could not send %s email for company_id=%s", email_type.name, company.id)
 
 
-def approve_request(user: auth_models.User, request_id: int) -> dict:
+def approve_request(user: auth_models.User, request_id: int, dealer_account_number: str) -> dict:
     """
     A brand user approves a pending or declined request: one transaction that locks the request and the shop's
     existing connection, refuses a shop at its distributor cap, then grants the connection (see
-    ``grant_connection``). Emails the shop's admins after commit. Returns AccessRequest.
-    Raises DirectBrandError: 403 brand_access_denied, 404 not_found, 400 invalid_status, brand_not_configured,
-    shop_plan_limit.
+    ``grant_connection``) and stores the shop's dealer account number. Emails the shop's admins after commit.
+    Returns AccessRequest.
+    Raises DirectBrandError: 403 brand_access_denied, 404 not_found, 400 invalid_status, invalid_field,
+    brand_not_configured, shop_plan_limit.
     """
+    account_number = _clean_account_number(dealer_account_number)
     direct_brand = _brand_for_caller(user)
     with transaction.atomic():
         row = _locked_request(
@@ -674,6 +695,7 @@ def approve_request(user: auth_models.User, request_id: int) -> dict:
         row.decided_at = now
         row.decided_by = user
         row.decline_reason = None
+        row.dealer_account_number = account_number
         row.updated_at = now
         row.save()
         company = src_models.Company.objects.get(id=row.company_id)
@@ -681,6 +703,19 @@ def approve_request(user: auth_models.User, request_id: int) -> dict:
         transaction.on_commit(
             lambda: _send_decision_email(src_enums.NotificationEmailType.DIRECT_BRAND_APPROVED, provider, company)
         )
+        return _request_payload(row)
+
+
+def update_dealer_account_number(user: auth_models.User, request_id: int, dealer_account_number: str) -> dict:
+    """A brand user changes an approved shop's dealer account number. Returns AccessRequest.
+    Raises DirectBrandError: 403 brand_access_denied, 404 not_found, 400 invalid_status, invalid_field."""
+    account_number = _clean_account_number(dealer_account_number)
+    direct_brand = _brand_for_caller(user)
+    with transaction.atomic():
+        row = _locked_request(direct_brand, request_id, (src_models.IntegrationRequest.STATUS_APPROVED,))
+        row.dealer_account_number = account_number
+        row.updated_at = timezone.now()
+        row.save(update_fields=["dealer_account_number", "updated_at"])
         return _request_payload(row)
 
 

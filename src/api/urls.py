@@ -54,6 +54,7 @@ from src.api.views.direct_brands import (
     BrandPortalActivityView,
     BrandPortalRequestActionView,
     BrandPortalRequestsView,
+    BrandPortalRequestView,
     BrandPortalSettingsView,
     DirectBrandCatalogView,
     DirectBrandRequestAccessView,
@@ -725,6 +726,11 @@ urlpatterns = [
         "brand-portal/requests/",
         BrandPortalRequestsView.as_view(),
         name="brand_portal_requests",
+    ),
+    path(
+        "brand-portal/requests/<int:request_id>/",
+        BrandPortalRequestView.as_view(),
+        name="brand_portal_request",
     ),
     path(
         "brand-portal/requests/<int:request_id>/approve/",
