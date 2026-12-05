@@ -21,6 +21,31 @@ logger = logging.getLogger(__name__)
 RESEND_API_URL = "https://api.resend.com/emails"
 
 
+def _post_to_resend(payload: typing.Dict[str, typing.Any], timeout: int) -> requests.Response:
+    """
+    Every Resend send goes through here; raises on a non-2xx answer. With ``settings.EMAIL_REDIRECT_TO`` set (staging
+    only, empty in production) every email goes to that one inbox instead of its recipients: to, cc and bcc are
+    replaced and the subject names who it was meant for, so staging can exercise real sends (purchase orders, access
+    decisions) without ever mailing anyone else.
+    """
+    redirect_to = getattr(settings, "EMAIL_REDIRECT_TO", "")
+    if redirect_to:
+        meant_for = "; ".join(
+            "{}: {}".format(field, ", ".join(payload[field])) for field in ("to", "cc", "bcc") if payload.get(field)
+        )
+        payload = {key: value for key, value in payload.items() if key not in ("to", "cc", "bcc")}
+        payload["to"] = [redirect_to]
+        payload["subject"] = "[staging, {}] {}".format(meant_for, payload.get("subject", ""))[:998]
+    response = requests.post(
+        RESEND_API_URL,
+        headers={"Authorization": "Bearer {}".format(settings.RESEND_API_KEY)},
+        json=payload,
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    return response
+
+
 def _company_admin_email(company: src_models.Company) -> str | None:
     profile = (
         src_models.UserProfile.objects.filter(company=company, is_company_admin=True).select_related("user").first()
@@ -78,10 +103,8 @@ def send_first_sync_completed_email(company_provider: src_models.CompanyProvider
     }
 
     try:
-        response = requests.post(
-            RESEND_API_URL,
-            headers={"Authorization": "Bearer {}".format(settings.RESEND_API_KEY)},
-            json={
+        response = _post_to_resend(
+            {
                 "from": from_email,
                 "to": [to_email],
                 "subject": subject,
@@ -90,7 +113,6 @@ def send_first_sync_completed_email(company_provider: src_models.CompanyProvider
             },
             timeout=10,
         )
-        response.raise_for_status()
     except Exception as e:
         logger.exception("Failed to send first-sync email for company_provider_id=%s.", company_provider.id)
         _log_email(
@@ -186,13 +208,7 @@ def send_purchase_order_email(
         payload["reply_to"] = reply_to
 
     try:
-        response = requests.post(
-            RESEND_API_URL,
-            headers={"Authorization": "Bearer {}".format(settings.RESEND_API_KEY)},
-            json=payload,
-            timeout=15,
-        )
-        response.raise_for_status()
+        response = _post_to_resend(payload, timeout=15)
     except Exception as e:
         logger.exception("Failed to email purchase order id=%s to %s.", purchase_order.id, to_email)
         _log_email(
@@ -296,10 +312,8 @@ def send_plan_lifecycle_email(
     logged_to = ", ".join(to_emails)[:255]
 
     try:
-        response = requests.post(
-            RESEND_API_URL,
-            headers={"Authorization": "Bearer {}".format(settings.RESEND_API_KEY)},
-            json={
+        response = _post_to_resend(
+            {
                 "from": from_email,
                 "to": to_emails,
                 "subject": subject,
@@ -308,7 +322,6 @@ def send_plan_lifecycle_email(
             },
             timeout=10,
         )
-        response.raise_for_status()
     except Exception as e:
         logger.exception("Failed to send %s email for company_id=%s.", email_type.name, company.id)
         _log_email(
@@ -384,13 +397,9 @@ def _send_direct_brand_email(
     text = render_to_string("{}.txt".format(template_base), context)
 
     try:
-        response = requests.post(
-            RESEND_API_URL,
-            headers={"Authorization": "Bearer {}".format(settings.RESEND_API_KEY)},
-            json={"from": from_email, "to": to_emails, "subject": subject, "html": html, "text": text},
-            timeout=10,
+        response = _post_to_resend(
+            {"from": from_email, "to": to_emails, "subject": subject, "html": html, "text": text}, timeout=10
         )
-        response.raise_for_status()
     except Exception as e:
         logger.exception("Failed to send %s email to %s.", email_type.name, logged_to)
         _log_email(
