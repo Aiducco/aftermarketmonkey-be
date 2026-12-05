@@ -54,6 +54,7 @@ from src.api.views.direct_brands import (
     BrandPortalActivityView,
     BrandPortalRequestActionView,
     BrandPortalRequestsView,
+    BrandPortalSettingsView,
     DirectBrandCatalogView,
     DirectBrandRequestAccessView,
 )
@@ -742,6 +743,11 @@ urlpatterns = [
         BrandPortalRequestActionView.as_view(),
         {"action": "revoke"},
         name="brand_portal_request_revoke",
+    ),
+    path(
+        "brand-portal/settings/",
+        BrandPortalSettingsView.as_view(),
+        name="brand_portal_settings",
     ),
     path(
         "brand-portal/activity/",

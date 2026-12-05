@@ -92,11 +92,21 @@
       <td class="label">Subtotal</td>
       <td class="value">{% if subtotal is not None %}${{ subtotal }}{% else %}&mdash;{% endif %}</td>
     </tr>
+    {% if shipping %}
+    <tr>
+      <td class="label">{{ shipping.name }}</td>
+      <td class="value">{% if shipping.cost is not None %}${{ shipping.cost }}{% else %}To be confirmed by {{ shipping.brand_name }}{% endif %}</td>
+    </tr>
+    {% endif %}
     <tr class="grand">
       <td class="label">Total</td>
-      <td class="value">{% if subtotal is not None %}${{ subtotal }}{% else %}To be confirmed{% endif %}</td>
+      <td class="value">{% if shipping and shipping.total is not None %}${{ shipping.total }}{% elif subtotal is not None %}${{ subtotal }}{% else %}To be confirmed{% endif %}</td>
     </tr>
   </table>
+
+  {% if shipping and shipping.notes %}
+  <div class="notes"><strong>Shipping policy:</strong> {{ shipping.notes|linebreaksbr }}</div>
+  {% endif %}
 
   {% if notes %}
   <div class="notes"><strong>Notes:</strong> {{ notes }}</div>

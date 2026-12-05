@@ -45,6 +45,8 @@ def _error_response(e: "direct_brands_service.DirectBrandError") -> http.HttpRes
     body = {"message": e.message, "error_code": e.error_code}
     if e.upgrade_required:
         body["upgrade_required"] = True
+    if e.field:
+        body["field"] = e.field
     return _json_response(body, status=e.status)
 
 
@@ -158,6 +160,35 @@ class BrandPortalActivityView(views.View):
             return _invalid_payload(e)
         try:
             data = direct_brands_service.activity(request.user, query.get("from_date"), query.get("to_date"))
+        except direct_brands_service.DirectBrandError as e:
+            return _error_response(e)
+        return _json_response({"data": data})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class BrandPortalSettingsView(views.View):
+    """GET/PATCH /api/brand-portal/settings/ — The caller's brand order email and shipping policy"""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            data = direct_brands_service.get_settings(request.user)
+        except direct_brands_service.DirectBrandError as e:
+            return _error_response(e)
+        return _json_response({"data": data})
+
+    def patch(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            body = json.loads(request.body) if request.body else {}
+        except ValueError:
+            return _json_response({"message": "Invalid JSON", "error_code": "invalid_field", "field": "body"}, 400)
+        try:
+            data = direct_brands_service.update_settings(request.user, body)
         except direct_brands_service.DirectBrandError as e:
             return _error_response(e)
         return _json_response({"data": data})
