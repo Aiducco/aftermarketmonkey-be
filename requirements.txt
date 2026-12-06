@@ -24,6 +24,12 @@ bcrypt==4.2.0
     # via paramiko
 black==23.3.0
     # via -r requirements.in
+boto3==1.35.99
+    # via -r requirements.in
+botocore==1.35.99
+    # via
+    #   boto3
+    #   s3transfer
 cachetools==5.3.0
     # via
     #   -r requirements.in
@@ -108,6 +114,10 @@ idna==3.4
     #   requests
 isort==5.12.0
     # via -r requirements.in
+jmespath==1.0.1
+    # via
+    #   boto3
+    #   botocore
 lxml==6.1.1
     # via svglib
 marshmallow==3.19.0
@@ -183,7 +193,9 @@ pypdf==6.14.2
 python-bidi==0.6.11
     # via xhtml2pdf
 python-dateutil==2.9.0.post0
-    # via pandas
+    # via
+    #   botocore
+    #   pandas
 python-dotenv==1.0.0
     # via -r requirements.in
 pytz==2024.1
@@ -214,6 +226,8 @@ rsa==4.9
     # via
     #   -r requirements.in
     #   google-auth
+s3transfer==0.10.4
+    # via boto3
 simplejson==3.18.3
     # via -r requirements.in
 stripe==8.0.0
@@ -249,6 +263,7 @@ uritools==6.1.3
 urllib3==1.26.15
     # via
     #   -r requirements.in
+    #   botocore
     #   requests
 webencodings==0.5.1
     # via

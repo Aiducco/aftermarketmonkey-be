@@ -24,3 +24,23 @@ class UpdateBusinessSchema(Schema):
 class SetListingSchema(Schema):
     place_id = fields.String(required=True, validate=validate.Length(min=1, max=255))
     session_token = fields.String(required=False, allow_none=True, validate=validate.Length(max=64))
+
+
+LOCATION_TYPES = ["shop_bays", "mobile", "retail", "online"]
+
+
+class UpdateLocationSchema(Schema):
+    label = fields.String(required=False, allow_none=True, validate=validate.Length(max=100))
+    address1 = fields.String(required=False, validate=validate.Length(max=255))
+    address2 = fields.String(required=False, allow_none=True, validate=validate.Length(max=255))
+    city = fields.String(required=False, validate=validate.Length(max=128))
+    state = fields.String(required=False, validate=validate.Length(max=8))
+    postal_code = fields.String(required=False, validate=validate.Length(max=16))
+    location_type = fields.String(required=False, allow_none=True, validate=validate.OneOf(LOCATION_TYPES))
+
+
+class CreateLocationSchema(UpdateLocationSchema):
+    """From a Google listing (place_id), an address, or both: typed fields win over the listing's."""
+
+    place_id = fields.String(required=False, allow_none=True, validate=validate.Length(max=255))
+    session_token = fields.String(required=False, allow_none=True, validate=validate.Length(max=64))

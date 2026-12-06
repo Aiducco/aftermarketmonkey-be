@@ -80,7 +80,12 @@ from src.api.views.integrations import (
 )
 from src.api.views.lanyard import (
     LanyardBusinessView,
-    LanyardListingView,
+    LanyardDocumentFileView,
+    LanyardDocumentsView,
+    LanyardFileView,
+    LanyardLocationListingView,
+    LanyardLocationsView,
+    LanyardLocationView,
     LanyardPlacesAutocompleteView,
     LanyardProfileView,
 )
@@ -782,13 +787,38 @@ urlpatterns = [
         name="lanyard_business",
     ),
     path(
-        "lanyard/business/listing/",
-        LanyardListingView.as_view(),
-        name="lanyard_listing",
-    ),
-    path(
         "lanyard/places/autocomplete/",
         LanyardPlacesAutocompleteView.as_view(),
         name="lanyard_places_autocomplete",
+    ),
+    path(
+        "lanyard/locations/",
+        LanyardLocationsView.as_view(),
+        name="lanyard_locations",
+    ),
+    path(
+        "lanyard/locations/<int:location_id>/",
+        LanyardLocationView.as_view(),
+        name="lanyard_location",
+    ),
+    path(
+        "lanyard/locations/<int:location_id>/listing/",
+        LanyardLocationListingView.as_view(),
+        name="lanyard_location_listing",
+    ),
+    path(
+        "lanyard/documents/",
+        LanyardDocumentsView.as_view(),
+        name="lanyard_documents",
+    ),
+    path(
+        "lanyard/documents/<int:document_id>/file/",
+        LanyardDocumentFileView.as_view(),
+        name="lanyard_document_file",
+    ),
+    path(
+        "lanyard/files/<str:token>/",
+        LanyardFileView.as_view(),
+        name="lanyard_file",
     ),
 ]

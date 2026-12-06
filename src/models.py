@@ -187,6 +187,8 @@ class CompanyLocation(django_db_models.Model):
     # Lanyard (src.api.services.lanyard): the Google listing at this address, what kind of shop it is, and the stored
     # address check (Smarty RDI and CMRA), kept so a lookup is paid for once per address value.
     google_place_id = django_db_models.CharField(max_length=255, null=True, blank=True)
+    # The listing as Google returned it when picked (name, address, open status, rating, website, phone).
+    google_place = django_db_models.JSONField(null=True, blank=True)
     location_type = django_db_models.CharField(max_length=32, null=True, blank=True)
     address_type = django_db_models.CharField(max_length=16, null=True, blank=True)  # commercial, residential, unknown
     is_mailbox = django_db_models.BooleanField(null=True, blank=True)
@@ -653,7 +655,8 @@ class IntegrationRequest(django_db_models.Model):
 
 class LanyardProfile(django_db_models.Model):
     """A shop's Lanyard: its verified business profile (one per company). Trade name, phone and website live on
-    Company and addresses on CompanyLocation; this row holds only what is new. The level is always computed from
+    Company; addresses, Google listings and shop types on CompanyLocation (one listing per location); this row holds
+    only the legal entity's new facts. The level is always computed from
     the checks (LanyardCheck), never set by hand."""
 
     STATUS_DRAFT = "draft"
@@ -685,9 +688,6 @@ class LanyardProfile(django_db_models.Model):
     main_contact = django_db_models.ForeignKey(
         "UserProfile", on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
     )
-    google_place_id = django_db_models.CharField(max_length=255, null=True, blank=True)
-    # The listing as Google returned it when picked (name, address, open status, rating, website, phone).
-    google_place = django_db_models.JSONField(null=True, blank=True)
     submitted_at = django_db_models.DateTimeField(null=True, blank=True)
     submitted_by = django_db_models.ForeignKey(
         auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
@@ -732,10 +732,14 @@ class LanyardDocument(django_db_models.Model):
 
 
 class LanyardCheck(django_db_models.Model):
-    """One check on a Lanyard (e.g. address_commercial, google_listing). Keeps the value it checked, so a change to
-    that value sends the check back to pending."""
+    """One check on a Lanyard. Location checks (address_commercial, google_listing) carry their location; profile
+    checks (e.g. the certificate) have none. Keeps the value it checked, so a change to that value sends the check
+    back to pending."""
 
     profile = django_db_models.ForeignKey(LanyardProfile, on_delete=django_db_models.CASCADE, related_name="checks")
+    location = django_db_models.ForeignKey(
+        CompanyLocation, on_delete=django_db_models.CASCADE, null=True, blank=True, related_name="lanyard_checks"
+    )
     check_key = django_db_models.CharField(max_length=48)
     level = django_db_models.PositiveSmallIntegerField()
     status = django_db_models.CharField(max_length=16, default="pending")
@@ -752,7 +756,16 @@ class LanyardCheck(django_db_models.Model):
 
     class Meta:
         db_table = "lanyard_checks"
-        unique_together = ["profile", "check_key"]
+        constraints = [
+            django_db_models.UniqueConstraint(
+                fields=["profile", "location", "check_key"], name="lanyard_check_location_key"
+            ),
+            django_db_models.UniqueConstraint(
+                fields=["profile", "check_key"],
+                condition=django_db_models.Q(location__isnull=True),
+                name="lanyard_check_profile_key",
+            ),
+        ]
 
 
 class LanyardEvent(django_db_models.Model):

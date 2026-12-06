@@ -1,8 +1,8 @@
 # Lanyard, build step 1: the shop's verified business profile.
 # New tables lanyard_profiles (one per company), lanyard_documents, lanyard_checks and lanyard_events; all start empty
 # (a profile is created the first time an admin opens Settings, Lanyard).
-# Nullable adds on company (phone, website: shared with General Info) and company_locations (Google listing, shop type
-# and the stored address check): metadata only, no rewrite, existing rows stay NULL. SET LOCAL lock_timeout bounds the
+# Nullable adds on company (phone, website: shared with General Info) and company_locations (its Google listing, shop
+# type and the stored address check): metadata only, no rewrite, existing rows stay NULL. SET LOCAL lock_timeout bounds the
 # lock wait on those two tables (on timeout nothing is applied and `migrate` is simply re-run).
 # Reverse drops the tables and the columns.
 import django.core.serializers.json
@@ -33,6 +33,11 @@ class Migration(migrations.Migration):
             model_name="companylocation",
             name="google_place_id",
             field=models.CharField(blank=True, max_length=255, null=True),
+        ),
+        migrations.AddField(
+            model_name="companylocation",
+            name="google_place",
+            field=models.JSONField(blank=True, null=True),
         ),
         migrations.AddField(
             model_name="companylocation",
@@ -85,8 +90,6 @@ class Migration(migrations.Migration):
                 ("registration_state", models.CharField(blank=True, max_length=8, null=True)),
                 ("founded_year", models.PositiveSmallIntegerField(blank=True, null=True)),
                 ("ap_email", models.CharField(blank=True, max_length=255, null=True)),
-                ("google_place_id", models.CharField(blank=True, max_length=255, null=True)),
-                ("google_place", models.JSONField(blank=True, null=True)),
                 ("submitted_at", models.DateTimeField(blank=True, null=True)),
                 ("attested_at", models.DateTimeField(blank=True, null=True)),
                 ("created_at", models.DateTimeField(auto_now_add=True)),
@@ -198,13 +201,37 @@ class Migration(migrations.Migration):
                     ),
                 ),
                 (
+                    "location",
+                    models.ForeignKey(
+                        blank=True,
+                        null=True,
+                        on_delete=django.db.models.deletion.CASCADE,
+                        related_name="lanyard_checks",
+                        to="src.companylocation",
+                    ),
+                ),
+                (
                     "profile",
                     models.ForeignKey(
                         on_delete=django.db.models.deletion.CASCADE, related_name="checks", to="src.lanyardprofile"
                     ),
                 ),
             ],
-            options={"db_table": "lanyard_checks", "unique_together": {("profile", "check_key")}},
+            options={"db_table": "lanyard_checks"},
+        ),
+        migrations.AddConstraint(
+            model_name="lanyardcheck",
+            constraint=models.UniqueConstraint(
+                fields=("profile", "location", "check_key"), name="lanyard_check_location_key"
+            ),
+        ),
+        migrations.AddConstraint(
+            model_name="lanyardcheck",
+            constraint=models.UniqueConstraint(
+                condition=models.Q(("location__isnull", True)),
+                fields=("profile", "check_key"),
+                name="lanyard_check_profile_key",
+            ),
         ),
         migrations.CreateModel(
             name="LanyardEvent",
