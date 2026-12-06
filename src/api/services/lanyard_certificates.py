@@ -4,10 +4,13 @@ Templates: one row per version of a form. A new PDF, field map or list of states
 validity, e-signature and active can be edited in place. Only one version of a code is active at a time.
 """
 
+import csv
 import datetime
 import hashlib
+import io
 import json
 import re
+import zipfile
 
 from django.contrib.auth import models as auth_models
 from django.core.files.uploadedfile import UploadedFile
@@ -777,3 +780,162 @@ def certificate_status_by_provider(company_id: int) -> dict[int, str]:
         if status == CERT_SIGNED and any(s in validated and s not in covered[provider_id] for s in needed):
             result[provider_id] = CERT_STATUS_MORE
     return result
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Brand side: the certificates shops gave a supplier. The caller is resolved to its provider by the direct brands
+# service; every PDF a brand opens or downloads is logged on the shop's profile ("certificate_viewed").
+
+EVENT_CERTIFICATE_VIEWED = "certificate_viewed"
+# Drafts and forms still waiting for their hand-signed copy are the shop's, not the supplier's.
+BRAND_VISIBLE = CERT_CURRENT + (CERT_EXPIRED, CERT_REVOKED, CERT_SUPERSEDED)
+BRAND_FILTERS = {
+    "current": CERT_CURRENT,
+    "needs_resign": (CERT_NEEDS_RESIGN,),
+    "expired": (CERT_EXPIRED,),
+    "revoked": (CERT_REVOKED,),
+    "replaced": (CERT_SUPERSEDED,),
+    "all": BRAND_VISIBLE,
+}
+MAX_ZIP_CERTIFICATES = 500
+
+
+def _brand_rows(provider_id: int, status: str = "current"):
+    if status not in BRAND_FILTERS:
+        raise LanyardError("Unknown status filter", "invalid_field", field="status")
+    return (
+        src_models.LanyardIssuedCertificate.objects.select_related("template", "profile__company", "superseded_by")
+        .filter(provider_id=provider_id, status__in=BRAND_FILTERS[status])
+        .order_by("-signed_at", "-id")
+    )
+
+
+def _shop_name(profile: src_models.LanyardProfile) -> str:
+    return profile.legal_name or profile.company.name
+
+
+def _brand_certificate_payload(certificate: src_models.LanyardIssuedCertificate) -> dict:
+    template = certificate.template
+    profile = certificate.profile
+    return {
+        "id": certificate.id,
+        "ref": certificate_ref(certificate.id),
+        "shop": {"company_id": profile.company_id, "name": _shop_name(profile), "dba": profile.company.name},
+        "kind": certificate.kind,
+        "form_code": template.code if template else None,
+        "form_name": (
+            template.name
+            if template
+            else rules.STATE_ISSUED_STATES.get(certificate.states[0] if certificate.states else "", "State certificate")
+        ),
+        "states": certificate.states,
+        "status": certificate.status,
+        "signer_name": certificate.signer_name,
+        "signer_title": certificate.signer_title,
+        "signed_at": lanyard._iso(certificate.signed_at) if certificate.signed_at else None,
+        "valid_until": certificate.valid_until.isoformat() if certificate.valid_until else None,
+        "revoked_at": lanyard._iso(certificate.revoked_at) if certificate.revoked_at else None,
+        "replaced_by": certificate_ref(certificate.superseded_by_id) if certificate.superseded_by_id else None,
+        "pdf_path": "/brand-portal/certificates/{}/pdf/".format(certificate.id),
+    }
+
+
+def brand_certificates(provider_id: int, status: str = "current") -> list[dict]:
+    """The supplier's certificates with that status filter (BRAND_FILTERS), newest first."""
+    return [_brand_certificate_payload(c) for c in _brand_rows(provider_id, status)]
+
+
+def brand_certificates_by_company(provider_id: int, company_ids: list[int]) -> dict[int, list[dict]]:
+    """The current certificates (signed or needing re-signing) per shop company, for the access request list."""
+    result: dict[int, list[dict]] = {}
+    rows = _brand_rows(provider_id).filter(profile__company_id__in=company_ids)
+    for certificate in rows:
+        result.setdefault(certificate.profile.company_id, []).append(_brand_certificate_payload(certificate))
+    return result
+
+
+def _certificate_file(certificate: src_models.LanyardIssuedCertificate) -> bytes:
+    key = certificate.pdf_file_key or (
+        certificate.state_issued_document.file_key if certificate.state_issued_document_id else None
+    )
+    if not key:
+        raise LanyardError("There's no file for that certificate", "certificate_no_file", status=404)
+    try:
+        return lanyard_storage.read(key)
+    except Exception as e:  # S3 and the local store raise unrelated types.
+        raise LanyardError("We couldn't open that file", "storage_failed", status=503) from e
+
+
+def _file_name(certificate: src_models.LanyardIssuedCertificate) -> str:
+    shop = re.sub(r"[^A-Za-z0-9]+", "-", _shop_name(certificate.profile)).strip("-")[:40] or "shop"
+    extension = "pdf"
+    if certificate.kind == KIND_STATE_ISSUED and certificate.state_issued_document_id:
+        extension = (certificate.state_issued_document.file_key or "").rsplit(".", 1)[-1].lower() or "pdf"
+    return "{}-{}.{}".format(certificate_ref(certificate.id), shop, extension)
+
+
+def _log_viewed(certificate: src_models.LanyardIssuedCertificate, user: auth_models.User, via: str) -> None:
+    lanyard.log_event(
+        certificate.profile,
+        user,
+        EVENT_CERTIFICATE_VIEWED,
+        certificate=certificate_ref(certificate.id),
+        provider_id=certificate.provider_id,
+        via=via,
+    )
+
+
+def brand_certificate_pdf(provider_id: int, user: auth_models.User, certificate_id: int) -> tuple[bytes, str, str]:
+    """One certificate made out to this supplier: (bytes, file name, content type). Another supplier's, a draft or one
+    waiting for its signed copy is 404."""
+    certificate = (
+        src_models.LanyardIssuedCertificate.objects.select_related("profile__company", "state_issued_document")
+        .filter(id=certificate_id, provider_id=provider_id, status__in=BRAND_VISIBLE)
+        .first()
+    )
+    if certificate is None:
+        raise LanyardError("That certificate doesn't exist", "certificate_not_found", status=404)
+    data = _certificate_file(certificate)
+    _log_viewed(certificate, user, "pdf")
+    name = _file_name(certificate)
+    content_type = "application/pdf" if name.endswith(".pdf") else "application/octet-stream"
+    return data, name, content_type
+
+
+def brand_certificates_zip(provider_id: int, user: auth_models.User, status: str = "current") -> tuple[bytes, str]:
+    """Every certificate in that filter as one ZIP, with index.csv (for an audit). Each one is logged."""
+    rows = list(_brand_rows(provider_id, status).select_related("state_issued_document")[: MAX_ZIP_CERTIFICATES + 1])
+    if len(rows) > MAX_ZIP_CERTIFICATES:
+        raise LanyardError(
+            "That's more than {} certificates. Pick a narrower filter.".format(MAX_ZIP_CERTIFICATES), "too_many", 400
+        )
+    buffer = io.BytesIO()
+    index = io.StringIO()
+    writer = csv.writer(index)
+    writer.writerow(["certificate", "shop", "form", "states", "status", "signed_by", "signed_at", "good_until", "file"])
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for certificate in rows:
+            payload = _brand_certificate_payload(certificate)
+            try:
+                data = _certificate_file(certificate)
+                name = _file_name(certificate)
+            except LanyardError:
+                data, name = None, ""
+            if data is not None:
+                archive.writestr(name, data)
+                _log_viewed(certificate, user, "zip")
+            writer.writerow(
+                [
+                    payload["ref"],
+                    payload["shop"]["name"],
+                    payload["form_code"] or payload["form_name"],
+                    " ".join(payload["states"]),
+                    payload["status"],
+                    ", ".join(p for p in (payload["signer_name"], payload["signer_title"]) if p),
+                    payload["signed_at"] or "",
+                    payload["valid_until"] or "until revoked",
+                    name or "missing file",
+                ]
+            )
+        archive.writestr("index.csv", index.getvalue())
+    return buffer.getvalue(), "resale-certificates-{}-{}.zip".format(status, datetime.date.today().isoformat())

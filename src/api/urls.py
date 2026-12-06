@@ -64,6 +64,9 @@ from src.api.views.company_settings import (
 )
 from src.api.views.direct_brands import (
     BrandPortalActivityView,
+    BrandPortalCertificatePdfView,
+    BrandPortalCertificatesView,
+    BrandPortalCertificatesZipView,
     BrandPortalRequestActionView,
     BrandPortalRequestsView,
     BrandPortalRequestView,
@@ -791,6 +794,21 @@ urlpatterns = [
         "brand-portal/activity/",
         BrandPortalActivityView.as_view(),
         name="brand_portal_activity",
+    ),
+    path(
+        "brand-portal/certificates/",
+        BrandPortalCertificatesView.as_view(),
+        name="brand_portal_certificates",
+    ),
+    path(
+        "brand-portal/certificates/zip/",
+        BrandPortalCertificatesZipView.as_view(),
+        name="brand_portal_certificates_zip",
+    ),
+    path(
+        "brand-portal/certificates/<int:certificate_id>/pdf/",
+        BrandPortalCertificatePdfView.as_view(),
+        name="brand_portal_certificate_pdf",
     ),
     path(
         "inbound-email/resend/",

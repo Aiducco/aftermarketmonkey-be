@@ -18,6 +18,7 @@ from src import models as src_models
 from src.api.services import billing as billing_services
 from src.api.services import integrations as integrations_services
 from src.api.services import lanyard_certificates
+from src.domain import lanyard_lookups
 from src.integrations.services import notifications as notifications_services
 
 logger = logging.getLogger(__name__)
@@ -427,6 +428,8 @@ def _settings_payload(direct_brand: src_models.DirectBrand) -> dict:
             if updater
             else None
         ),
+        "needed_states": list(direct_brand.needed_states or []),
+        "accepts_multistate": direct_brand.accepts_multistate,
     }
 
 
@@ -493,6 +496,16 @@ def _clean_order_email(value) -> str:
     return email
 
 
+def _clean_needed_states(value) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise _invalid_field("needed_states", "Pick states from the list")
+    states = sorted({v.strip().upper() for v in value if v.strip()})
+    unknown = [s for s in states if s not in lanyard_lookups.STATE_NAMES]
+    if unknown:
+        raise _invalid_field("needed_states", "Unknown state: {}".format(", ".join(unknown)))
+    return states
+
+
 def update_settings(user: auth_models.User, body: dict) -> dict:
     """
     Saves the caller's brand settings. ``body`` may hold ``order_email`` and/or ``shipping_policy`` (the editable
@@ -503,12 +516,25 @@ def update_settings(user: auth_models.User, body: dict) -> dict:
     if not isinstance(body, dict):
         raise _invalid_field("body", "Expected an object")
     for key in body:
-        if key not in ("order_email", "shipping_policy"):
+        if key not in ("order_email", "shipping_policy", "needed_states", "accepts_multistate"):
             raise _invalid_field(key, "Unknown field")
     order_email = _clean_order_email(body["order_email"]) if "order_email" in body else None
     patch = _clean_policy_patch(body["shipping_policy"]) if "shipping_policy" in body else None
+    needed_states = _clean_needed_states(body["needed_states"]) if "needed_states" in body else None
+    multistate = body.get("accepts_multistate")
+    if "accepts_multistate" in body and not isinstance(multistate, bool):
+        raise _invalid_field("accepts_multistate", "Expected true or false")
 
     update_fields = []
+    if needed_states is not None:
+        direct_brand.needed_states = needed_states
+        update_fields.append("needed_states")
+    if multistate is not None:
+        direct_brand.accepts_multistate = multistate
+        update_fields.append("accepts_multistate")
+    if update_fields:
+        direct_brand.settings_updated_by = user
+        update_fields.append("settings_updated_by")
     if order_email is not None:
         direct_brand.order_email = order_email
         update_fields.append("order_email")
@@ -525,9 +551,14 @@ def update_settings(user: auth_models.User, body: dict) -> dict:
     return _settings_payload(direct_brand)
 
 
-def _request_payload(row: src_models.IntegrationRequest) -> dict:
-    """AccessRequest."""
+def _request_payload(row: src_models.IntegrationRequest, certificates: list[dict] | None = None) -> dict:
+    """AccessRequest. ``certificates``: the shop's current resale certificates to this brand (looked up when not
+    given; list_requests passes them in bulk)."""
     requester = row.requested_by
+    if certificates is None:
+        certificates = lanyard_certificates.brand_certificates_by_company(row.provider_id, [row.company_id]).get(
+            row.company_id
+        )
     return {
         "id": row.id,
         "status": row.status,
@@ -545,6 +576,7 @@ def _request_payload(row: src_models.IntegrationRequest) -> dict:
         "decided_at": _iso(row.decided_at),
         "decline_reason": row.decline_reason,
         "dealer_account_number": row.dealer_account_number,
+        "certificates": certificates or [],
     }
 
 
@@ -568,7 +600,43 @@ def list_requests(user: auth_models.User) -> list[dict]:
         .select_related("company", "requested_by")
         .order_by("-requested_at", "-id")
     )
-    return [_request_payload(row) for row in rows]
+    rows = list(rows)
+    certificates = lanyard_certificates.brand_certificates_by_company(
+        direct_brand.provider_id, [row.company_id for row in rows]
+    )
+    return [_request_payload(row, certificates.get(row.company_id)) for row in rows]
+
+
+def _certificate_error(e: lanyard_certificates.LanyardError) -> DirectBrandError:
+    return DirectBrandError(e.message, e.error_code, e.status, field=e.field)
+
+
+def list_certificates(user: auth_models.User, status: str = "current") -> list[dict]:
+    """BrandCertificate[] made out to the caller's brand. ``status``: current, needs_resign, expired, revoked,
+    replaced or all. Raises 403 brand_access_denied, 400 invalid_field."""
+    direct_brand = _brand_for_caller(user)
+    try:
+        return lanyard_certificates.brand_certificates(direct_brand.provider_id, status)
+    except lanyard_certificates.LanyardError as e:
+        raise _certificate_error(e)
+
+
+def certificate_pdf(user: auth_models.User, certificate_id: int) -> tuple[bytes, str, str]:
+    """One certificate's file (logged as viewed). Another brand's id is 404."""
+    direct_brand = _brand_for_caller(user)
+    try:
+        return lanyard_certificates.brand_certificate_pdf(direct_brand.provider_id, user, certificate_id)
+    except lanyard_certificates.LanyardError as e:
+        raise _certificate_error(e)
+
+
+def certificates_zip(user: auth_models.User, status: str = "current") -> tuple[bytes, str]:
+    """All certificates in the filter as a ZIP with index.csv (each logged as viewed)."""
+    direct_brand = _brand_for_caller(user)
+    try:
+        return lanyard_certificates.brand_certificates_zip(direct_brand.provider_id, user, status)
+    except lanyard_certificates.LanyardError as e:
+        raise _certificate_error(e)
 
 
 def _locked_request(
