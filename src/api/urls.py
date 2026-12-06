@@ -89,6 +89,7 @@ from src.api.views.lanyard import (
     LanyardLocationView,
     LanyardPlacesAutocompleteView,
     LanyardProfileView,
+    LanyardSubmitView,
 )
 from src.api.views.onboarding import (
     CompanyDetailsView,
@@ -826,5 +827,10 @@ urlpatterns = [
         "lanyard/files/<str:token>/",
         LanyardFileView.as_view(),
         name="lanyard_file",
+    ),
+    path(
+        "lanyard/submit/",
+        LanyardSubmitView.as_view(),
+        name="lanyard_submit",
     ),
 ]

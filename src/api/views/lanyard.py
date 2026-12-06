@@ -264,3 +264,23 @@ class LanyardFileView(views.View):
         response["Cache-Control"] = "private, max-age=300"
         response["X-Content-Type-Options"] = "nosniff"
         return response
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardSubmitView(views.View):
+    """POST /api/lanyard/submit/ — Owner or Admin sends the Lanyard for review (every part done, attest true)"""
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            data = _validate_body(request, lanyard_schema.SubmitSchema())
+        except common_exceptions.ValidationSchemaException as e:
+            return _invalid_payload(e)
+        except json.JSONDecodeError:
+            return _json_response({"message": "Invalid JSON body"}, status=400)
+        try:
+            return _json_response({"data": lanyard_service.submit_profile(company_id, request.user, data)})
+        except lanyard_service.LanyardError as e:
+            return _error_response(e)

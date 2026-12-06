@@ -56,3 +56,9 @@ class ConfirmCertificateSchema(Schema):
     signed_by = fields.String(required=False, allow_none=True, validate=validate.Length(max=255))
     signed_on = fields.String(required=False, allow_none=True, validate=validate.Length(max=10))
     valid_until = fields.String(required=False, allow_none=True, validate=validate.Length(max=10))
+
+
+class SubmitSchema(Schema):
+    """The shop confirms it may act for the business and that the details are true."""
+
+    attest = fields.Boolean(required=True)

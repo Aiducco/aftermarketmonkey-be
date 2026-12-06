@@ -21,7 +21,13 @@ from django.db import IntegrityError, close_old_connections, transaction
 from django.utils import timezone
 
 from src import models as src_models
-from src.integrations.services import google_places, lanyard_ai, lanyard_storage, smarty
+from src.integrations.services import (
+    google_places,
+    lanyard_ai,
+    lanyard_storage,
+    notifications,
+    smarty,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +36,8 @@ ERROR_NOT_FOUND = "not_found"
 ERROR_INVALID_FIELD = "invalid_field"
 ERROR_NOT_CONFIGURED = "not_configured"
 ERROR_PROVIDER = "provider_error"
+ERROR_INCOMPLETE = "incomplete"
+ERROR_ALREADY_SUBMITTED = "already_submitted"
 
 PART_BUSINESS = "business"
 PART_LOCATION = "location"
@@ -94,6 +102,7 @@ EVENT_LOCATION_CREATED = "location_created"
 EVENT_DOCUMENT_UPLOADED = "document_uploaded"
 EVENT_DOCUMENT_READ = "document_read"
 EVENT_DOCUMENT_CONFIRMED = "document_confirmed"
+EVENT_SUBMITTED = "submitted"
 
 # Check states (build plan, "Check states").
 CHECK_PENDING = "pending"
@@ -111,6 +120,10 @@ CHECK_ADDRESS = "address_commercial"
 # now; a state API later). The AI only reads the certificate; it never verifies it.
 CHECK_RESALE_PERMIT = "resale_permit"
 PROVIDER_STATE_REGISTRY = "state_registry"
+# Checked by a person on submit (from step 2, Cobalt's registry and EIN checks run here first).
+CHECK_BUSINESS_REGISTRATION = "business_registration"
+CHECK_EIN = "ein"
+PROVIDER_MANUAL = "manual"
 
 
 class LanyardError(Exception):
@@ -1195,32 +1208,32 @@ def confirm_certificate(company_id: int, user: auth_models.User, document_id: in
     return profile_payload(profile, user)
 
 
-def _queue_permit_check(profile: src_models.LanyardProfile, document: src_models.LanyardDocument) -> None:
-    """The location's permit lookup with the state: pending until a person (later a state API) looks it up. Kept as
-    it is while the state, number and name are unchanged, so an earlier result stands."""
-    value = {
-        "state": document.state,
-        "permit_number": document.number,
-        "purchaser_name": (document.extracted or {}).get("confirmed", {}).get("purchaser_name"),
-        "document_id": document.id,
-    }
+def _queue_check(
+    profile: src_models.LanyardProfile,
+    location_id: int | None,
+    check_key: str,
+    value: dict,
+    compare: tuple[str, ...],
+    provider: str,
+) -> None:
+    """A check a person settles (later an API): pending until then. Kept as it is while the compared values are
+    unchanged, so an earlier result stands; a change sends it back to pending."""
     existing = src_models.LanyardCheck.objects.filter(
-        profile=profile, location_id=document.location_id, check_key=CHECK_RESALE_PERMIT
+        profile=profile, location_id=location_id, check_key=check_key
     ).first()
-    compare = ("state", "permit_number", "purchaser_name")
-    if existing and all((existing.value_checked or {}).get(key) == value[key] for key in compare):
+    if existing and all((existing.value_checked or {}).get(key) == value.get(key) for key in compare):
         if existing.value_checked != value:
             existing.value_checked = value
             existing.save(update_fields=["value_checked"])
         return
     src_models.LanyardCheck.objects.update_or_create(
         profile=profile,
-        location_id=document.location_id,
-        check_key=CHECK_RESALE_PERMIT,
+        location_id=location_id,
+        check_key=check_key,
         defaults={
             "level": 2,
             "status": CHECK_PENDING,
-            "provider": PROVIDER_STATE_REGISTRY,
+            "provider": provider,
             "value_checked": value,
             "evidence": None,
             "checked_by": None,
@@ -1228,8 +1241,24 @@ def _queue_permit_check(profile: src_models.LanyardProfile, document: src_models
             "note_to_shop": None,
         },
     )
-    log_event(
-        profile, None, EVENT_CHECK, check_key=CHECK_RESALE_PERMIT, location_id=document.location_id, status="pending"
+    log_event(profile, None, EVENT_CHECK, check_key=check_key, location_id=location_id, status=CHECK_PENDING)
+
+
+def _queue_permit_check(profile: src_models.LanyardProfile, document: src_models.LanyardDocument) -> None:
+    """The location's permit number looked up with the state (by a person on the state's website for now)."""
+    value = {
+        "state": document.state,
+        "permit_number": document.number,
+        "purchaser_name": (document.extracted or {}).get("confirmed", {}).get("purchaser_name"),
+        "document_id": document.id,
+    }
+    _queue_check(
+        profile,
+        document.location_id,
+        CHECK_RESALE_PERMIT,
+        value,
+        ("state", "permit_number", "purchaser_name"),
+        PROVIDER_STATE_REGISTRY,
     )
 
 
@@ -1242,3 +1271,112 @@ def document_link(company_id: int, user: auth_models.User, document_id: int) -> 
     if url is None:
         raise LanyardError("File uploads aren't set up yet", ERROR_NOT_CONFIGURED, 503)
     return {"url": url, "expires_in": lanyard_storage.LINK_TTL_SECONDS}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Submit
+
+
+def _run_submit_checks(profile: src_models.LanyardProfile, payload: dict) -> None:
+    """Every check a reviewer needs: the location checks that have not run yet, a listing marked not provided where
+    there is none, each confirmed certificate's permit lookup, and the business registration and EIN."""
+    company = profile.company
+    for location in company_locations(profile.company_id):
+        keys = set(profile.checks.filter(location=location).values_list("check_key", flat=True))
+        if CHECK_ADDRESS not in keys and location.address1:
+            _run_address_check(profile, location)
+        if CHECK_GOOGLE_LISTING not in keys and not location.google_place_id:
+            src_models.LanyardCheck.objects.create(
+                profile=profile, location=location, check_key=CHECK_GOOGLE_LISTING, level=2, status=CHECK_NOT_PROVIDED
+            )
+    certificate_ids = [
+        certificate["id"]
+        for certificate in payload["certificates"]
+        if certificate["status"] in (DOC_CONFIRMED, DOC_VERIFIED)
+    ]
+    for document in src_models.LanyardDocument.objects.filter(id__in=certificate_ids):
+        _queue_permit_check(profile, document)
+    _queue_check(
+        profile,
+        None,
+        CHECK_BUSINESS_REGISTRATION,
+        {
+            "legal_name": profile.legal_name,
+            "entity_type": profile.entity_type,
+            "registration_state": profile.registration_state,
+            "trade_name": company.name,
+        },
+        ("legal_name", "entity_type", "registration_state"),
+        PROVIDER_STATE_REGISTRY,
+    )
+    _queue_check(
+        profile,
+        None,
+        CHECK_EIN,
+        {"ein_last4": profile.ein_last4, "legal_name": profile.legal_name},
+        ("ein_last4", "legal_name"),
+        PROVIDER_MANUAL,
+    )
+
+
+def submit_profile(company_id: int, user: auth_models.User, data: dict) -> dict:
+    """Owner or Admin sends the Lanyard for review: every part must be done and the shop confirms it may act for the
+    business. Sets In review and Level 1, writes the checks a person settles, logs it and tells our staff."""
+    require_editor(user, company_id)
+    if not data.get("attest"):
+        raise LanyardError("Confirm that you can act for the business", ERROR_INVALID_FIELD, 400, field="attest")
+    profile = get_or_create_profile(company_id, user)
+    with transaction.atomic():
+        profile = src_models.LanyardProfile.objects.select_for_update().get(id=profile.id)
+        if profile.status in (src_models.LanyardProfile.STATUS_IN_REVIEW, src_models.LanyardProfile.STATUS_VERIFIED):
+            raise LanyardError("Your Lanyard is already submitted", ERROR_ALREADY_SUBMITTED, 409)
+        payload = profile_payload(profile, user)
+        missing = [part["key"] for part in payload["parts"] if part["status"] != PART_DONE]
+        if missing:
+            raise LanyardError("Finish every part before you submit", ERROR_INCOMPLETE, 400, field=",".join(missing))
+        _run_submit_checks(profile, payload)
+        now = timezone.now()
+        profile.status = src_models.LanyardProfile.STATUS_IN_REVIEW
+        profile.level = max(profile.level, 1)
+        profile.submitted_at = now
+        profile.submitted_by = user
+        profile.attested_at = now
+        profile.save()
+        log_event(profile, user, EVENT_SUBMITTED, locations=len(payload["locations"]))
+        profile_id = profile.id
+        transaction.on_commit(lambda: _notify_staff_in_background(profile_id))
+    return profile_payload(profile, user)
+
+
+def _notify_staff_in_background(profile_id: int) -> None:
+    thread = threading.Thread(target=_notify_staff, args=(profile_id,), daemon=True)
+    thread.start()
+
+
+def _notify_staff(profile_id: int) -> None:
+    """Emails our support list that a Lanyard waits for review, with what needs a person."""
+    try:
+        profile = src_models.LanyardProfile.objects.select_related("company", "submitted_by").get(id=profile_id)
+        company = profile.company
+        submitter = profile.submitted_by
+        lines = [
+            "{} (company {}) submitted its Lanyard (profile {}).".format(company.name, company.id, profile.id),
+            "Submitted by {} <{}>.".format(
+                (submitter.get_full_name() or submitter.email) if submitter else "?",
+                submitter.email if submitter else "?",
+            ),
+            "Legal name: {} ({}, registered in {}).".format(
+                profile.legal_name or "-", profile.entity_type or "-", profile.registration_state or "-"
+            ),
+            "Checks waiting for a person:",
+        ]
+        labels = {location.id: location.label for location in company_locations(company.id)}
+        open_checks = profile.checks.exclude(status__in=[CHECK_PASSED, CHECK_VERIFIED, CHECK_NOT_PROVIDED])
+        for check in open_checks.order_by("location_id", "check_key"):
+            where = labels.get(check.location_id, "Business") if check.location_id else "Business"
+            lines.append("- {}: {} ({})".format(where, check.check_key, check.status))
+        notifications.send_staff_notice("Lanyard submitted: {}".format(company.name), lines)
+    except Exception:
+        logger.exception("Lanyard staff notice failed for profile %s", profile_id)
+    finally:
+        close_old_connections()
