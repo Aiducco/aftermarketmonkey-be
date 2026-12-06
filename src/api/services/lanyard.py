@@ -1327,6 +1327,7 @@ def _queue_check(
             "checked_by": None,
             "checked_at": None,
             "note_to_shop": None,
+            "note_internal": None,
         },
     )
     log_event(profile, None, EVENT_CHECK, check_key=check_key, location_id=location_id, status=CHECK_PENDING)

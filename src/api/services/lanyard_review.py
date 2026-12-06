@@ -260,6 +260,7 @@ def settle_check(profile_id: int, check_id: int, staff: auth_models.User, data: 
             status_from=old_status,
             status_to=check.status,
             note_to_shop=note_to_shop,
+            note_internal=note_internal,
         )
         lanyard.compute_level(profile, staff)
         if action == ACTION_FAIL:
