@@ -151,7 +151,18 @@ def _staff_check(
         "note_to_shop": check.note_to_shop,
         "note_internal": check.note_internal,
         "lookup": _lookup(check, profile),
+        "can_rerun": _can_rerun(check),
     }
+
+
+def _can_rerun(check: src_models.LanyardCheck) -> bool:
+    """Cobalt's checks can run again while open (a settled one is reopened first)."""
+    return (
+        lanyard.cobalt.is_configured()
+        and check.location_id is None
+        and check.check_key in lanyard.COBALT_CHECKS
+        and check.status in _OPEN_CHECK
+    )
 
 
 def _staff_request(request: src_models.LanyardRequest) -> dict:
@@ -268,6 +279,26 @@ def settle_check(profile_id: int, check_id: int, staff: auth_models.User, data: 
             transaction.on_commit(
                 lambda: lanyard._email_shop_in_background(profile.id, lanyard.SHOP_EMAIL_CHECK_FAILED, context)
             )
+    return get_case(profile.id, staff)
+
+
+RERUN_WAIT_SECONDS = 20
+
+
+def rerun_check(profile_id: int, check_id: int, staff: auth_models.User) -> dict:
+    """Runs an open registry, EIN or sanctions check through Cobalt again, while the reviewer waits (a slow state
+    search stays pending with its retry id; running it again collects it at no extra cost)."""
+    if not lanyard.cobalt.is_configured():
+        raise LanyardError("Cobalt isn't set up", lanyard.ERROR_NOT_CONFIGURED, 503)
+    profile = _profile(profile_id)
+    check = profile.checks.filter(id=check_id).first()
+    if check is None:
+        raise LanyardError("Check not found", lanyard.ERROR_NOT_FOUND, 404)
+    if not _can_rerun(check):
+        raise LanyardError("Only an open registry, EIN or sanctions check runs again", ERROR_NOT_ALLOWED, 409)
+    if check.status != lanyard.CHECK_PENDING:
+        src_models.LanyardCheck.objects.filter(id=check.id).update(status=lanyard.CHECK_PENDING)
+    lanyard.run_cobalt_checks(profile.id, keys=(check.check_key,), actor=staff, wait_seconds=RERUN_WAIT_SECONDS)
     return get_case(profile.id, staff)
 
 

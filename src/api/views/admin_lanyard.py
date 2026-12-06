@@ -73,6 +73,16 @@ class AdminLanyardCheckView(views.View):
 
 
 @method_decorator(csrf_exempt, name="dispatch")
+class AdminLanyardCheckRerunView(views.View):
+    """POST /api/admin/lanyard/<id>/checks/<check_id>/rerun/ — run an open registry, EIN or sanctions check again"""
+
+    def post(
+        self, request: http.HttpRequest, profile_id: int, check_id: int, *args: typing.Any, **kwargs: typing.Any
+    ) -> http.HttpResponse:
+        return _run(request, None, lambda data: lanyard_review.rerun_check(profile_id, check_id, request.user))
+
+
+@method_decorator(csrf_exempt, name="dispatch")
 class AdminLanyardRequestsView(views.View):
     """POST /api/admin/lanyard/<id>/requests/ — ask the shop for one thing (sets Needs info, emails the shop)"""
 

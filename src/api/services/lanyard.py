@@ -23,6 +23,7 @@ from django.utils import timezone
 from src import enums as src_enums
 from src import models as src_models
 from src.integrations.services import (
+    cobalt,
     google_places,
     lanyard_ai,
     lanyard_storage,
@@ -1442,6 +1443,144 @@ def _queue_business_checks(profile: src_models.LanyardProfile) -> None:
         ("legal_name", "trade_name"),
         PROVIDER_MANUAL,
     )
+    if cobalt.is_configured():
+        profile_id = profile.id
+        transaction.on_commit(lambda: _run_cobalt_in_background(profile_id))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Cobalt: registry, EIN and sanctions
+
+PROVIDER_COBALT = "cobalt"
+COBALT_CHECKS = (CHECK_BUSINESS_REGISTRATION, CHECK_EIN, CHECK_SANCTIONS)
+COBALT_BACKGROUND_WAIT_SECONDS = 300  # a slow state's search; the case page can collect it later by its retry id
+
+
+def _run_cobalt_in_background(profile_id: int) -> None:
+    def _run() -> None:
+        close_old_connections()
+        try:
+            run_cobalt_checks(profile_id, wait_seconds=COBALT_BACKGROUND_WAIT_SECONDS)
+        except Exception:
+            logger.exception("Lanyard Cobalt checks crashed for profile %s", profile_id)
+        finally:
+            close_old_connections()
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def run_cobalt_checks(
+    profile_id: int,
+    keys: tuple[str, ...] = COBALT_CHECKS,
+    actor: auth_models.User | None = None,
+    wait_seconds: int = 0,
+) -> None:
+    """Runs the pending business checks through Cobalt and writes each answer. A match Passes; anything else goes to
+    Needs review with what Cobalt found (never Failed: a person decides). A call that errors, or a search or IRS check
+    still running, leaves the check pending with its retry id, so running it again costs nothing extra."""
+    if not cobalt.is_configured():
+        return
+    profile = src_models.LanyardProfile.objects.select_related("company").get(id=profile_id)
+    checks = profile.checks.filter(location__isnull=True, check_key__in=keys, status=CHECK_PENDING)
+    for check in checks:
+        try:
+            if check.check_key == CHECK_BUSINESS_REGISTRATION:
+                status, evidence = _cobalt_registration(profile, check, wait_seconds)
+            elif check.check_key == CHECK_EIN:
+                status, evidence = _cobalt_ein(profile, check)
+            else:
+                status, evidence = _cobalt_sanctions(profile, check)
+        except cobalt.CobaltError as e:
+            status, evidence = CHECK_PENDING, {"error": str(e)}
+        _write_cobalt_result(profile, check, status, evidence, actor)
+    profile.refresh_from_db()
+    compute_level(profile, actor)
+
+
+def _cobalt_registration(
+    profile: src_models.LanyardProfile, check: src_models.LanyardCheck, wait_seconds: int
+) -> tuple[str, dict]:
+    value = check.value_checked or {}
+    legal_name = value.get("legal_name") or profile.legal_name or ""
+    state = value.get("registration_state") or profile.registration_state or ""
+    retry_id = (check.evidence or {}).get("retry_id")
+    facts = cobalt.registration(legal_name, state, retry_id=retry_id, wait_seconds=wait_seconds)
+    if facts["state"] == cobalt.SEARCH_WAITING:
+        return CHECK_PENDING, {"waiting": True, "retry_id": facts.get("retry_id")}
+    if facts["state"] == cobalt.SEARCH_FAILED:
+        return CHECK_PENDING, {"error": facts.get("message") or "The state search failed"}
+    record = facts.get("record") or {}
+    found_status = (record.get("status") or "").lower()
+    is_active = found_status == "active"
+    name_ok = bool(record) and bool(_name_key(legal_name)) and _name_key(record.get("name")) == _name_key(legal_name)
+    state_ok = bool(record) and (record.get("state") or "").upper() == state.upper()
+    notes = []
+    if not facts.get("found"):
+        notes.append("Not found in the state's registry under this name.")
+    else:
+        if not is_active:
+            notes.append("The registry shows it as {}.".format(record.get("status") or "not active"))
+        if not name_ok:
+            notes.append("The registry name is different from the legal name.")
+        if not state_ok:
+            notes.append("The registry state is different.")
+    evidence = {
+        **facts,
+        "active": is_active if record else None,
+        "name_matches": name_ok if record else None,
+        "state_matches": state_ok if record else None,
+        "notes": notes,
+    }
+    evidence.pop("state", None)
+    status = CHECK_PASSED if (facts.get("found") and is_active and name_ok and state_ok) else CHECK_NEEDS_REVIEW
+    return status, evidence
+
+
+def _cobalt_ein(profile: src_models.LanyardProfile, check: src_models.LanyardCheck) -> tuple[str, dict]:
+    ein = _decrypt_ein(profile)
+    if not ein:
+        return CHECK_PENDING, {"error": "No EIN stored to check"}
+    legal_name = (check.value_checked or {}).get("legal_name") or profile.legal_name or ""
+    retry_id = (check.evidence or {}).get("retry_id")
+    facts = cobalt.tin(ein, legal_name, retry_id=retry_id)
+    if facts["result"] == cobalt.TIN_PENDING:
+        return CHECK_PENDING, {"waiting": True, **facts}
+    status = CHECK_PASSED if facts["result"] == cobalt.TIN_MATCHED else CHECK_NEEDS_REVIEW
+    return status, facts
+
+
+def _cobalt_sanctions(profile: src_models.LanyardProfile, check: src_models.LanyardCheck) -> tuple[str, dict]:
+    value = check.value_checked or {}
+    names: list[str] = []
+    for name in (value.get("legal_name") or profile.legal_name, value.get("trade_name") or profile.company.name):
+        if name and _name_key(name) not in {_name_key(n) for n in names}:
+            names.append(name)
+    facts = cobalt.sanctions(names)
+    return (CHECK_NEEDS_REVIEW if facts["hits"] else CHECK_PASSED), facts
+
+
+def _write_cobalt_result(
+    profile: src_models.LanyardProfile,
+    check: src_models.LanyardCheck,
+    status: str,
+    evidence: dict,
+    actor: auth_models.User | None,
+) -> None:
+    """Writes the answer unless the check moved on meanwhile (the shop changed the detail, or a person settled it)."""
+    with transaction.atomic():
+        current = src_models.LanyardCheck.objects.select_for_update().filter(id=check.id).first()
+        if current is None or current.status != CHECK_PENDING or current.value_checked != check.value_checked:
+            return
+        current.status = status
+        current.provider = PROVIDER_COBALT
+        current.evidence = evidence
+        current.checked_at = timezone.now()
+        fields = ["status", "provider", "evidence", "checked_at"]
+        if status == CHECK_PASSED:  # nothing left for a person to look at again
+            current.changed_at = None
+            fields.append("changed_at")
+        current.save(update_fields=fields)
+        log_event(profile, actor, EVENT_CHECK, check_key=check.check_key, status=status, provider=PROVIDER_COBALT)
 
 
 def submit_profile(company_id: int, user: auth_models.User, data: dict) -> dict:

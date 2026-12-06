@@ -27,6 +27,7 @@ from src.api.views.admin import (
 )
 from src.api.views.admin_lanyard import (
     AdminLanyardCaseView,
+    AdminLanyardCheckRerunView,
     AdminLanyardCheckView,
     AdminLanyardNotVerifiedView,
     AdminLanyardQueueView,
@@ -861,6 +862,11 @@ urlpatterns = [
         "admin/lanyard/<int:profile_id>/checks/<int:check_id>/",
         AdminLanyardCheckView.as_view(),
         name="admin_lanyard_check",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/checks/<int:check_id>/rerun/",
+        AdminLanyardCheckRerunView.as_view(),
+        name="admin_lanyard_check_rerun",
     ),
     path(
         "admin/lanyard/<int:profile_id>/requests/",
