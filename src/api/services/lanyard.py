@@ -22,6 +22,7 @@ from django.utils import timezone
 
 from src import enums as src_enums
 from src import models as src_models
+from src.domain import lanyard_certificates as certificate_rules
 from src.integrations.services import (
     cobalt,
     google_places,
@@ -57,6 +58,8 @@ DOC_EIN_LETTER = "ein_letter"
 DOC_PHOTO_STOREFRONT = "photo_storefront"
 DOC_PHOTO_BAYS = "photo_bays"
 DOC_PHOTO_INSIDE = "photo_inside"
+# A resale certificate the state itself issues (FL, WA, LA, ME, MS): shared with suppliers as is.
+DOC_STATE_ISSUED = "state_issued_certificate"
 PHOTO_TYPES = [DOC_PHOTO_STOREFRONT, DOC_PHOTO_BAYS, DOC_PHOTO_INSIDE]
 CERTIFICATE_TYPES = [DOC_RESALE_CERTIFICATE, DOC_SALES_TAX_PERMIT]
 # Which certificate: the state's own form or permit, the Multistate Tax Commission one, or the Streamlined one.
@@ -104,6 +107,7 @@ EVENT_LOCATION_CREATED = "location_created"
 EVENT_DOCUMENT_UPLOADED = "document_uploaded"
 EVENT_DOCUMENT_READ = "document_read"
 EVENT_DOCUMENT_CONFIRMED = "document_confirmed"
+EVENT_TAX_DETAILS_SAVED = "tax_details_saved"
 EVENT_SUBMITTED = "submitted"
 
 # Check states (build plan, "Check states").
@@ -473,6 +477,72 @@ def _certificate_locations(locations: list[dict], certificates: list[dict]) -> l
     return entries
 
 
+def _tax_registration(
+    profile: src_models.LanyardProfile, location: src_models.CompanyLocation
+) -> src_models.LanyardTaxRegistration:
+    registration, _ = src_models.LanyardTaxRegistration.objects.get_or_create(
+        profile=profile, location=location, defaults={"state": (location.state or "").upper()}
+    )
+    return registration
+
+
+def _tax_details(profile: src_models.LanyardProfile, locations: list[dict], documents: list) -> dict:
+    """Tax details for resale certificates: each location's permit and our check of it, and per state whether
+    certificates can be made yet (a location there has its permit check Passed or Verified)."""
+    registrations = {row.location_id: row for row in profile.tax_registrations.all()}
+    documents_by_id = {document.id: document for document in documents}
+    rows, states = [], {}
+    for location in locations:
+        registration = registrations.get(location["id"])
+        state = (location["state"] or "").upper()
+        check = location["checks"].get(CHECK_RESALE_PERMIT)
+        state_issued_document = (
+            documents_by_id.get(registration.state_issued_document_id)
+            if registration and registration.state_issued_document_id
+            else None
+        )
+        rows.append(
+            {
+                "location_id": location["id"],
+                "label": location["label"],
+                "state": state or None,
+                "permit_number": registration.permit_number if registration else None,
+                "proof_document_id": registration.proof_document_id if registration else None,
+                "permit_check": check,
+                "state_issues_certificate": certificate_rules.is_state_issued(state),
+                "state_issued_name": certificate_rules.STATE_ISSUED_STATES.get(state),
+                "state_issued_document": (_document_payload(state_issued_document) if state_issued_document else None),
+            }
+        )
+        if not state:
+            continue
+        entry = states.setdefault(
+            state, {"state": state, "location_ids": [], "permit_numbers": [], "validated": False, "checking": False}
+        )
+        entry["location_ids"].append(location["id"])
+        if registration and registration.permit_number and registration.permit_number not in entry["permit_numbers"]:
+            entry["permit_numbers"].append(registration.permit_number)
+        status = (check or {}).get("status")
+        if status in CHECK_OK:
+            entry["validated"] = True
+        elif registration and registration.permit_number:
+            entry["checking"] = True
+    for entry in states.values():
+        entry["checking"] = entry["checking"] and not entry["validated"]
+        # Locations in one state share its permit; more than one number is worth a look.
+        entry["numbers_differ"] = len(entry["permit_numbers"]) > 1
+    primary_type = locations[0]["location_type"] if locations else None
+    return {
+        "business_type": profile.resale_business_type,
+        "items_description": profile.resale_items_description,
+        "business_type_default": certificate_rules.default_business_type(primary_type),
+        "items_description_default": certificate_rules.DEFAULT_ITEMS_DESCRIPTION,
+        "locations": rows,
+        "states": sorted(states.values(), key=lambda entry: entry["state"]),
+        "signers": [member for member in _members(profile.company_id) if member["role"] in ("Owner", "Admin")],
+    }
+
+
 def _parts(business: dict, locations: list[dict], certificate_locations: list[dict]) -> list[dict]:
     """Business, the primary location (address and shop type), its photos, and its certificate."""
     business_missing = [key for key in _BUSINESS_REQUIRED if not business.get(key)]
@@ -561,6 +631,7 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
         # Newest certificate per location, and each location's certificate status (the primary's is required).
         "certificates": certificates,
         "certificate_locations": certificate_locations,
+        "tax_details": _tax_details(profile, locations, documents),
         "ein_letter": _document_payload(ein_letter_row) if ein_letter_row else None,
         "parts": parts,
         "parts_done": sum(1 for part in parts if part["status"] == PART_DONE),
@@ -1142,7 +1213,7 @@ def create_location(company_id: int, user: auth_models.User, data: dict) -> dict
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 _IMAGE_MIMES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/heic": "heic"}
 _PDF_MIMES = {"application/pdf": "pdf"}
-DOCUMENT_TYPES = PHOTO_TYPES + CERTIFICATE_TYPES + [DOC_EIN_LETTER]
+DOCUMENT_TYPES = PHOTO_TYPES + CERTIFICATE_TYPES + [DOC_EIN_LETTER, DOC_STATE_ISSUED]
 
 
 def _sniff_mime(head: bytes) -> str | None:
@@ -1175,7 +1246,7 @@ def upload_document(
     if document_type not in DOCUMENT_TYPES:
         raise LanyardError("Unknown document type", ERROR_INVALID_FIELD, 400, field="type")
     location, state = None, None
-    if document_type in PHOTO_TYPES or document_type in CERTIFICATE_TYPES:
+    if document_type in PHOTO_TYPES or document_type in CERTIFICATE_TYPES or document_type == DOC_STATE_ISSUED:
         if not location_id:
             raise LanyardError("Which location is this for?", ERROR_INVALID_FIELD, 400, field="location_id")
         location = _location_for(company_id, location_id)
@@ -1185,6 +1256,13 @@ def upload_document(
             raise LanyardError("Add this location's address first", ERROR_INVALID_FIELD, 400, field="location_id")
         if form not in CERTIFICATE_FORMS:
             raise LanyardError("Pick which certificate this is", ERROR_INVALID_FIELD, 400, field="form")
+    elif document_type == DOC_STATE_ISSUED:
+        state = (location.state or "").upper()
+        if not certificate_rules.is_state_issued(state):
+            raise LanyardError(
+                "This state doesn't issue its own resale certificate", ERROR_INVALID_FIELD, 400, field="type"
+            )
+        form = None
     else:
         form = None
     if not lanyard_storage.is_configured():
@@ -1223,6 +1301,10 @@ def upload_document(
             uploaded_by=user,
         )
         profile.save(update_fields=["updated_at"])
+        if document_type == DOC_STATE_ISSUED:
+            registration = _tax_registration(profile, location)
+            registration.state_issued_document = document
+            registration.save(update_fields=["state_issued_document", "updated_at"])
         log_event(
             profile,
             user,
@@ -1308,6 +1390,11 @@ def confirm_certificate(company_id: int, user: auth_models.User, document_id: in
         document.status = DOC_CONFIRMED
         document.save()
         if document.location_id:
+            registration = _tax_registration(profile, document.location)
+            registration.state = document.state or registration.state
+            registration.permit_number = document.number
+            registration.proof_document = document
+            registration.save()
             _queue_permit_check(profile, document)
         profile.save(update_fields=["updated_at"])
         log_event(profile, user, EVENT_DOCUMENT_CONFIRMED, document_id=document.id, state=document.state)
@@ -1317,6 +1404,25 @@ def confirm_certificate(company_id: int, user: auth_models.User, document_id: in
         )
     )
     _report_changes(profile, since, user, resent_check_ids=permit_check_ids)
+    return profile_payload(profile, user)
+
+
+def update_tax_details(company_id: int, user: auth_models.User, data: dict) -> dict:
+    """The type of business and what it buys for resale, as written on its certificates (empty means our default)."""
+    require_editor(user, company_id)
+    profile = get_or_create_profile(company_id, user)
+    changed = []
+    with transaction.atomic():
+        for key, field in (
+            ("business_type", "resale_business_type"),
+            ("items_description", "resale_items_description"),
+        ):
+            if key in data and _clean(data[key]) != getattr(profile, field):
+                setattr(profile, field, _clean(data[key]))
+                changed.append(key)
+        if changed:
+            profile.save()
+            log_event(profile, user, EVENT_TAX_DETAILS_SAVED, fields=changed)
     return profile_payload(profile, user)
 
 

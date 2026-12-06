@@ -64,6 +64,13 @@ class SubmitSchema(Schema):
     attest = fields.Boolean(required=True)
 
 
+class UpdateTaxDetailsSchema(Schema):
+    """What every resale certificate says about the shop (empty means our default)."""
+
+    business_type = fields.String(required=False, allow_none=True, validate=validate.Length(max=64))
+    items_description = fields.String(required=False, allow_none=True, validate=validate.Length(max=500))
+
+
 class ReplyRequestSchema(Schema):
     """The shop answers something our reviewer asked."""
 

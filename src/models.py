@@ -685,6 +685,9 @@ class LanyardProfile(django_db_models.Model):
     registration_state = django_db_models.CharField(max_length=8, null=True, blank=True)
     founded_year = django_db_models.PositiveSmallIntegerField(null=True, blank=True)
     ap_email = django_db_models.CharField(max_length=255, null=True, blank=True)
+    # Resale certificates: the type of business and what it buys for resale, as written on every certificate.
+    resale_business_type = django_db_models.CharField(max_length=64, null=True, blank=True)
+    resale_items_description = django_db_models.TextField(null=True, blank=True)
     main_contact = django_db_models.ForeignKey(
         "UserProfile", on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
     )
@@ -734,6 +737,34 @@ class LanyardDocument(django_db_models.Model):
     class Meta:
         db_table = "lanyard_documents"
         indexes = [django_db_models.Index(fields=["profile", "type"], name="lanyard_doc_profile_type")]
+
+
+class LanyardTaxRegistration(django_db_models.Model):
+    """A location's sales tax permit: the number the shop confirmed from its proof (a permit or a resale certificate
+    it gave before), and, in states that issue their own resale certificate (FL, WA, LA, ME, MS), that certificate,
+    shared as is with suppliers. Our check of the permit is the location's resale_permit LanyardCheck; certificates
+    for a state can be made once a location there has it Passed or Verified."""
+
+    profile = django_db_models.ForeignKey(
+        LanyardProfile, on_delete=django_db_models.CASCADE, related_name="tax_registrations"
+    )
+    location = django_db_models.ForeignKey(CompanyLocation, on_delete=django_db_models.CASCADE, related_name="+")
+    state = django_db_models.CharField(max_length=8)
+    permit_number = django_db_models.CharField(max_length=64, null=True, blank=True)
+    proof_document = django_db_models.ForeignKey(
+        LanyardDocument, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    state_issued_document = django_db_models.ForeignKey(
+        LanyardDocument, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    updated_at = django_db_models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "lanyard_tax_registrations"
+        constraints = [
+            django_db_models.UniqueConstraint(fields=["profile", "location"], name="lanyard_tax_registration_location")
+        ]
 
 
 class LanyardCheck(django_db_models.Model):

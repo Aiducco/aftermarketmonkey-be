@@ -94,6 +94,26 @@ class LanyardBusinessView(views.View):
 
 
 @method_decorator(csrf_exempt, name="dispatch")
+class LanyardTaxDetailsView(views.View):
+    """PATCH /api/lanyard/tax-details/ — the type of business and what it buys for resale, for its certificates"""
+
+    def patch(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            data = _validate_body(request, lanyard_schema.UpdateTaxDetailsSchema())
+        except common_exceptions.ValidationSchemaException as e:
+            return _invalid_payload(e)
+        except json.JSONDecodeError:
+            return _json_response({"message": "Invalid JSON body"}, status=400)
+        try:
+            return _json_response({"data": lanyard_service.update_tax_details(company_id, request.user, data)})
+        except lanyard_service.LanyardError as e:
+            return _error_response(e)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
 class LanyardPlacesAutocompleteView(views.View):
     """GET /api/lanyard/places/autocomplete/?q=&session_token= — Business search on Google, called from our server"""
 

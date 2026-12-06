@@ -100,6 +100,7 @@ from src.api.views.lanyard import (
     LanyardProfileView,
     LanyardRequestReplyView,
     LanyardSubmitView,
+    LanyardTaxDetailsView,
 )
 from src.api.views.onboarding import (
     CompanyDetailsView,
@@ -797,6 +798,11 @@ urlpatterns = [
         "lanyard/business/",
         LanyardBusinessView.as_view(),
         name="lanyard_business",
+    ),
+    path(
+        "lanyard/tax-details/",
+        LanyardTaxDetailsView.as_view(),
+        name="lanyard_tax_details",
     ),
     path(
         "lanyard/places/autocomplete/",
