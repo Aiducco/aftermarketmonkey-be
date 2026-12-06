@@ -25,6 +25,15 @@ from src.api.views.admin import (
     AdminSpaceAllowanceView,
     AdminUnpauseIntegrationView,
 )
+from src.api.views.admin_lanyard import (
+    AdminLanyardCaseView,
+    AdminLanyardCheckRerunView,
+    AdminLanyardCheckView,
+    AdminLanyardNotVerifiedView,
+    AdminLanyardQueueView,
+    AdminLanyardRequestCloseView,
+    AdminLanyardRequestsView,
+)
 from src.api.views.apollo import ApolloPhoneWebhookView
 from src.api.views.authentication import ChangePasswordView, LoginView
 from src.api.views.billing import (
@@ -89,6 +98,7 @@ from src.api.views.lanyard import (
     LanyardLocationView,
     LanyardPlacesAutocompleteView,
     LanyardProfileView,
+    LanyardRequestReplyView,
     LanyardSubmitView,
 )
 from src.api.views.onboarding import (
@@ -832,5 +842,45 @@ urlpatterns = [
         "lanyard/submit/",
         LanyardSubmitView.as_view(),
         name="lanyard_submit",
+    ),
+    path(
+        "lanyard/requests/<int:request_id>/reply/",
+        LanyardRequestReplyView.as_view(),
+        name="lanyard_request_reply",
+    ),
+    path(
+        "admin/lanyard/",
+        AdminLanyardQueueView.as_view(),
+        name="admin_lanyard_queue",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/",
+        AdminLanyardCaseView.as_view(),
+        name="admin_lanyard_case",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/checks/<int:check_id>/",
+        AdminLanyardCheckView.as_view(),
+        name="admin_lanyard_check",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/checks/<int:check_id>/rerun/",
+        AdminLanyardCheckRerunView.as_view(),
+        name="admin_lanyard_check_rerun",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/requests/",
+        AdminLanyardRequestsView.as_view(),
+        name="admin_lanyard_requests",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/requests/<int:request_id>/close/",
+        AdminLanyardRequestCloseView.as_view(),
+        name="admin_lanyard_request_close",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/not-verified/",
+        AdminLanyardNotVerifiedView.as_view(),
+        name="admin_lanyard_not_verified",
     ),
 ]

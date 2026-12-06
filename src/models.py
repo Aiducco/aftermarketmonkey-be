@@ -693,6 +693,8 @@ class LanyardProfile(django_db_models.Model):
         auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
     )
     attested_at = django_db_models.DateTimeField(null=True, blank=True)
+    # A Level 2 shop whose checked detail changed keeps Level 2 until then while we look again (14 days).
+    level_hold_until = django_db_models.DateTimeField(null=True, blank=True)
     created_at = django_db_models.DateTimeField(auto_now_add=True)
     updated_at = django_db_models.DateTimeField(auto_now=True)
 
@@ -787,6 +789,32 @@ class LanyardEvent(django_db_models.Model):
     class Meta:
         db_table = "lanyard_events"
         indexes = [django_db_models.Index(fields=["profile", "at"], name="lanyard_event_profile_at")]
+
+
+class LanyardRequest(django_db_models.Model):
+    """Something our reviewer asked the shop for (Ask the shop), tied to one check where there is one. Open until the
+    shop answers it (a reply, or changing what it is about) or a reviewer closes it; while any is open the profile is
+    Needs info."""
+
+    profile = django_db_models.ForeignKey(LanyardProfile, on_delete=django_db_models.CASCADE, related_name="requests")
+    check_item = django_db_models.ForeignKey(
+        LanyardCheck, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="requests"
+    )
+    message = django_db_models.TextField()
+    asked_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    asked_at = django_db_models.DateTimeField(auto_now_add=True)
+    reply = django_db_models.TextField(null=True, blank=True)
+    answered_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    answered_at = django_db_models.DateTimeField(null=True, blank=True)
+    closed_at = django_db_models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "lanyard_requests"
+        indexes = [django_db_models.Index(fields=["profile", "asked_at"], name="lanyard_request_profile_at")]
 
 
 class CompanyFeatureFlags(django_db_models.Model):

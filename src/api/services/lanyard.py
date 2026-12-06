@@ -20,8 +20,10 @@ from django.contrib.auth import models as auth_models
 from django.db import IntegrityError, close_old_connections, transaction
 from django.utils import timezone
 
+from src import enums as src_enums
 from src import models as src_models
 from src.integrations.services import (
+    cobalt,
     google_places,
     lanyard_ai,
     lanyard_storage,
@@ -123,7 +125,18 @@ PROVIDER_STATE_REGISTRY = "state_registry"
 # Checked by a person on submit (from step 2, Cobalt's registry and EIN checks run here first).
 CHECK_BUSINESS_REGISTRATION = "business_registration"
 CHECK_EIN = "ein"
+CHECK_SANCTIONS = "sanctions"
 PROVIDER_MANUAL = "manual"
+
+# Level 2, Verified business: every one of these Passed or Verified. Business checks, plus the main location's checks;
+# other locations never block.
+LEVEL2_BUSINESS_CHECKS = [CHECK_BUSINESS_REGISTRATION, CHECK_EIN, CHECK_SANCTIONS]
+LEVEL2_LOCATION_CHECKS = [CHECK_ADDRESS, CHECK_GOOGLE_LISTING, CHECK_RESALE_PERMIT]
+CHECK_OK = (CHECK_PASSED, CHECK_VERIFIED)
+LEVEL_HOLD_DAYS = 14
+
+EVENT_REQUEST_ANSWERED = "request_answered"
+EVENT_LEVEL = "level_changed"
 
 
 class LanyardError(Exception):
@@ -562,6 +575,12 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
         "submitted_at": _iso(profile.submitted_at) if profile.submitted_at else None,
         "submitted_by_name": (submitted_by.get_full_name() or submitted_by.email) if submitted_by else None,
         "started": profile.events.exclude(action=EVENT_CREATED).exists(),
+        # What our reviewer asked for: open ones first, then the answered ones still waiting for us.
+        "requests": [
+            _request_payload(request)
+            for request in profile.requests.filter(closed_at__isnull=True).select_related("check_item")
+        ],
+        "level2_missing": level2_missing(profile, checks),
     }
 
 
@@ -665,7 +684,7 @@ def update_business(company_id: int, user: auth_models.User, data: dict) -> dict
         if profile.submitted_at and {"legal_name", "entity_type", "registration_state", "ein"} & set(changed):
             _queue_business_checks(profile)
         log_event(profile, user, EVENT_BUSINESS_SAVED, fields=changed)
-    _report_changes(profile, since)
+    _report_changes(profile, since, user)
     return profile_payload(profile, user)
 
 
@@ -739,13 +758,42 @@ def _write_check(
     return check
 
 
-def _report_changes(profile: src_models.LanyardProfile, since: datetime.datetime) -> None:
-    """After an edit to a submitted Lanyard: one staff notice listing the checks it sent back (none if nothing did)."""
+def _report_changes(
+    profile: src_models.LanyardProfile,
+    since: datetime.datetime,
+    user: auth_models.User,
+    resent_check_ids: list[int] | None = None,
+) -> None:
+    """After an edit to a submitted Lanyard: one staff notice listing the checks it sent back (none if nothing did).
+    Open requests about a changed check, or about one the shop re-sent (`resent_check_ids`, e.g. a clearer copy of
+    the same certificate), count as answered; then the level and status follow the checks again."""
     if profile.status == src_models.LanyardProfile.STATUS_DRAFT or profile.submitted_at is None:
         return
     check_ids = list(profile.checks.filter(changed_at__gte=since).values_list("id", flat=True))
+    answered = _answer_requests_by_change(profile, user, check_ids + list(resent_check_ids or []))
+    if not check_ids and not answered:
+        return
+    compute_level(profile, user)
     if check_ids:
         transaction.on_commit(lambda: _notify_change_in_background(profile.id, check_ids))
+    elif answered:
+        transaction.on_commit(lambda: _notify_change_in_background(profile.id, list(resent_check_ids or [])))
+
+
+def _answer_requests_by_change(profile: src_models.LanyardProfile, user: auth_models.User, check_ids: list[int]) -> int:
+    """Open requests about these checks are answered by the change itself."""
+    if not check_ids:
+        return 0
+    now = timezone.now()
+    requests = list(
+        profile.requests.filter(check_item_id__in=check_ids, answered_at__isnull=True, closed_at__isnull=True)
+    )
+    for request in requests:
+        request.answered_at = now
+        request.answered_by = user
+        request.save(update_fields=["answered_at", "answered_by"])
+        log_event(profile, user, EVENT_REQUEST_ANSWERED, request_id=request.id, by_change=True)
+    return len(requests)
 
 
 def _run_listing_check(
@@ -863,7 +911,7 @@ def set_listing(
         log_event(
             profile, user, EVENT_LISTING_LINKED, location_id=location.id, place_id=place["place_id"], filled=filled
         )
-    _report_changes(profile, since)
+    _report_changes(profile, since, user)
     return profile_payload(profile, user)
 
 
@@ -892,7 +940,7 @@ def clear_listing(company_id: int, user: auth_models.User, location_id: int) -> 
                 },
             )
         log_event(profile, user, EVENT_LISTING_UNLINKED, location_id=location.id, place_id=old_place_id)
-    _report_changes(profile, since)
+    _report_changes(profile, since, user)
     return profile_payload(profile, user)
 
 
@@ -1033,7 +1081,7 @@ def update_location(company_id: int, user: auth_models.User, location_id: int, d
         has_check = profile.checks.filter(location=location, check_key=CHECK_ADDRESS).exists()
         if address_changed or not has_check:
             _run_location_checks(profile, location)
-    _report_changes(profile, since)
+    _report_changes(profile, since, user)
     return profile_payload(profile, user)
 
 
@@ -1084,7 +1132,7 @@ def create_location(company_id: int, user: auth_models.User, data: dict) -> dict
             filled=filled,
         )
         _run_location_checks(profile, location)
-    _report_changes(profile, since)
+    _report_changes(profile, since, user)
     return profile_payload(profile, user)
 
 
@@ -1263,7 +1311,12 @@ def confirm_certificate(company_id: int, user: auth_models.User, document_id: in
             _queue_permit_check(profile, document)
         profile.save(update_fields=["updated_at"])
         log_event(profile, user, EVENT_DOCUMENT_CONFIRMED, document_id=document.id, state=document.state)
-    _report_changes(profile, since)
+    permit_check_ids = list(
+        profile.checks.filter(location_id=document.location_id, check_key=CHECK_RESALE_PERMIT).values_list(
+            "id", flat=True
+        )
+    )
+    _report_changes(profile, since, user, resent_check_ids=permit_check_ids)
     return profile_payload(profile, user)
 
 
@@ -1298,6 +1351,7 @@ def _queue_check(
             "checked_by": None,
             "checked_at": None,
             "note_to_shop": None,
+            "note_internal": None,
         },
     )
     log_event(profile, None, EVENT_CHECK, check_key=check_key, location_id=location_id, status=CHECK_PENDING)
@@ -1356,7 +1410,8 @@ def _run_submit_checks(profile: src_models.LanyardProfile, payload: dict) -> Non
 
 
 def _queue_business_checks(profile: src_models.LanyardProfile) -> None:
-    """The legal entity's registration with its state and the EIN: a person checks both (from step 2, Cobalt first).
+    """The legal entity's registration with its state, the EIN and the sanctions lists: a person checks them (Cobalt
+    first once it is set up).
     Run on submit, and again when the shop changes these details later."""
     company = profile.company
     _queue_check(
@@ -1380,6 +1435,152 @@ def _queue_business_checks(profile: src_models.LanyardProfile) -> None:
         ("ein_last4", "legal_name"),
         PROVIDER_MANUAL,
     )
+    _queue_check(
+        profile,
+        None,
+        CHECK_SANCTIONS,
+        {"legal_name": profile.legal_name, "trade_name": company.name},
+        ("legal_name", "trade_name"),
+        PROVIDER_MANUAL,
+    )
+    if cobalt.is_configured():
+        profile_id = profile.id
+        transaction.on_commit(lambda: _run_cobalt_in_background(profile_id))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Cobalt: registry, EIN and sanctions
+
+PROVIDER_COBALT = "cobalt"
+COBALT_CHECKS = (CHECK_BUSINESS_REGISTRATION, CHECK_EIN, CHECK_SANCTIONS)
+COBALT_BACKGROUND_WAIT_SECONDS = 300  # a slow state's search; the case page can collect it later by its retry id
+
+
+def _run_cobalt_in_background(profile_id: int) -> None:
+    def _run() -> None:
+        close_old_connections()
+        try:
+            run_cobalt_checks(profile_id, wait_seconds=COBALT_BACKGROUND_WAIT_SECONDS)
+        except Exception:
+            logger.exception("Lanyard Cobalt checks crashed for profile %s", profile_id)
+        finally:
+            close_old_connections()
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def run_cobalt_checks(
+    profile_id: int,
+    keys: tuple[str, ...] = COBALT_CHECKS,
+    actor: auth_models.User | None = None,
+    wait_seconds: int = 0,
+) -> None:
+    """Runs the pending business checks through Cobalt and writes each answer. A match Passes; anything else goes to
+    Needs review with what Cobalt found (never Failed: a person decides). A call that errors, or a search or IRS check
+    still running, leaves the check pending with its retry id, so running it again costs nothing extra."""
+    if not cobalt.is_configured():
+        return
+    profile = src_models.LanyardProfile.objects.select_related("company").get(id=profile_id)
+    checks = profile.checks.filter(location__isnull=True, check_key__in=keys, status=CHECK_PENDING)
+    for check in checks:
+        try:
+            if check.check_key == CHECK_BUSINESS_REGISTRATION:
+                status, evidence = _cobalt_registration(profile, check, wait_seconds)
+            elif check.check_key == CHECK_EIN:
+                status, evidence = _cobalt_ein(profile, check)
+            else:
+                status, evidence = _cobalt_sanctions(profile, check)
+        except cobalt.CobaltError as e:
+            status, evidence = CHECK_PENDING, {"error": str(e)}
+        _write_cobalt_result(profile, check, status, evidence, actor)
+    profile.refresh_from_db()
+    compute_level(profile, actor)
+
+
+def _cobalt_registration(
+    profile: src_models.LanyardProfile, check: src_models.LanyardCheck, wait_seconds: int
+) -> tuple[str, dict]:
+    value = check.value_checked or {}
+    legal_name = value.get("legal_name") or profile.legal_name or ""
+    state = value.get("registration_state") or profile.registration_state or ""
+    retry_id = (check.evidence or {}).get("retry_id")
+    facts = cobalt.registration(legal_name, state, retry_id=retry_id, wait_seconds=wait_seconds)
+    if facts["state"] == cobalt.SEARCH_WAITING:
+        return CHECK_PENDING, {"waiting": True, "retry_id": facts.get("retry_id")}
+    if facts["state"] == cobalt.SEARCH_FAILED:
+        return CHECK_PENDING, {"error": facts.get("message") or "The state search failed"}
+    record = facts.get("record") or {}
+    found_status = (record.get("status") or "").lower()
+    is_active = found_status == "active"
+    name_ok = bool(record) and bool(_name_key(legal_name)) and _name_key(record.get("name")) == _name_key(legal_name)
+    state_ok = bool(record) and (record.get("state") or "").upper() == state.upper()
+    notes = []
+    if not facts.get("found"):
+        notes.append("Not found in the state's registry under this name.")
+    else:
+        if not is_active:
+            notes.append("The registry shows it as {}.".format(record.get("status") or "not active"))
+        if not name_ok:
+            notes.append("The registry name is different from the legal name.")
+        if not state_ok:
+            notes.append("The registry state is different.")
+    evidence = {
+        **facts,
+        "active": is_active if record else None,
+        "name_matches": name_ok if record else None,
+        "state_matches": state_ok if record else None,
+        "notes": notes,
+    }
+    evidence.pop("state", None)
+    status = CHECK_PASSED if (facts.get("found") and is_active and name_ok and state_ok) else CHECK_NEEDS_REVIEW
+    return status, evidence
+
+
+def _cobalt_ein(profile: src_models.LanyardProfile, check: src_models.LanyardCheck) -> tuple[str, dict]:
+    ein = _decrypt_ein(profile)
+    if not ein:
+        return CHECK_PENDING, {"error": "No EIN stored to check"}
+    legal_name = (check.value_checked or {}).get("legal_name") or profile.legal_name or ""
+    retry_id = (check.evidence or {}).get("retry_id")
+    facts = cobalt.tin(ein, legal_name, retry_id=retry_id)
+    if facts["result"] == cobalt.TIN_PENDING:
+        return CHECK_PENDING, {"waiting": True, **facts}
+    status = CHECK_PASSED if facts["result"] == cobalt.TIN_MATCHED else CHECK_NEEDS_REVIEW
+    return status, facts
+
+
+def _cobalt_sanctions(profile: src_models.LanyardProfile, check: src_models.LanyardCheck) -> tuple[str, dict]:
+    value = check.value_checked or {}
+    names: list[str] = []
+    for name in (value.get("legal_name") or profile.legal_name, value.get("trade_name") or profile.company.name):
+        if name and _name_key(name) not in {_name_key(n) for n in names}:
+            names.append(name)
+    facts = cobalt.sanctions(names)
+    return (CHECK_NEEDS_REVIEW if facts["hits"] else CHECK_PASSED), facts
+
+
+def _write_cobalt_result(
+    profile: src_models.LanyardProfile,
+    check: src_models.LanyardCheck,
+    status: str,
+    evidence: dict,
+    actor: auth_models.User | None,
+) -> None:
+    """Writes the answer unless the check moved on meanwhile (the shop changed the detail, or a person settled it)."""
+    with transaction.atomic():
+        current = src_models.LanyardCheck.objects.select_for_update().filter(id=check.id).first()
+        if current is None or current.status != CHECK_PENDING or current.value_checked != check.value_checked:
+            return
+        current.status = status
+        current.provider = PROVIDER_COBALT
+        current.evidence = evidence
+        current.checked_at = timezone.now()
+        fields = ["status", "provider", "evidence", "checked_at"]
+        if status == CHECK_PASSED:  # nothing left for a person to look at again
+            current.changed_at = None
+            fields.append("changed_at")
+        current.save(update_fields=fields)
+        log_event(profile, actor, EVENT_CHECK, check_key=check.check_key, status=status, provider=PROVIDER_COBALT)
 
 
 def submit_profile(company_id: int, user: auth_models.User, data: dict) -> dict:
@@ -1468,5 +1669,202 @@ def _notify_change(profile_id: int, check_ids: list[int]) -> None:
         notifications.send_staff_notice("Lanyard changed during review: {}".format(company.name), lines)
     except Exception:
         logger.exception("Lanyard change notice failed for profile %s", profile_id)
+    finally:
+        close_old_connections()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Review: levels, status and what we asked the shop for (build step 2)
+
+CHECK_LABELS = {
+    CHECK_BUSINESS_REGISTRATION: "Registration active in its state",
+    CHECK_EIN: "EIN matches the legal name",
+    CHECK_SANCTIONS: "Not on sanctions lists",
+    CHECK_ADDRESS: "Commercial address, not a mailbox store",
+    CHECK_GOOGLE_LISTING: "Google listing at that address, open",
+    CHECK_RESALE_PERMIT: "Valid resale certificate or permit",
+}
+
+
+def _request_payload(request: src_models.LanyardRequest) -> dict:
+    check = request.check_item
+    if request.closed_at:
+        state = "closed"
+    elif request.answered_at:
+        state = "answered"
+    else:
+        state = "open"
+    return {
+        "id": request.id,
+        "state": state,
+        "message": request.message,
+        "check_key": check.check_key if check else None,
+        "location_id": check.location_id if check else None,
+        "asked_at": _iso(request.asked_at),
+        "reply": request.reply,
+        "answered_at": _iso(request.answered_at) if request.answered_at else None,
+    }
+
+
+def level2_missing(profile: src_models.LanyardProfile, checks: list | None = None) -> list[dict]:
+    """The Level 2 checks not yet Passed or Verified: [{check_key, location_id, status}] (status None: not written)."""
+    if checks is None:
+        checks = list(profile.checks.all())
+    primary = primary_location(profile.company_id)
+    by_key = {(check.location_id, check.check_key): check for check in checks}
+    wanted = [(None, key) for key in LEVEL2_BUSINESS_CHECKS]
+    wanted += [(primary.id if primary else None, key) for key in LEVEL2_LOCATION_CHECKS]
+    missing = []
+    for location_id, key in wanted:
+        check = by_key.get((location_id, key)) if (location_id or key in LEVEL2_BUSINESS_CHECKS) else None
+        if check is None or check.status not in CHECK_OK:
+            missing.append({"check_key": key, "location_id": location_id, "status": check.status if check else None})
+    return missing
+
+
+def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | None) -> tuple[str, int]:
+    """Sets the level and status from the checks and open requests (a reviewer never sets a level by hand):
+    - Level 1 once submitted; Level 2 when every Level 2 check is Passed or Verified.
+    - A Level 2 shop whose check is back in review (a changed detail) keeps Level 2 for 14 days; a Failed Level 2
+      check, or the 14 days running out, drops it to Level 1.
+    - Needs info while any request is open; Verified at Level 2; else In review. Not verified (set by a reviewer)
+      stays until the shop reaches Level 2.
+    Returns the (old status, old level); the caller tells the shop about a change."""
+    Profile = src_models.LanyardProfile
+    old = (profile.status, profile.level)
+    if profile.status == Profile.STATUS_DRAFT or profile.submitted_at is None:
+        return old
+    now = timezone.now()
+    checks = list(profile.checks.all())
+    missing = level2_missing(profile, checks)
+    failed = any(item["status"] == CHECK_FAILED for item in missing)
+    open_requests = profile.requests.filter(answered_at__isnull=True, closed_at__isnull=True).exists()
+
+    if not missing:
+        level, hold = 2, None
+    elif profile.level >= 2 and not failed and (profile.level_hold_until is None or profile.level_hold_until > now):
+        level, hold = 2, profile.level_hold_until or now + datetime.timedelta(days=LEVEL_HOLD_DAYS)
+    else:
+        level, hold = 1, None
+
+    if open_requests:
+        status = Profile.STATUS_NEEDS_INFO
+    elif level == 2:
+        status = Profile.STATUS_VERIFIED
+    elif profile.status == Profile.STATUS_NOT_VERIFIED:
+        status = Profile.STATUS_NOT_VERIFIED
+    else:
+        status = Profile.STATUS_IN_REVIEW
+
+    if (status, level, hold) != (profile.status, profile.level, profile.level_hold_until):
+        profile.status, profile.level, profile.level_hold_until = status, level, hold
+        profile.save(update_fields=["status", "level", "level_hold_until", "updated_at"])
+        if old != (status, level):
+            log_event(
+                profile,
+                actor,
+                EVENT_LEVEL,
+                status_from=old[0],
+                status_to=status,
+                level_from=old[1],
+                level_to=level,
+                hold_until=hold,
+            )
+            if status == Profile.STATUS_VERIFIED and old[0] != Profile.STATUS_VERIFIED:
+                profile_id = profile.id
+                transaction.on_commit(lambda: _email_shop_in_background(profile_id, SHOP_EMAIL_VERIFIED, {}))
+    return old
+
+
+def reply_request(company_id: int, user: auth_models.User, request_id: int, data: dict) -> dict:
+    """Owner or Admin answers something our reviewer asked; with none left open the profile is back In review."""
+    require_editor(user, company_id)
+    with transaction.atomic():
+        request = (
+            src_models.LanyardRequest.objects.select_for_update()
+            .filter(id=request_id, profile__company_id=company_id, closed_at__isnull=True)
+            .first()
+        )
+        if request is None:
+            raise LanyardError("That request is no longer open", ERROR_NOT_FOUND, 404)
+        profile = request.profile
+        request.reply = data["reply"].strip()
+        request.answered_at = timezone.now()
+        request.answered_by = user
+        request.save(update_fields=["reply", "answered_at", "answered_by"])
+        log_event(profile, user, EVENT_REQUEST_ANSWERED, request_id=request.id)
+        compute_level(profile, user)
+        profile_id, request_pk = profile.id, request.id
+        transaction.on_commit(lambda: _notify_reply_in_background(profile_id, request_pk))
+    return profile_payload(profile, user)
+
+
+def _notify_reply_in_background(profile_id: int, request_id: int) -> None:
+    threading.Thread(target=_notify_reply, args=(profile_id, request_id), daemon=True).start()
+
+
+def _notify_reply(profile_id: int, request_id: int) -> None:
+    try:
+        request = src_models.LanyardRequest.objects.select_related("profile__company").get(id=request_id)
+        company = request.profile.company
+        notifications.send_staff_notice(
+            "Lanyard reply: {}".format(company.name),
+            [
+                "{} (company {}) answered a request on its Lanyard (profile {}).".format(
+                    company.name, company.id, profile_id
+                ),
+                "We asked: {}".format(request.message),
+                "They replied: {}".format(request.reply or "-"),
+            ],
+        )
+    except Exception:
+        logger.exception("Lanyard reply notice failed for profile %s", profile_id)
+    finally:
+        close_old_connections()
+
+
+SHOP_EMAIL_VERIFIED = "verified"
+SHOP_EMAIL_NEEDS_INFO = "needs_info"
+SHOP_EMAIL_CHECK_FAILED = "check_failed"
+
+
+def _email_shop_in_background(profile_id: int, kind: str, context: dict) -> None:
+    threading.Thread(target=_email_shop, args=(profile_id, kind, context), daemon=True).start()
+
+
+def _email_shop(profile_id: int, kind: str, context: dict) -> None:
+    """Tells the shop's Owners and Admins: we need something, a check failed (with the reason), or it is verified."""
+    try:
+        profile = src_models.LanyardProfile.objects.select_related("company").get(id=profile_id)
+        company = profile.company
+        url = "{}/settings/lanyard".format(settings.FRONTEND_BASE_URL.rstrip("/"))
+        if kind == SHOP_EMAIL_VERIFIED:
+            subject = "{} is verified on AftermarketScout".format(company.name)
+            lines = [
+                "We checked your Lanyard and {} is now a Verified business (Level 2).".format(company.name),
+                "Brands that sell direct can see your level when you apply to them.",
+            ]
+            button = "Open your Lanyard"
+        elif kind == SHOP_EMAIL_NEEDS_INFO:
+            subject = "We need something for your Lanyard"
+            lines = ["We're checking the Lanyard for {} and need one thing from you:".format(company.name)]
+            lines += ['"{}"'.format(context.get("message", ""))]
+            lines += ["Reply or update it in Settings, Lanyard. We'll pick it up from there."]
+            button = "Answer in Lanyard"
+        else:
+            subject = "A check on your Lanyard didn't pass"
+            lines = [
+                "{}: {}".format(CHECK_LABELS.get(context.get("check_key"), "A check"), context.get("reason", "")),
+                "Fix it in Settings, Lanyard. If you think we got it wrong, tell us at support@aftermarketscout.com.",
+            ]
+            button = "Open your Lanyard"
+        notifications.send_company_users_email(
+            company,
+            src_enums.NotificationEmailType.LANYARD_SHOP_UPDATE,
+            {"subject": subject, "lines": lines, "button": button, "app_url": url},
+            admins_only=True,
+        )
+    except Exception:
+        logger.exception("Lanyard shop email (%s) failed for profile %s", kind, profile_id)
     finally:
         close_old_connections()

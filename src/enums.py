@@ -240,6 +240,8 @@ class NotificationEmailType(enum.Enum):
     DIRECT_BRAND_DECLINED = 9
     DIRECT_BRAND_REVOKED = 10
     DIRECT_BRAND_STAFF_NOTICE = 11
+    # Lanyard review results to the shop (src.api.services.lanyard).
+    LANYARD_SHOP_UPDATE = 12
 
 
 class NotificationEmailStatus(enum.Enum):
