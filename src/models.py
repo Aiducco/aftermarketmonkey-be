@@ -119,6 +119,11 @@ class Company(django_db_models.Model):
         db_index=True,
     )
 
+    # Shared with Lanyard (src.api.services.lanyard): General Info and the Lanyard Business section edit the same fields.
+    # The trade name is `name`.
+    phone = django_db_models.CharField(max_length=32, null=True, blank=True)
+    website = django_db_models.CharField(max_length=255, null=True, blank=True)
+
     created_at = django_db_models.DateTimeField(auto_now_add=True)
     updated_at = django_db_models.DateTimeField(auto_now=True)
 
@@ -178,6 +183,15 @@ class CompanyLocation(django_db_models.Model):
     phone = django_db_models.CharField(max_length=32, null=True, blank=True)
 
     is_primary = django_db_models.BooleanField(default=False)
+
+    # Lanyard (src.api.services.lanyard): the Google listing at this address, what kind of shop it is, and the stored
+    # address check (Smarty RDI and CMRA), kept so a lookup is paid for once per address value.
+    google_place_id = django_db_models.CharField(max_length=255, null=True, blank=True)
+    location_type = django_db_models.CharField(max_length=32, null=True, blank=True)
+    address_type = django_db_models.CharField(max_length=16, null=True, blank=True)  # commercial, residential, unknown
+    is_mailbox = django_db_models.BooleanField(null=True, blank=True)
+    address_checked_at = django_db_models.DateTimeField(null=True, blank=True)
+    address_check = django_db_models.JSONField(null=True, blank=True)
 
     # Every address belongs to a space (see Space). save() fills the company's main space when the
     # caller sets none, so the address book's creation path stays untouched.
@@ -635,6 +649,126 @@ class IntegrationRequest(django_db_models.Model):
         db_table = "integration_requests"
         unique_together = ["company", "provider"]
         indexes = [django_db_models.Index(fields=["provider", "status"], name="integration_req_prov_status")]
+
+
+class LanyardProfile(django_db_models.Model):
+    """A shop's Lanyard: its verified business profile (one per company). Trade name, phone and website live on
+    Company and addresses on CompanyLocation; this row holds only what is new. The level is always computed from
+    the checks (LanyardCheck), never set by hand."""
+
+    STATUS_DRAFT = "draft"
+    STATUS_IN_REVIEW = "in_review"
+    STATUS_NEEDS_INFO = "needs_info"
+    STATUS_VERIFIED = "verified"
+    STATUS_NOT_VERIFIED = "not_verified"
+    STATUS_CHOICES = [
+        (STATUS_DRAFT, "Draft"),
+        (STATUS_IN_REVIEW, "In review"),
+        (STATUS_NEEDS_INFO, "Needs info"),
+        (STATUS_VERIFIED, "Verified"),
+        (STATUS_NOT_VERIFIED, "Not verified"),
+    ]
+
+    company = django_db_models.OneToOneField(
+        Company, on_delete=django_db_models.CASCADE, related_name="lanyard_profile"
+    )
+    status = django_db_models.CharField(max_length=16, choices=STATUS_CHOICES, default=STATUS_DRAFT)
+    level = django_db_models.PositiveSmallIntegerField(default=0)
+    legal_name = django_db_models.CharField(max_length=255, null=True, blank=True)
+    entity_type = django_db_models.CharField(max_length=32, null=True, blank=True)
+    # Fernet token (LANYARD_FERNET_KEY); only ein_last4 ever leaves the server.
+    ein_encrypted = django_db_models.TextField(null=True, blank=True)
+    ein_last4 = django_db_models.CharField(max_length=4, null=True, blank=True)
+    registration_state = django_db_models.CharField(max_length=8, null=True, blank=True)
+    founded_year = django_db_models.PositiveSmallIntegerField(null=True, blank=True)
+    ap_email = django_db_models.CharField(max_length=255, null=True, blank=True)
+    main_contact = django_db_models.ForeignKey(
+        "UserProfile", on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    google_place_id = django_db_models.CharField(max_length=255, null=True, blank=True)
+    # The listing as Google returned it when picked (name, address, open status, rating, website, phone).
+    google_place = django_db_models.JSONField(null=True, blank=True)
+    submitted_at = django_db_models.DateTimeField(null=True, blank=True)
+    submitted_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    attested_at = django_db_models.DateTimeField(null=True, blank=True)
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    updated_at = django_db_models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "lanyard_profiles"
+
+
+class LanyardDocument(django_db_models.Model):
+    """A file on a Lanyard: a certificate, permit, IRS letter or shop photo. The file itself is private storage
+    (lanyard_storage) under file_key; `extracted` holds the fields the AI read, each with a confidence."""
+
+    profile = django_db_models.ForeignKey(LanyardProfile, on_delete=django_db_models.CASCADE, related_name="documents")
+    location = django_db_models.ForeignKey(
+        CompanyLocation, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    type = django_db_models.CharField(max_length=32)
+    state = django_db_models.CharField(max_length=8, null=True, blank=True)
+    number = django_db_models.CharField(max_length=64, null=True, blank=True)
+    issued_on = django_db_models.DateField(null=True, blank=True)
+    expires_on = django_db_models.DateField(null=True, blank=True)
+    file_key = django_db_models.CharField(max_length=512)
+    file_name = django_db_models.CharField(max_length=255, null=True, blank=True)
+    mime = django_db_models.CharField(max_length=128, null=True, blank=True)
+    size = django_db_models.PositiveIntegerField(null=True, blank=True)
+    sha256 = django_db_models.CharField(max_length=64, null=True, blank=True)
+    extracted = django_db_models.JSONField(null=True, blank=True)
+    status = django_db_models.CharField(max_length=16, default="uploaded")
+    uploaded_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    updated_at = django_db_models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "lanyard_documents"
+        indexes = [django_db_models.Index(fields=["profile", "type"], name="lanyard_doc_profile_type")]
+
+
+class LanyardCheck(django_db_models.Model):
+    """One check on a Lanyard (e.g. address_commercial, google_listing). Keeps the value it checked, so a change to
+    that value sends the check back to pending."""
+
+    profile = django_db_models.ForeignKey(LanyardProfile, on_delete=django_db_models.CASCADE, related_name="checks")
+    check_key = django_db_models.CharField(max_length=48)
+    level = django_db_models.PositiveSmallIntegerField()
+    status = django_db_models.CharField(max_length=16, default="pending")
+    value_checked = django_db_models.JSONField(null=True, blank=True)
+    evidence = django_db_models.JSONField(null=True, blank=True)
+    provider = django_db_models.CharField(max_length=32, null=True, blank=True)
+    checked_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    checked_at = django_db_models.DateTimeField(null=True, blank=True)
+    expires_at = django_db_models.DateTimeField(null=True, blank=True)
+    note_to_shop = django_db_models.TextField(null=True, blank=True)
+    note_internal = django_db_models.TextField(null=True, blank=True)
+
+    class Meta:
+        db_table = "lanyard_checks"
+        unique_together = ["profile", "check_key"]
+
+
+class LanyardEvent(django_db_models.Model):
+    """The Lanyard event log: every save, upload, submit and check change."""
+
+    profile = django_db_models.ForeignKey(LanyardProfile, on_delete=django_db_models.CASCADE, related_name="events")
+    actor = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    action = django_db_models.CharField(max_length=48)
+    details = django_db_models.JSONField(default=dict, blank=True, encoder=DjangoJSONEncoder)
+    at = django_db_models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "lanyard_events"
+        indexes = [django_db_models.Index(fields=["profile", "at"], name="lanyard_event_profile_at")]
 
 
 class CompanyFeatureFlags(django_db_models.Model):

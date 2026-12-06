@@ -78,6 +78,7 @@ from src.api.views.integrations import (
     ProviderConnectView,
     ProvidersCatalogView,
 )
+from src.api.views.lanyard import LanyardProfileView
 from src.api.views.onboarding import (
     CompanyDetailsView,
     DistributorCredentialsInfoView,
@@ -764,5 +765,10 @@ urlpatterns = [
         "inbound-email/resend/",
         ResendInboundWebhookView.as_view(),
         name="inbound_email_resend",
+    ),
+    path(
+        "lanyard/",
+        LanyardProfileView.as_view(),
+        name="lanyard_profile",
     ),
 ]
