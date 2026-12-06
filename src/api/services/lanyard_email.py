@@ -177,6 +177,8 @@ def disconnect(company_id: int, user: auth_models.User, delete_history: bool) ->
         if delete_history:
             deleted, _ = src_models.LanyardTradeEvent.objects.filter(profile=profile).delete()
         lanyard.log_event(profile, user, EVENT_EMAIL_DISCONNECTED, deleted=deleted)
+    if deleted:
+        lanyard.refresh_trade_for_company(company_id, user)
     if token:
         gmail.revoke(token)
     return email_payload(company_id)
@@ -289,6 +291,7 @@ def exclude_sender(company_id: int, user: auth_models.User, sender: str) -> dict
         field = "sender" if "@" in value else "sender_domain"
         events.filter(**{field: value}).update(excluded=True)
         lanyard.log_event(profile, user, EVENT_SENDER_EXCLUDED, sender=value)
+    lanyard.refresh_trade_for_company(company_id, user)
     return senders(company_id)
 
 
@@ -305,6 +308,7 @@ def include_sender(company_id: int, user: auth_models.User, sender: str) -> dict
             if not _is_excluded(event.sender, event.sender_domain, still):
                 event.excluded = False
                 event.save(update_fields=["excluded"])
+    lanyard.refresh_trade_for_company(company_id, user)
     return senders(company_id)
 
 
@@ -381,6 +385,7 @@ def sync(connection: Connection, limit: int = MAX_MESSAGES_PER_SYNC) -> dict:
         last_sync_at=now,
         messages_read=connection.messages_read + counts["read"] + counts["orders"],
     )
+    lanyard.refresh_trade_for_company(connection.company_id)
     return counts
 
 

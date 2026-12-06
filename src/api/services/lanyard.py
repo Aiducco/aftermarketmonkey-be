@@ -22,6 +22,7 @@ from django.utils import timezone
 
 from src import enums as src_enums
 from src import models as src_models
+from src.api.services import lanyard_trade
 from src.domain import lanyard_certificates as certificate_rules
 from src.domain import lanyard_lookups
 from src.integrations.services import (
@@ -139,6 +140,12 @@ LEVEL2_BUSINESS_CHECKS = [CHECK_BUSINESS_REGISTRATION, CHECK_EIN, CHECK_SANCTION
 LEVEL2_LOCATION_CHECKS = [CHECK_ADDRESS, CHECK_GOOGLE_LISTING, CHECK_RESALE_PERMIT]
 CHECK_OK = (CHECK_PASSED, CHECK_VERIFIED)
 LEVEL_HOLD_DAYS = 14
+
+# Level 3, Verified trade: Level 2 plus the trade check, written by refresh_trade from lanyard_trade.level3_proof.
+# Passed while a proof holds and there is an order in the last 60 days; Expired when the proof is there but the last
+# order is older; Not provided when there is no proof yet. Never set by a person.
+CHECK_TRADE = "trade"
+PROVIDER_AUTO = "auto"
 
 EVENT_REQUEST_ANSWERED = "request_answered"
 EVENT_LEVEL = "level_changed"
@@ -655,8 +662,9 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
         "checks": {
             check.check_key: _check_payload(check, profile.submitted_at)
             for check in checks
-            if check.location_id is None
+            if check.location_id is None and check.check_key != CHECK_TRADE
         },
+        "trade": _trade_payload(profile, checks),
         "updated_at": _iso(profile.updated_at),
         "submitted_at": _iso(profile.submitted_at) if profile.submitted_at else None,
         "submitted_by_name": (submitted_by.get_full_name() or submitted_by.email) if submitted_by else None,
@@ -670,8 +678,25 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
     }
 
 
+def _trade_payload(profile: src_models.LanyardProfile, checks: list) -> dict:
+    """Level 3 for the Overview: the trade check (refresh_trade keeps it current) and whether the mailbox needs a
+    reconnect. proof is lanyard_trade.level3_proof as of checked_at."""
+    check = trade_check(profile, checks)
+    connection = src_models.LanyardEmailConnection.objects.filter(company_id=profile.company_id).first()
+    return {
+        "status": check.status if check else None,
+        "checked_at": _iso(check.checked_at) if check and check.checked_at else None,
+        "proof": check.evidence if check else None,
+        "current_days": lanyard_trade.CURRENT_DAYS,
+        "email_status": connection.status if connection else None,
+    }
+
+
 def get_profile(company_id: int, user: auth_models.User) -> dict:
     profile = get_or_create_profile(company_id, user)
+    if profile.submitted_at is not None and trade_check(profile) is None:
+        # First look after step 4 shipped: work out the trade check now rather than wait for the daily run.
+        refresh_trade(profile, None)
     return profile_payload(profile, user)
 
 
@@ -1818,6 +1843,7 @@ CHECK_LABELS = {
     CHECK_ADDRESS: "Commercial address, not a mailbox store",
     CHECK_GOOGLE_LISTING: "Google listing at that address, open",
     CHECK_RESALE_PERMIT: "Valid resale certificate or permit",
+    CHECK_TRADE: "Buys parts regularly",
 }
 
 
@@ -1857,9 +1883,58 @@ def level2_missing(profile: src_models.LanyardProfile, checks: list | None = Non
     return missing
 
 
+def trade_check(profile: src_models.LanyardProfile, checks: list | None = None) -> src_models.LanyardCheck | None:
+    if checks is None:
+        return profile.checks.filter(location__isnull=True, check_key=CHECK_TRADE).first()
+    return next((c for c in checks if c.location_id is None and c.check_key == CHECK_TRADE), None)
+
+
+def refresh_trade(profile: src_models.LanyardProfile, actor: auth_models.User | None = None) -> dict:
+    """Re-reads the trade proof (lanyard_trade.level3_proof), writes the trade check and recomputes the level. Run
+    daily (refresh_lanyard_levels), after an email sync, an excluded sender, and a direct brand's approval. Returns the
+    proof."""
+    proof = lanyard_trade.level3_proof(profile.company_id)
+    if proof["proof"] and proof["current"]:
+        status = CHECK_PASSED
+    elif proof["proof"]:
+        status = CHECK_EXPIRED
+    else:
+        status = CHECK_NOT_PROVIDED
+    existing = trade_check(profile)
+    now = timezone.now()
+    defaults = {
+        "level": 3,
+        "status": status,
+        "provider": PROVIDER_AUTO,
+        "value_checked": {"proof": proof["proof"]},
+        "evidence": proof,
+        # When the state last changed; unchanged days keep the date the shop first earned (or lost) it.
+        "checked_at": existing.checked_at if existing and existing.status == status and existing.checked_at else now,
+    }
+    src_models.LanyardCheck.objects.update_or_create(
+        profile=profile, location=None, check_key=CHECK_TRADE, defaults=defaults
+    )
+    if existing is None or existing.status != status:
+        log_event(profile, actor, EVENT_CHECK, check_key=CHECK_TRADE, status=status, proof=proof["proof"])
+    compute_level(profile, actor)
+    return proof
+
+
+def refresh_trade_for_company(company_id: int, actor: auth_models.User | None = None) -> None:
+    """refresh_trade for a company's submitted Lanyard, if it has one; failures are logged, never raised (callers are
+    other flows that must not fail because of Level 3)."""
+    try:
+        profile = src_models.LanyardProfile.objects.filter(company_id=company_id, submitted_at__isnull=False).first()
+        if profile is not None:
+            refresh_trade(profile, actor)
+    except Exception:
+        logger.exception("Lanyard trade refresh failed for company %s", company_id)
+
+
 def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | None) -> tuple[str, int]:
     """Sets the level and status from the checks and open requests (a reviewer never sets a level by hand):
-    - Level 1 once submitted; Level 2 when every Level 2 check is Passed or Verified.
+    - Level 1 once submitted; Level 2 when every Level 2 check is Passed or Verified; Level 3 when, on top of Level 2,
+      the trade check is Passed (refresh_trade keeps it current). Losing it drops the shop back to Level 2.
     - A Level 2 shop whose check is back in review (a changed detail) keeps Level 2 for 14 days; a Failed Level 2
       check, or the 14 days running out, drops it to Level 1.
     - Needs info while any request is open; Verified at Level 2; else In review. Not verified (set by a reviewer)
@@ -1881,10 +1956,13 @@ def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | 
         level, hold = 2, profile.level_hold_until or now + datetime.timedelta(days=LEVEL_HOLD_DAYS)
     else:
         level, hold = 1, None
+    trade = trade_check(profile, checks)
+    if level == 2 and trade is not None and trade.status == CHECK_PASSED:
+        level = 3
 
     if open_requests:
         status = Profile.STATUS_NEEDS_INFO
-    elif level == 2:
+    elif level >= 2:
         status = Profile.STATUS_VERIFIED
     elif profile.status == Profile.STATUS_NOT_VERIFIED:
         status = Profile.STATUS_NOT_VERIFIED
@@ -1905,10 +1983,29 @@ def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | 
                 level_to=level,
                 hold_until=hold,
             )
+            profile_id = profile.id
             if status == Profile.STATUS_VERIFIED and old[0] != Profile.STATUS_VERIFIED:
-                profile_id = profile.id
                 transaction.on_commit(lambda: _email_shop_in_background(profile_id, SHOP_EMAIL_VERIFIED, {}))
+            elif level == 3 and old[1] < 3:
+                transaction.on_commit(lambda: _email_shop_in_background(profile_id, SHOP_EMAIL_TRADE_VERIFIED, {}))
+            elif level == 2 and old[1] == 3:
+                reason = trade_drop_reason(trade)
+                transaction.on_commit(
+                    lambda: _email_shop_in_background(profile_id, SHOP_EMAIL_TRADE_DROPPED, {"reason": reason})
+                )
     return old
+
+
+def trade_drop_reason(trade: src_models.LanyardCheck | None) -> str:
+    """Why the trade check no longer holds, in the shop's words."""
+    proof = (trade.evidence or {}) if trade else {}
+    if proof.get("proof") and not proof.get("current"):
+        last = proof.get("last_order_on")
+        when = datetime.date.fromisoformat(last).strftime("%b %-d, %Y") if last else None
+        return "We haven't seen an order in the last {} days{}.".format(
+            lanyard_trade.CURRENT_DAYS, " (the last one was on {})".format(when) if when else ""
+        )
+    return "The proof of regular trade we had no longer holds (a connection or approval ended, or orders stopped)."
 
 
 def reply_request(company_id: int, user: auth_models.User, request_id: int, data: dict) -> dict:
@@ -1961,9 +2058,18 @@ def _notify_reply(profile_id: int, request_id: int) -> None:
 SHOP_EMAIL_VERIFIED = "verified"
 SHOP_EMAIL_NEEDS_INFO = "needs_info"
 SHOP_EMAIL_CHECK_FAILED = "check_failed"
+SHOP_EMAIL_TRADE_VERIFIED = "trade_verified"
+SHOP_EMAIL_TRADE_DROPPED = "trade_dropped"
+
+
+# Management commands set this to False: a daemon thread dies with the process before the email goes out.
+SEND_IN_THREAD = True
 
 
 def _email_shop_in_background(profile_id: int, kind: str, context: dict) -> None:
+    if not SEND_IN_THREAD:
+        _email_shop(profile_id, kind, context)
+        return
     threading.Thread(target=_email_shop, args=(profile_id, kind, context), daemon=True).start()
 
 
@@ -1986,6 +2092,23 @@ def _email_shop(profile_id: int, kind: str, context: dict) -> None:
             lines += ['"{}"'.format(context.get("message", ""))]
             lines += ["Reply or update it in Settings, Lanyard. We'll pick it up from there."]
             button = "Answer in Lanyard"
+        elif kind == SHOP_EMAIL_TRADE_VERIFIED:
+            subject = "{} is a Verified trade shop on AftermarketScout".format(company.name)
+            lines = [
+                "{} now has Verified trade (Level 3) on its Lanyard: we can see it buys parts regularly.".format(
+                    company.name
+                ),
+                "It holds while we see at least one order every {} days.".format(lanyard_trade.CURRENT_DAYS),
+            ]
+            button = "Open your Lanyard"
+        elif kind == SHOP_EMAIL_TRADE_DROPPED:
+            subject = "Your Lanyard is back to Verified business (Level 2)"
+            lines = [
+                "{} no longer has Verified trade (Level 3).".format(company.name),
+                context.get("reason", ""),
+                "It comes back on its own once we see an order again. Check Settings, Lanyard, Connections.",
+            ]
+            button = "Open your Lanyard"
         else:
             subject = "A check on your Lanyard didn't pass"
             lines = [

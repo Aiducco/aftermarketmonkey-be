@@ -12,7 +12,7 @@ import logging
 from django.core.management.base import BaseCommand
 
 from src import models as src_models
-from src.api.services import lanyard_email
+from src.api.services import lanyard, lanyard_email
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +24,7 @@ class Command(BaseCommand):
         parser.add_argument("--company", type=int, help="Only this company.")
 
     def handle(self, *args, **options):
+        lanyard.SEND_IN_THREAD = False
         connections = src_models.LanyardEmailConnection.objects.filter(
             status=src_models.LanyardEmailConnection.STATUS_CONNECTED
         ).order_by("last_sync_at")

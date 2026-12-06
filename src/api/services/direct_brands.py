@@ -17,6 +17,7 @@ from src import enums as src_enums
 from src import models as src_models
 from src.api.services import billing as billing_services
 from src.api.services import integrations as integrations_services
+from src.api.services import lanyard as lanyard_services
 from src.api.services import lanyard_certificates, lanyard_sharing
 from src.domain import lanyard_lookups
 from src.integrations.services import notifications as notifications_services
@@ -561,8 +562,8 @@ def update_settings(user: auth_models.User, body: dict) -> dict:
     if "accepts_multistate" in body and not isinstance(multistate, bool):
         raise _invalid_field("accepts_multistate", "Expected true or false")
     min_level = body.get("lanyard_min_level")
-    if "lanyard_min_level" in body and (isinstance(min_level, bool) or min_level not in (0, 1, 2)):
-        raise _invalid_field("lanyard_min_level", "Pick none, Level 1 or Level 2")
+    if "lanyard_min_level" in body and (isinstance(min_level, bool) or min_level not in (0, 1, 2, 3)):
+        raise _invalid_field("lanyard_min_level", "Pick none, Level 1, Level 2 or Level 3")
 
     update_fields = []
     if needed_states is not None:
@@ -844,6 +845,8 @@ def approve_request(user: auth_models.User, request_id: int, dealer_account_numb
         transaction.on_commit(
             lambda: _send_decision_email(src_enums.NotificationEmailType.DIRECT_BRAND_APPROVED, provider, company)
         )
+        # An approved dealer is a Level 3 proof (Verified trade).
+        transaction.on_commit(lambda: lanyard_services.refresh_trade_for_company(company.id))
         return _request_payload(row)
 
 
