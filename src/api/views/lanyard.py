@@ -13,7 +13,7 @@ from common import exceptions as common_exceptions
 from common import utils as common_utils
 from src.api.schemas import lanyard as lanyard_schema
 from src.api.services import lanyard as lanyard_service
-from src.api.services import lanyard_certificates
+from src.api.services import lanyard_certificates, lanyard_sharing
 from src.integrations.services import lanyard_storage
 
 logger = logging.getLogger(__name__)
@@ -325,6 +325,58 @@ class LanyardRequestReplyView(views.View):
             return _json_response({"message": "Invalid JSON body"}, status=400)
         try:
             return _json_response({"data": lanyard_service.reply_request(company_id, request.user, request_id, data)})
+        except lanyard_service.LanyardError as e:
+            return _error_response(e)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardSharesView(views.View):
+    """GET /api/lanyard/shares/ — The brands the shop shares its Lanyard with: what, by whom, who looked, questions"""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            return _json_response({"data": lanyard_sharing.list_shares(company_id, request.user)})
+        except lanyard_service.LanyardError as e:
+            return _error_response(e)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardShareRevokeView(views.View):
+    """POST /api/lanyard/shares/<provider_id>/revoke/ — Owner or Admin stops sharing with a brand"""
+
+    def post(
+        self, request: http.HttpRequest, provider_id: int, *args: typing.Any, **kwargs: typing.Any
+    ) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            return _json_response({"data": lanyard_sharing.revoke_share(company_id, request.user, provider_id)})
+        except lanyard_service.LanyardError as e:
+            return _error_response(e)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardBrandQuestionReplyView(views.View):
+    """POST /api/lanyard/brand-questions/<question_id>/reply/ — Owner or Admin answers a brand's question"""
+
+    def post(
+        self, request: http.HttpRequest, question_id: int, *args: typing.Any, **kwargs: typing.Any
+    ) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            data = _validate_body(request, lanyard_schema.ReplyBrandQuestionSchema())
+        except common_exceptions.ValidationSchemaException as e:
+            return _invalid_payload(e)
+        except json.JSONDecodeError:
+            return _json_response({"message": "Invalid JSON body"}, status=400)
+        try:
+            return _json_response({"data": lanyard_sharing.reply(company_id, request.user, question_id, data["reply"])})
         except lanyard_service.LanyardError as e:
             return _error_response(e)
 

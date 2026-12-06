@@ -77,6 +77,12 @@ class ReplyRequestSchema(Schema):
     reply = fields.String(required=True, validate=validate.Length(min=1, max=4000))
 
 
+class ReplyBrandQuestionSchema(Schema):
+    """POST /api/lanyard/brand-questions/<id>/reply/: the shop's answer to a brand's question."""
+
+    reply = fields.String(required=True, validate=validate.Length(min=1, max=4000))
+
+
 class SettleCheckSchema(Schema):
     """A reviewer settles one check: Verified, Failed (note_to_shop required, the shop sees it) or reopen."""
 
