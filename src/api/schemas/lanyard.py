@@ -64,6 +64,13 @@ class SubmitSchema(Schema):
     attest = fields.Boolean(required=True)
 
 
+class UpdateTaxDetailsSchema(Schema):
+    """What every resale certificate says about the shop (empty means our default)."""
+
+    business_type = fields.String(required=False, allow_none=True, validate=validate.Length(max=64))
+    items_description = fields.String(required=False, allow_none=True, validate=validate.Length(max=500))
+
+
 class ReplyRequestSchema(Schema):
     """The shop answers something our reviewer asked."""
 
@@ -87,3 +94,23 @@ class AskShopSchema(Schema):
 
 class NotVerifiedSchema(Schema):
     note = fields.String(required=False, allow_none=True, validate=validate.Length(max=2000))
+
+
+class UpdateCertificateTemplateSchema(Schema):
+    name = fields.String(required=False, validate=validate.Length(min=1, max=128))
+    statement_text = fields.String(required=False, validate=validate.Length(max=4000))
+    validity_rule = fields.Dict(required=False)
+    accepts_electronic_signature = fields.Boolean(required=False)
+    active = fields.Boolean(required=False)
+    notes = fields.String(required=False, allow_none=True, validate=validate.Length(max=2000))
+
+
+class CertificatePreviewSchema(Schema):
+    provider_id = fields.Integer(required=True)
+
+
+class SignCertificatesSchema(Schema):
+    certificate_ids = fields.List(fields.Integer(), required=True, validate=validate.Length(min=1, max=20))
+    accept = fields.Boolean(required=True)
+    name = fields.String(required=True, validate=validate.Length(min=2, max=128))
+    title = fields.String(required=True, validate=validate.Length(min=2, max=128))

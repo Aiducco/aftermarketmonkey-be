@@ -27,12 +27,16 @@ from src.api.views.admin import (
 )
 from src.api.views.admin_lanyard import (
     AdminLanyardCaseView,
+    AdminLanyardCertificatePdfView,
     AdminLanyardCheckRerunView,
     AdminLanyardCheckView,
     AdminLanyardNotVerifiedView,
     AdminLanyardQueueView,
     AdminLanyardRequestCloseView,
     AdminLanyardRequestsView,
+    AdminLanyardTemplatePdfView,
+    AdminLanyardTemplatesView,
+    AdminLanyardTemplateView,
 )
 from src.api.views.apollo import ApolloPhoneWebhookView
 from src.api.views.authentication import ChangePasswordView, LoginView
@@ -61,6 +65,9 @@ from src.api.views.company_settings import (
 )
 from src.api.views.direct_brands import (
     BrandPortalActivityView,
+    BrandPortalCertificatePdfView,
+    BrandPortalCertificatesView,
+    BrandPortalCertificatesZipView,
     BrandPortalRequestActionView,
     BrandPortalRequestsView,
     BrandPortalRequestView,
@@ -89,6 +96,12 @@ from src.api.views.integrations import (
 )
 from src.api.views.lanyard import (
     LanyardBusinessView,
+    LanyardCertificatePdfView,
+    LanyardCertificatePreviewView,
+    LanyardCertificateRevokeView,
+    LanyardCertificateSignedCopyView,
+    LanyardCertificateSignView,
+    LanyardCertificatesView,
     LanyardDocumentFileView,
     LanyardDocumentsView,
     LanyardDocumentView,
@@ -100,6 +113,7 @@ from src.api.views.lanyard import (
     LanyardProfileView,
     LanyardRequestReplyView,
     LanyardSubmitView,
+    LanyardTaxDetailsView,
 )
 from src.api.views.onboarding import (
     CompanyDetailsView,
@@ -784,6 +798,21 @@ urlpatterns = [
         name="brand_portal_activity",
     ),
     path(
+        "brand-portal/certificates/",
+        BrandPortalCertificatesView.as_view(),
+        name="brand_portal_certificates",
+    ),
+    path(
+        "brand-portal/certificates/zip/",
+        BrandPortalCertificatesZipView.as_view(),
+        name="brand_portal_certificates_zip",
+    ),
+    path(
+        "brand-portal/certificates/<int:certificate_id>/pdf/",
+        BrandPortalCertificatePdfView.as_view(),
+        name="brand_portal_certificate_pdf",
+    ),
+    path(
         "inbound-email/resend/",
         ResendInboundWebhookView.as_view(),
         name="inbound_email_resend",
@@ -797,6 +826,33 @@ urlpatterns = [
         "lanyard/business/",
         LanyardBusinessView.as_view(),
         name="lanyard_business",
+    ),
+    path(
+        "lanyard/tax-details/",
+        LanyardTaxDetailsView.as_view(),
+        name="lanyard_tax_details",
+    ),
+    path("lanyard/certificates/", LanyardCertificatesView.as_view(), name="lanyard_certificates"),
+    path(
+        "lanyard/certificates/preview/",
+        LanyardCertificatePreviewView.as_view(),
+        name="lanyard_certificates_preview",
+    ),
+    path("lanyard/certificates/sign/", LanyardCertificateSignView.as_view(), name="lanyard_certificates_sign"),
+    path(
+        "lanyard/certificates/<int:certificate_id>/pdf/",
+        LanyardCertificatePdfView.as_view(),
+        name="lanyard_certificate_pdf",
+    ),
+    path(
+        "lanyard/certificates/<int:certificate_id>/signed-copy/",
+        LanyardCertificateSignedCopyView.as_view(),
+        name="lanyard_certificate_signed_copy",
+    ),
+    path(
+        "lanyard/certificates/<int:certificate_id>/revoke/",
+        LanyardCertificateRevokeView.as_view(),
+        name="lanyard_certificate_revoke",
     ),
     path(
         "lanyard/places/autocomplete/",
@@ -882,5 +938,25 @@ urlpatterns = [
         "admin/lanyard/<int:profile_id>/not-verified/",
         AdminLanyardNotVerifiedView.as_view(),
         name="admin_lanyard_not_verified",
+    ),
+    path(
+        "admin/lanyard/certificate-templates/",
+        AdminLanyardTemplatesView.as_view(),
+        name="admin_lanyard_certificate_templates",
+    ),
+    path(
+        "admin/lanyard/certificate-templates/<int:template_id>/",
+        AdminLanyardTemplateView.as_view(),
+        name="admin_lanyard_certificate_template",
+    ),
+    path(
+        "admin/lanyard/certificate-templates/<int:template_id>/pdf/",
+        AdminLanyardTemplatePdfView.as_view(),
+        name="admin_lanyard_certificate_template_pdf",
+    ),
+    path(
+        "admin/lanyard/certificates/<int:certificate_id>/pdf/",
+        AdminLanyardCertificatePdfView.as_view(),
+        name="admin_lanyard_certificate_pdf",
     ),
 ]

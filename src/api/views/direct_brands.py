@@ -215,3 +215,57 @@ class BrandPortalSettingsView(views.View):
         except direct_brands_service.DirectBrandError as e:
             return _error_response(e)
         return _json_response({"data": data})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class BrandPortalCertificatesView(views.View):
+    """GET /api/brand-portal/certificates/?status=current|needs_resign|expired|revoked|replaced|all — Resale
+    certificates shops gave the caller's brand"""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            data = direct_brands_service.list_certificates(request.user, request.GET.get("status") or "current")
+        except direct_brands_service.DirectBrandError as e:
+            return _error_response(e)
+        return _json_response({"data": data})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class BrandPortalCertificatesZipView(views.View):
+    """GET /api/brand-portal/certificates/zip/?status= — Every certificate in the filter as a ZIP with index.csv"""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            data, file_name = direct_brands_service.certificates_zip(
+                request.user, request.GET.get("status") or "current"
+            )
+        except direct_brands_service.DirectBrandError as e:
+            return _error_response(e)
+        response = http.HttpResponse(data, content_type="application/zip")
+        response["Content-Disposition"] = 'attachment; filename="{}"'.format(file_name)
+        return response
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class BrandPortalCertificatePdfView(views.View):
+    """GET /api/brand-portal/certificates/<id>/pdf/ — One certificate's file; each view is logged for the shop"""
+
+    def get(
+        self, request: http.HttpRequest, certificate_id: int, *args: typing.Any, **kwargs: typing.Any
+    ) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            data, file_name, content_type = direct_brands_service.certificate_pdf(request.user, certificate_id)
+        except direct_brands_service.DirectBrandError as e:
+            return _error_response(e)
+        response = http.HttpResponse(data, content_type=content_type)
+        response["Content-Disposition"] = 'inline; filename="{}"'.format(file_name)
+        return response

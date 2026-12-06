@@ -685,6 +685,9 @@ class LanyardProfile(django_db_models.Model):
     registration_state = django_db_models.CharField(max_length=8, null=True, blank=True)
     founded_year = django_db_models.PositiveSmallIntegerField(null=True, blank=True)
     ap_email = django_db_models.CharField(max_length=255, null=True, blank=True)
+    # Resale certificates: the type of business and what it buys for resale, as written on every certificate.
+    resale_business_type = django_db_models.CharField(max_length=64, null=True, blank=True)
+    resale_items_description = django_db_models.TextField(null=True, blank=True)
     main_contact = django_db_models.ForeignKey(
         "UserProfile", on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
     )
@@ -734,6 +737,119 @@ class LanyardDocument(django_db_models.Model):
     class Meta:
         db_table = "lanyard_documents"
         indexes = [django_db_models.Index(fields=["profile", "type"], name="lanyard_doc_profile_type")]
+
+
+class LanyardTaxRegistration(django_db_models.Model):
+    """A location's sales tax permit: the number the shop confirmed from its proof (a permit or a resale certificate
+    it gave before), and, in states that issue their own resale certificate (FL, WA, LA, ME, MS), that certificate,
+    shared as is with suppliers. Our check of the permit is the location's resale_permit LanyardCheck; certificates
+    for a state can be made once a location there has it Passed or Verified."""
+
+    profile = django_db_models.ForeignKey(
+        LanyardProfile, on_delete=django_db_models.CASCADE, related_name="tax_registrations"
+    )
+    location = django_db_models.ForeignKey(CompanyLocation, on_delete=django_db_models.CASCADE, related_name="+")
+    state = django_db_models.CharField(max_length=8)
+    permit_number = django_db_models.CharField(max_length=64, null=True, blank=True)
+    proof_document = django_db_models.ForeignKey(
+        LanyardDocument, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    state_issued_document = django_db_models.ForeignKey(
+        LanyardDocument, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    updated_at = django_db_models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "lanyard_tax_registrations"
+        constraints = [
+            django_db_models.UniqueConstraint(fields=["profile", "location"], name="lanyard_tax_registration_location")
+        ]
+
+
+class LanyardCertificateTemplate(django_db_models.Model):
+    """A resale certificate form Lanyard fills in: the MTC or SST multistate form, or later a state's own (e.g.
+    AZ-5000A). The blank PDF is bundled (builtin/...) or uploaded by staff; field_map says which value goes in which
+    PDF field (see lanyard_certificate_pdf). A change to the PDF, its fields or the states it covers is a new version
+    (a new row, the old one made inactive); certificates already made keep the version they were made with."""
+
+    code = django_db_models.CharField(max_length=32)
+    version = django_db_models.PositiveIntegerField(default=1)
+    name = django_db_models.CharField(max_length=128)
+    covers_states = django_db_models.JSONField(default=list, blank=True)
+    pdf_template_key = django_db_models.CharField(max_length=512)
+    pdf_file_name = django_db_models.CharField(max_length=255, null=True, blank=True)
+    field_map = django_db_models.JSONField(default=dict, blank=True)
+    # What the signer agrees to in the sign dialog, above their typed name.
+    statement_text = django_db_models.TextField()
+    # {"months": 12} or {"until": "dec31"} to override the per-state limits; empty uses them.
+    validity_rule = django_db_models.JSONField(default=dict, blank=True)
+    accepts_electronic_signature = django_db_models.BooleanField(default=True)
+    active = django_db_models.BooleanField(default=True)
+    notes = django_db_models.TextField(null=True, blank=True)
+    created_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    updated_at = django_db_models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "lanyard_certificate_templates"
+        constraints = [
+            django_db_models.UniqueConstraint(fields=["code", "version"], name="lanyard_certificate_template_version")
+        ]
+
+
+class LanyardIssuedCertificate(django_db_models.Model):
+    """A resale certificate the shop gave one supplier: a form Lanyard filled in (kind "form") or the state-issued
+    copy it shares as is (kind "state_issued"). Draft from the preview until signed; the signer, time, IP and user
+    agent and what they agreed to are kept with it. Statuses: draft, signed, awaiting_signed_copy (the form doesn't
+    take e-signatures), needs_resign, expired, revoked, superseded."""
+
+    profile = django_db_models.ForeignKey(
+        LanyardProfile, on_delete=django_db_models.CASCADE, related_name="issued_certificates"
+    )
+    provider = django_db_models.ForeignKey(Providers, on_delete=django_db_models.PROTECT, related_name="+")
+    kind = django_db_models.CharField(max_length=16)
+    template = django_db_models.ForeignKey(
+        LanyardCertificateTemplate, on_delete=django_db_models.PROTECT, null=True, blank=True, related_name="+"
+    )
+    state_issued_document = django_db_models.ForeignKey(
+        LanyardDocument, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    states = django_db_models.JSONField(default=list)
+    fields_snapshot = django_db_models.JSONField(default=dict, blank=True)
+    statement_text = django_db_models.TextField(null=True, blank=True)
+    pdf_file_key = django_db_models.CharField(max_length=512, null=True, blank=True)
+    sha256 = django_db_models.CharField(max_length=64, null=True, blank=True)
+    status = django_db_models.CharField(max_length=24, default="draft")
+    signer = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    signer_name = django_db_models.CharField(max_length=128, null=True, blank=True)
+    signer_title = django_db_models.CharField(max_length=128, null=True, blank=True)
+    signer_ip = django_db_models.CharField(max_length=64, null=True, blank=True)
+    signer_user_agent = django_db_models.CharField(max_length=512, null=True, blank=True)
+    signed_at = django_db_models.DateTimeField(null=True, blank=True)
+    valid_from = django_db_models.DateField(null=True, blank=True)
+    valid_until = django_db_models.DateField(null=True, blank=True)
+    revoked_at = django_db_models.DateTimeField(null=True, blank=True)
+    status_reason = django_db_models.TextField(null=True, blank=True)
+    superseded_by = django_db_models.ForeignKey(
+        "self", on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    updated_at = django_db_models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "lanyard_issued_certificates"
+        indexes = [
+            django_db_models.Index(fields=["profile", "provider", "status"], name="lanyard_cert_profile_provider"),
+            django_db_models.Index(fields=["provider", "status"], name="lanyard_cert_provider_status"),
+        ]
 
 
 class LanyardCheck(django_db_models.Model):
@@ -3932,6 +4048,10 @@ class DirectBrand(django_db_models.Model):
     ingest_state = django_db_models.JSONField(default=dict, blank=True)
     # ShippingPolicy (see the API contract); missing keys are filled by direct_brands.shipping_policy_payload.
     shipping_policy = django_db_models.JSONField(default=dict, blank=True)
+    # Resale certificates: the states the brand wants one for (empty: the states the shop has locations in), and
+    # whether one multistate certificate (MTC/SST) may cover several states.
+    needed_states = django_db_models.JSONField(default=list, blank=True)
+    accepts_multistate = django_db_models.BooleanField(default=True)
     settings_updated_by = django_db_models.ForeignKey(
         auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
     )
