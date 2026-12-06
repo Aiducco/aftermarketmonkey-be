@@ -23,6 +23,7 @@ from django.utils import timezone
 from src import enums as src_enums
 from src import models as src_models
 from src.domain import lanyard_certificates as certificate_rules
+from src.domain import lanyard_lookups
 from src.integrations.services import (
     cobalt,
     google_places,
@@ -190,6 +191,20 @@ def primary_location(company_id: int) -> src_models.CompanyLocation | None:
     if main_space and main_space.location_id:
         return main_space.location
     return locations.order_by("id").first()
+
+
+def _flag_certificates(profile: src_models.LanyardProfile, actor, what: str, states: list[str] | None = None) -> None:
+    """Signed resale certificates that no longer match need re-signing; ``what`` changed (e.g. "business address").
+    Imported here: lanyard_certificates builds on this module."""
+    from src.api.services import lanyard_certificates
+
+    lanyard_certificates.flag_resign(
+        profile,
+        actor,
+        "Your {} changed".format(what),
+        states=states,
+        brand_reason="their {} changed".format(what),
+    )
 
 
 def log_event(profile: src_models.LanyardProfile, actor: auth_models.User | None, action: str, **details) -> None:
@@ -754,6 +769,9 @@ def update_business(company_id: int, user: auth_models.User, data: dict) -> dict
         # After submit, a new legal name, entity, state or EIN goes back to a person.
         if profile.submitted_at and {"legal_name", "entity_type", "registration_state", "ein"} & set(changed):
             _queue_business_checks(profile)
+        # The buyer's name on a certificate is the legal name, else the trade name.
+        if "legal_name" in changed or ("trade_name" in changed and not profile.legal_name):
+            _flag_certificates(profile, user, "business name")
         log_event(profile, user, EVENT_BUSINESS_SAVED, fields=changed)
     _report_changes(profile, since, user)
     return profile_payload(profile, user)
@@ -1149,6 +1167,9 @@ def update_location(company_id: int, user: auth_models.User, location_id: int, d
             fields=sorted(set(data) - {"place_id", "session_token"}),
             address_changed=address_changed,
         )
+        primary = primary_location(company_id)
+        if address_changed and primary is not None and primary.id == location.id:
+            _flag_certificates(profile, user, "business address")
         has_check = profile.checks.filter(location=location, check_key=CHECK_ADDRESS).exists()
         if address_changed or not has_check:
             _run_location_checks(profile, location)
@@ -1391,6 +1412,14 @@ def confirm_certificate(company_id: int, user: auth_models.User, document_id: in
         document.save()
         if document.location_id:
             registration = _tax_registration(profile, document.location)
+            if registration.permit_number and registration.permit_number != document.number:
+                state = (document.state or registration.state or "").upper()
+                _flag_certificates(
+                    profile,
+                    user,
+                    "{} permit number".format(lanyard_lookups.STATE_NAMES.get(state, state or "resale")),
+                    [state],
+                )
             registration.state = document.state or registration.state
             registration.permit_number = document.number
             registration.proof_document = document

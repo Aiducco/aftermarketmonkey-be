@@ -9,23 +9,33 @@ import datetime
 import hashlib
 import io
 import json
+import logging
 import re
+import threading
 import zipfile
 
+from django.conf import settings
 from django.contrib.auth import models as auth_models
 from django.core.files.uploadedfile import UploadedFile
-from django.db import transaction
+from django.db import close_old_connections, transaction
 from django.db.models import Max
 from django.utils import timezone
 
 from src import constants as src_constants
+from src import enums as src_enums
 from src import models as src_models
 from src.api.services import integrations as integrations_services
 from src.api.services import lanyard
 from src.api.services.lanyard import LanyardError
 from src.domain import lanyard_certificates as rules
 from src.domain import lanyard_lookups
-from src.integrations.services import lanyard_certificate_pdf, lanyard_storage
+from src.integrations.services import (
+    lanyard_certificate_pdf,
+    lanyard_storage,
+    notifications,
+)
+
+logger = logging.getLogger(__name__)
 
 MAX_TEMPLATE_BYTES = 10 * 1024 * 1024
 _CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9-]{1,31}$")
@@ -677,7 +687,11 @@ def list_certificates(company_id: int, user: auth_models.User) -> dict:
             .exclude(status=CERT_DRAFT)
             .order_by("-signed_at", "-id")
         )
-    return {"certificates": [_certificate_payload(c) for c in rows], "can_sign": lanyard.can_edit(user, company_id)}
+    return {
+        "certificates": [_certificate_payload(c) for c in rows],
+        "todos": certificate_todos(profile) if profile is not None else [],
+        "can_sign": lanyard.can_edit(user, company_id),
+    }
 
 
 def certificate_pdf(company_id: int, user: auth_models.User, certificate_id: int) -> tuple[bytes, str]:
@@ -771,8 +785,12 @@ def certificate_status_by_provider(company_id: int) -> dict[int, str]:
     result: dict[int, str] = {}
     for provider_id, status, states in rows:
         covered.setdefault(provider_id, set()).update(states or [])
-        if status in CERT_CURRENT:
-            result[provider_id] = CERT_SIGNED
+        if status == CERT_NEEDS_RESIGN:
+            result[provider_id] = CERT_NEEDS_RESIGN
+        elif status in CERT_CURRENT:
+            result.setdefault(provider_id, CERT_SIGNED)
+            if result[provider_id] == CERT_AWAITING_COPY:
+                result[provider_id] = CERT_SIGNED
         else:
             result.setdefault(provider_id, CERT_AWAITING_COPY)
     for provider_id, status in result.items():
@@ -939,3 +957,373 @@ def brand_certificates_zip(provider_id: int, user: auth_models.User, status: str
             )
         archive.writestr("index.csv", index.getvalue())
     return buffer.getvalue(), "resale-certificates-{}-{}.zip".format(status, datetime.date.today().isoformat())
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Lifecycle: re-signing, revoking, expiry, "you can now sign" alerts, to-dos. Emails go to the shop's Owners and
+# Admins and to the brand's users, after the transaction commits, off the request thread.
+
+EVENT_NEEDS_RESIGN = "certificates_need_resign"
+EVENT_REVOKED = "certificate_revoked"
+EVENT_EXPIRED = "certificate_expired"
+EVENT_EXPIRY_ALERT = "certificate_expiry_alert"
+EVENT_READY = "certificates_ready"
+EXPIRY_ALERT_DAYS = 30
+
+TODO_SIGN = "sign"
+TODO_MORE_STATES = "more_states"
+TODO_RESIGN = "resign"
+TODO_SIGNED_COPY = "signed_copy"
+TODO_EXPIRED = "expired"
+TODO_EXPIRING = "expiring"
+
+
+def _app_url(path: str) -> str:
+    return "{}{}".format(settings.FRONTEND_BASE_URL.rstrip("/"), path)
+
+
+def _send(company_id: int | None, provider_id: int | None, subject: str, lines: list[str], button: str, path: str):
+    """One email: to the shop's Owners and Admins (company_id) or to the brand's users (provider_id)."""
+    context = {"subject": subject, "lines": lines, "button": button, "app_url": _app_url(path)}
+    email_type = src_enums.NotificationEmailType.LANYARD_SHOP_UPDATE
+    try:
+        if company_id is not None:
+            company = src_models.Company.objects.get(id=company_id)
+            notifications.send_company_users_email(company, email_type, context, admins_only=True)
+        else:
+            brand = src_models.DirectBrand.objects.select_related("provider", "brand_company").get(
+                provider_id=provider_id
+            )
+            notifications.send_brand_users_email(brand, email_type, context)
+    except Exception:
+        logger.exception(
+            "Lanyard certificate email %r failed (company %s, provider %s)", subject, company_id, provider_id
+        )
+
+
+# The daily command sends inline: a daemon thread would die with the process before its mail went out.
+SEND_IN_THREAD = True
+
+
+def _send_later(*emails: tuple) -> None:
+    """Sends after commit, in a thread (a slow mail call must not hold the request)."""
+
+    def run():
+        try:
+            for email in emails:
+                _send(*email)
+        finally:
+            close_old_connections()
+
+    if not SEND_IN_THREAD:
+        transaction.on_commit(lambda: [_send(*email) for email in emails])
+        return
+    transaction.on_commit(lambda: threading.Thread(target=run, daemon=True).start())
+
+
+def _shop_email(profile, subject: str, lines: list[str], button: str = "Open Certificates") -> tuple:
+    return (profile.company_id, None, subject, lines, button, "/settings/lanyard?section=certificates")
+
+
+def _brand_email(provider_id: int, subject: str, lines: list[str]) -> tuple:
+    return (None, provider_id, subject, lines, "Open Brand Portal", "/brand-portal")
+
+
+def flag_resign(
+    profile: src_models.LanyardProfile,
+    actor: auth_models.User | None,
+    reason: str,
+    states: list[str] | None = None,
+    signer_id: int | None = None,
+    brand_reason: str | None = None,
+) -> int:
+    """Signed certificates whose content no longer holds become needs_resign (they stay valid for the brand until
+    the shop signs a new one, which replaces them). ``states``: only those covering one of them; ``signer_id``:
+    only those that person signed. ``reason`` is said to the shop ("Your business address changed"),
+    ``brand_reason`` to the brand ("their business address changed"; defaults to ``reason``). Returns how many. Call inside the change's transaction.
+    """
+    rows = src_models.LanyardIssuedCertificate.objects.select_related("provider").filter(
+        profile=profile, status=CERT_SIGNED
+    )
+    if signer_id is not None:
+        rows = rows.filter(signer_id=signer_id)
+    wanted = {s.upper() for s in states} if states else None
+    flagged = [row for row in rows if wanted is None or wanted & set(row.states or [])]
+    if not flagged:
+        return 0
+    for row in flagged:
+        row.status, row.status_reason = CERT_NEEDS_RESIGN, reason
+        row.save(update_fields=["status", "status_reason", "updated_at"])
+    refs = [certificate_ref(row.id) for row in flagged]
+    lanyard.log_event(profile, actor, EVENT_NEEDS_RESIGN, certificates=refs, reason=reason)
+    suppliers = sorted({_supplier_name(row.provider) for row in flagged})
+    emails = [
+        _shop_email(
+            profile,
+            "Re-sign your resale certificates",
+            [
+                "{}, so your resale certificates for {} need signing again.".format(reason, ", ".join(suppliers)),
+                "Your suppliers keep the current ones until you sign the new ones. It takes a minute.",
+            ],
+            "Re-sign",
+        )
+    ]
+    shop = _buyer(profile).name
+    for provider_id in sorted({row.provider_id for row in flagged}):
+        mine = [certificate_ref(row.id) for row in flagged if row.provider_id == provider_id]
+        emails.append(
+            _brand_email(
+                provider_id,
+                "{} is re-signing its resale certificate".format(shop),
+                [
+                    "{}'s resale certificate {} needs signing again: {}.".format(
+                        shop, ", ".join(mine), brand_reason or reason
+                    ),
+                    "It stays in your Brand Portal until the new one arrives.",
+                ],
+            )
+        )
+    _send_later(*emails)
+    return len(flagged)
+
+
+def signer_lost_authority(company_id: int, user_id: int, actor: auth_models.User | None) -> int:
+    """The signer is no longer an Owner or Admin (demoted or removed): what they signed needs re-signing."""
+    profile = src_models.LanyardProfile.objects.filter(company_id=company_id).first()
+    if profile is None:
+        return 0
+    signer = auth_models.User.objects.filter(id=user_id).first()
+    name = (signer.get_full_name() if signer else "") or "The person who signed"
+    return flag_resign(profile, actor, "{} is no longer an owner or admin".format(name), signer_id=user_id)
+
+
+def revoke(company_id: int, user: auth_models.User, certificate_id: int) -> dict:
+    """The shop withdraws a certificate: the brand sees it revoked and is told."""
+    _require_signer(user, company_id)
+    with transaction.atomic():
+        certificate = (
+            src_models.LanyardIssuedCertificate.objects.select_for_update(of=("self",))
+            .select_related("template", "provider", "profile")
+            .filter(id=certificate_id, profile__company_id=company_id)
+            .first()
+        )
+        if certificate is None:
+            raise LanyardError("That certificate doesn't exist", "certificate_not_found", status=404)
+        if certificate.status not in CERT_CURRENT:
+            raise LanyardError("Only a current certificate can be revoked", "not_revocable", status=409)
+        name = user.get_full_name() or user.email
+        certificate.status, certificate.revoked_at = CERT_REVOKED, timezone.now()
+        certificate.status_reason = "Revoked by {}".format(name)
+        certificate.save(update_fields=["status", "revoked_at", "status_reason", "updated_at"])
+        ref = certificate_ref(certificate.id)
+        lanyard.log_event(certificate.profile, user, EVENT_REVOKED, certificate=ref)
+        shop = _buyer(certificate.profile).name
+        _send_later(
+            _brand_email(
+                certificate.provider_id,
+                "{} revoked its resale certificate".format(shop),
+                [
+                    "{} revoked resale certificate {} ({}).".format(shop, ref, ", ".join(certificate.states)),
+                    "Charge sales tax on their orders unless they give you a new certificate.",
+                ],
+            )
+        )
+    return _certificate_payload(certificate)
+
+
+def _active_brand_requests(company_id: int) -> dict[int, src_models.DirectBrand]:
+    """Direct brands the shop has asked for access (pending) or buys from (approved)."""
+    provider_ids = src_models.IntegrationRequest.objects.filter(
+        company_id=company_id,
+        status__in=(src_models.IntegrationRequest.STATUS_PENDING, src_models.IntegrationRequest.STATUS_APPROVED),
+    ).values_list("provider_id", flat=True)
+    return {
+        brand.provider_id: brand
+        for brand in src_models.DirectBrand.objects.select_related("provider").filter(provider_id__in=provider_ids)
+    }
+
+
+def certificate_todos(profile: src_models.LanyardProfile, today: datetime.date | None = None) -> list[dict]:
+    """What the shop has to do about certificates, one item per supplier: sign, add a newly verified state, re-sign,
+    upload a hand-signed copy, replace an expired one, or one that expires within 30 days."""
+    today = today or datetime.date.today()
+    brands = _active_brand_requests(profile.company_id)
+    if not brands:
+        return []
+    permits, shop_states = _state_permits(profile)
+    validated = {state for state, entry in permits.items() if entry["status"] == rules.PERMIT_VALIDATED}
+    rows = list(
+        src_models.LanyardIssuedCertificate.objects.filter(
+            profile=profile,
+            provider_id__in=brands,
+            status__in=CERT_CURRENT + (CERT_AWAITING_COPY, CERT_EXPIRED),
+        )
+    )
+    todos = []
+    for provider_id, brand in brands.items():
+        name = _supplier_name(brand.provider)
+        mine = [row for row in rows if row.provider_id == provider_id]
+        current = [row for row in mine if row.status in CERT_CURRENT]
+        covered = {state for row in current if row.status == CERT_SIGNED for state in row.states}
+        needed = [state.upper() for state in (brand.needed_states or shop_states)]
+        signable = [state for state in needed if state in validated]
+        resign = next((row for row in current if row.status == CERT_NEEDS_RESIGN), None)
+        expiring = sorted(
+            (row for row in current if row.valid_until and row.valid_until <= today + datetime.timedelta(days=30)),
+            key=lambda row: row.valid_until,
+        )
+        item = None
+        if resign is not None:
+            item = (
+                TODO_RESIGN,
+                "{}. Re-sign your certificate for {}.".format(resign.status_reason or "It changed", name),
+            )
+        elif any(row.status == CERT_AWAITING_COPY for row in mine):
+            item = (TODO_SIGNED_COPY, "Upload the signed copy of your certificate for {}.".format(name))
+        elif not current and signable and any(row.status == CERT_EXPIRED for row in mine):
+            item = (TODO_EXPIRED, "Your certificate for {} expired. Sign a new one.".format(name))
+        elif not current and signable:
+            item = (TODO_SIGN, "Sign a resale certificate for {}.".format(name))
+        elif any(state not in covered for state in signable):
+            new = [_state_name(state) for state in signable if state not in covered]
+            item = (TODO_MORE_STATES, "Add {} to your certificate for {}.".format(", ".join(new), name))
+        elif expiring:
+            item = (
+                TODO_EXPIRING,
+                "Your certificate for {} expires on {}. Sign a new one.".format(
+                    name, expiring[0].valid_until.strftime("%b %-d, %Y")
+                ),
+            )
+        if item:
+            todos.append({"provider_id": provider_id, "supplier_name": name, "kind": item[0], "message": item[1]})
+    return todos
+
+
+def notify_ready(profile: src_models.LanyardProfile, actor: auth_models.User | None = None) -> list[str]:
+    """When a state's permit is newly verified and a supplier the shop works with needs it: a to-do (the list above)
+    and one email per state, ever. Returns the states emailed about."""
+    permits, _ = _state_permits(profile)
+    validated = {state for state, entry in permits.items() if entry["status"] == rules.PERMIT_VALIDATED}
+    told = {
+        state
+        for details in profile.events.filter(action=EVENT_READY).values_list("details", flat=True)
+        for state in (details or {}).get("states", [])
+    }
+    fresh = sorted(validated - told)
+    if not fresh:
+        return []
+    waiting = [todo for todo in certificate_todos(profile) if todo["kind"] in (TODO_SIGN, TODO_MORE_STATES)]
+    if not waiting:
+        return []
+    names = ", ".join(_state_name(state) for state in fresh)
+    with transaction.atomic():
+        lanyard.log_event(profile, actor, EVENT_READY, states=fresh)
+        _send_later(
+            _shop_email(
+                profile,
+                "You can now sign resale certificates for {}".format(names),
+                [
+                    "We verified your {} permit.".format(names),
+                    "Sign your resale certificates for {} so you don't pay sales tax on parts you resell.".format(
+                        ", ".join(sorted({todo["supplier_name"] for todo in waiting}))
+                    ),
+                ],
+                "Sign now",
+            )
+        )
+    return fresh
+
+
+def daily(today: datetime.date | None = None, dry_run: bool = False) -> dict:
+    """Run once a day: expires certificates past their date (telling the shop and the brand), warns the shop 30 days
+    ahead (once per certificate), and sends "you can now sign" for permits verified by the state lookup."""
+    today = today or datetime.date.today()
+    summary = {"expired": [], "alerted": [], "ready": []}
+    current = src_models.LanyardIssuedCertificate.objects.select_related("profile__company", "provider").filter(
+        status__in=CERT_CURRENT, valid_until__isnull=False
+    )
+    for certificate in current.filter(valid_until__lt=today):
+        ref = certificate_ref(certificate.id)
+        summary["expired"].append(ref)
+        if dry_run:
+            continue
+        with transaction.atomic():
+            certificate.status = CERT_EXPIRED
+            certificate.status_reason = "Expired on {}".format(certificate.valid_until.isoformat())
+            certificate.save(update_fields=["status", "status_reason", "updated_at"])
+            lanyard.log_event(certificate.profile, None, EVENT_EXPIRED, certificate=ref)
+            name, shop = _supplier_name(certificate.provider), _buyer(certificate.profile).name
+            _send_later(
+                _shop_email(
+                    certificate.profile,
+                    "Your resale certificate for {} expired".format(name),
+                    ["Certificate {} for {} expired. Sign a new one so you keep buying tax-free.".format(ref, name)],
+                    "Sign a new one",
+                ),
+                _brand_email(
+                    certificate.provider_id,
+                    "{}'s resale certificate expired".format(shop),
+                    ["{}'s resale certificate {} expired. We've asked them to sign a new one.".format(shop, ref)],
+                ),
+            )
+    alerted = {
+        (details or {}).get("certificate")
+        for details in src_models.LanyardEvent.objects.filter(action=EVENT_EXPIRY_ALERT).values_list(
+            "details", flat=True
+        )
+    }
+    soon = current.filter(valid_until__gte=today, valid_until__lte=today + datetime.timedelta(days=EXPIRY_ALERT_DAYS))
+    for certificate in soon:
+        ref = certificate_ref(certificate.id)
+        if ref in alerted:
+            continue
+        summary["alerted"].append(ref)
+        if dry_run:
+            continue
+        with transaction.atomic():
+            lanyard.log_event(certificate.profile, None, EVENT_EXPIRY_ALERT, certificate=ref)
+            _send_later(
+                _shop_email(
+                    certificate.profile,
+                    "Your resale certificate for {} expires soon".format(_supplier_name(certificate.provider)),
+                    [
+                        "Certificate {} expires on {}.".format(ref, certificate.valid_until.strftime("%b %-d, %Y")),
+                        "Sign a new one before then so you keep buying tax-free.",
+                    ],
+                    "Sign a new one",
+                )
+            )
+    for profile in src_models.LanyardProfile.objects.filter(
+        checks__check_key=lanyard.CHECK_RESALE_PERMIT, checks__status__in=lanyard.CHECK_OK
+    ).distinct():
+        if dry_run:
+            continue
+        states = notify_ready(profile)
+        if states:
+            summary["ready"].append({"company_id": profile.company_id, "states": states})
+    return summary
+
+
+def admin_certificates(profile: src_models.LanyardProfile) -> list[dict]:
+    """The shop's certificates for the case page (drafts left out)."""
+    rows = (
+        src_models.LanyardIssuedCertificate.objects.select_related("template", "provider")
+        .filter(profile=profile)
+        .exclude(status=CERT_DRAFT)
+        .order_by("-signed_at", "-id")
+    )
+    return [
+        {**_certificate_payload(row), "pdf_path": "/admin/lanyard/certificates/{}/pdf/".format(row.id)} for row in rows
+    ]
+
+
+def admin_certificate_pdf(certificate_id: int) -> tuple[bytes, str]:
+    certificate = (
+        src_models.LanyardIssuedCertificate.objects.select_related("profile__company", "state_issued_document")
+        .filter(id=certificate_id)
+        .exclude(status=CERT_DRAFT)
+        .first()
+    )
+    if certificate is None:
+        raise LanyardError("That certificate doesn't exist", "certificate_not_found", status=404)
+    return _certificate_file(certificate), "{}.pdf".format(certificate_ref(certificate.id))

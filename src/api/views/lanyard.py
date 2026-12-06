@@ -412,6 +412,23 @@ class LanyardCertificatePdfView(views.View):
 
 
 @method_decorator(csrf_exempt, name="dispatch")
+class LanyardCertificateRevokeView(views.View):
+    """POST /api/lanyard/certificates/<id>/revoke/ — withdraw a current certificate (Owner/Admin); the brand is told"""
+
+    def post(
+        self, request: http.HttpRequest, certificate_id: int, *args: typing.Any, **kwargs: typing.Any
+    ) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            data = lanyard_certificates.revoke(company_id, request.user, certificate_id)
+        except lanyard_service.LanyardError as e:
+            return _error_response(e)
+        return _json_response({"data": data})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
 class LanyardCertificateSignedCopyView(views.View):
     """POST /api/lanyard/certificates/<id>/signed-copy/ (multipart: file) — the hand-signed copy of a form that
     doesn't take e-signatures"""

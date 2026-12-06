@@ -9,6 +9,7 @@ from django.db import transaction
 from src import models as src_models
 from src.api.services import billing as billing_services
 from src.api.services import feature_flags as feature_flags_services
+from src.api.services import lanyard_certificates
 from src.api.services import spaces as spaces_services
 
 logger = logging.getLogger(__name__)
@@ -376,8 +377,12 @@ def update_company_user_role(
         if admin_count <= 1:
             return "Cannot remove the last company admin"
 
+    was_admin = profile.is_company_admin
     profile.is_company_admin = is_company_admin
     profile.save()
+    if was_admin and not is_company_admin:
+        # Resale certificates they signed for the company need an owner or admin to sign them again.
+        lanyard_certificates.signer_lost_authority(company_id, target_user_id, admin_user)
 
     return {
         "id": profile.user_id,
@@ -421,6 +426,7 @@ def remove_company_user(
     profile.save()
     # Space rows belong to the company the profile left.
     profile.spaces.clear()
+    lanyard_certificates.signer_lost_authority(company_id, target_user_id, admin_user)
 
     return None
 

@@ -10,7 +10,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from src import models as src_models
-from src.api.services import lanyard
+from src.api.services import lanyard, lanyard_certificates
 from src.api.services.lanyard import LanyardError
 from src.domain import lanyard_lookups
 
@@ -223,6 +223,7 @@ def get_case(profile_id: int, staff: auth_models.User) -> dict:
         and _can_mark_not_verified(checks, primary_id),
         "registry": lanyard_lookups.registry_search(profile.registration_state),
     }
+    payload["issued_certificates"] = lanyard_certificates.admin_certificates(profile)
     return payload
 
 
@@ -274,6 +275,9 @@ def settle_check(profile_id: int, check_id: int, staff: auth_models.User, data: 
             note_internal=note_internal,
         )
         lanyard.compute_level(profile, staff)
+        if action == ACTION_VERIFY and check.check_key == lanyard.CHECK_RESALE_PERMIT:
+            # A verified permit can make certificates signable: a to-do and an email for the state.
+            lanyard_certificates.notify_ready(profile, staff)
         if action == ACTION_FAIL:
             context = {"check_key": check.check_key, "reason": note_to_shop}
             transaction.on_commit(

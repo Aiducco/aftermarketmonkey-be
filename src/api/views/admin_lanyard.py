@@ -181,3 +181,22 @@ class AdminLanyardTemplatePdfView(views.View):
         response = http.HttpResponse(pdf, content_type="application/pdf")
         response["Content-Disposition"] = 'inline; filename="{}"'.format(file_name.replace('"', ""))
         return response
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class AdminLanyardCertificatePdfView(views.View):
+    """GET /api/admin/lanyard/certificates/<id>/pdf/ — a shop's issued certificate, for the case page. Staff only"""
+
+    def get(
+        self, request: http.HttpRequest, certificate_id: int, *args: typing.Any, **kwargs: typing.Any
+    ) -> http.HttpResponse:
+        denied = _require_staff(request)
+        if denied:
+            return denied
+        try:
+            pdf, file_name = lanyard_certificates.admin_certificate_pdf(certificate_id)
+        except lanyard_service.LanyardError as e:
+            return _error_response(e)
+        response = http.HttpResponse(pdf, content_type="application/pdf")
+        response["Content-Disposition"] = 'inline; filename="{}"'.format(file_name)
+        return response

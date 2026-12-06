@@ -27,6 +27,7 @@ from src.api.views.admin import (
 )
 from src.api.views.admin_lanyard import (
     AdminLanyardCaseView,
+    AdminLanyardCertificatePdfView,
     AdminLanyardCheckRerunView,
     AdminLanyardCheckView,
     AdminLanyardNotVerifiedView,
@@ -97,6 +98,7 @@ from src.api.views.lanyard import (
     LanyardBusinessView,
     LanyardCertificatePdfView,
     LanyardCertificatePreviewView,
+    LanyardCertificateRevokeView,
     LanyardCertificateSignedCopyView,
     LanyardCertificateSignView,
     LanyardCertificatesView,
@@ -848,6 +850,11 @@ urlpatterns = [
         name="lanyard_certificate_signed_copy",
     ),
     path(
+        "lanyard/certificates/<int:certificate_id>/revoke/",
+        LanyardCertificateRevokeView.as_view(),
+        name="lanyard_certificate_revoke",
+    ),
+    path(
         "lanyard/places/autocomplete/",
         LanyardPlacesAutocompleteView.as_view(),
         name="lanyard_places_autocomplete",
@@ -946,5 +953,10 @@ urlpatterns = [
         "admin/lanyard/certificate-templates/<int:template_id>/pdf/",
         AdminLanyardTemplatePdfView.as_view(),
         name="admin_lanyard_certificate_template_pdf",
+    ),
+    path(
+        "admin/lanyard/certificates/<int:certificate_id>/pdf/",
+        AdminLanyardCertificatePdfView.as_view(),
+        name="admin_lanyard_certificate_pdf",
     ),
 ]
