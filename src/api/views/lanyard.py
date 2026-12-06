@@ -13,6 +13,7 @@ from common import exceptions as common_exceptions
 from common import utils as common_utils
 from src.api.schemas import lanyard as lanyard_schema
 from src.api.services import lanyard as lanyard_service
+from src.api.services import lanyard_certificates
 from src.integrations.services import lanyard_storage
 
 logger = logging.getLogger(__name__)
@@ -326,3 +327,102 @@ class LanyardRequestReplyView(views.View):
             return _json_response({"data": lanyard_service.reply_request(company_id, request.user, request_id, data)})
         except lanyard_service.LanyardError as e:
             return _error_response(e)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Resale certificates
+
+
+def _client_ip(request: http.HttpRequest) -> str | None:
+    forwarded = (request.META.get("HTTP_X_FORWARDED_FOR") or "").split(",")[0].strip()
+    return forwarded or request.META.get("REMOTE_ADDR") or None
+
+
+def _json_call(request: http.HttpRequest, schema, call: typing.Callable[[int, dict], dict]) -> http.HttpResponse:
+    company_id, user_id, err = _auth_and_company(request)
+    if err:
+        return _auth_error(err)
+    data: dict = {}
+    if schema is not None:
+        try:
+            data = _validate_body(request, schema)
+        except common_exceptions.ValidationSchemaException as e:
+            return _invalid_payload(e)
+        except json.JSONDecodeError:
+            return _json_response({"message": "Invalid JSON body"}, status=400)
+    try:
+        return _json_response({"data": call(company_id, data)})
+    except lanyard_service.LanyardError as e:
+        return _error_response(e)
+
+
+class LanyardCertificatesView(views.View):
+    """GET /api/lanyard/certificates/ — every resale certificate the shop has signed (or is signing by hand)"""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(
+            request, None, lambda company_id, data: lanyard_certificates.list_certificates(company_id, request.user)
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardCertificatePreviewView(views.View):
+    """POST /api/lanyard/certificates/preview/ {provider_id} — the certificates to sign for a supplier (as drafts),
+    what can't be covered yet and why, and what is already signed"""
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(
+            request,
+            lanyard_schema.CertificatePreviewSchema(),
+            lambda company_id, data: lanyard_certificates.preview(company_id, request.user, data["provider_id"]),
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardCertificateSignView(views.View):
+    """POST /api/lanyard/certificates/sign/ {certificate_ids, accept, name, title} — sign drafts. Owners and admins;
+    409 permit_not_verified while a state's permit is still being checked"""
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(
+            request,
+            lanyard_schema.SignCertificatesSchema(),
+            lambda company_id, data: lanyard_certificates.sign(
+                company_id, request.user, data, _client_ip(request), request.META.get("HTTP_USER_AGENT")
+            ),
+        )
+
+
+class LanyardCertificatePdfView(views.View):
+    """GET /api/lanyard/certificates/<id>/pdf/ — the certificate (a draft is rendered unsigned)"""
+
+    def get(
+        self, request: http.HttpRequest, certificate_id: int, *args: typing.Any, **kwargs: typing.Any
+    ) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            pdf, file_name = lanyard_certificates.certificate_pdf(company_id, request.user, certificate_id)
+        except lanyard_service.LanyardError as e:
+            return _error_response(e)
+        response = http.HttpResponse(pdf, content_type="application/pdf")
+        response["Content-Disposition"] = 'inline; filename="{}"'.format(file_name)
+        return response
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardCertificateSignedCopyView(views.View):
+    """POST /api/lanyard/certificates/<id>/signed-copy/ (multipart: file) — the hand-signed copy of a form that
+    doesn't take e-signatures"""
+
+    def post(
+        self, request: http.HttpRequest, certificate_id: int, *args: typing.Any, **kwargs: typing.Any
+    ) -> http.HttpResponse:
+        return _json_call(
+            request,
+            None,
+            lambda company_id, data: lanyard_certificates.upload_signed_copy(
+                company_id, request.user, certificate_id, request.FILES.get("file")
+            ),
+        )

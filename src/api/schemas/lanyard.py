@@ -103,3 +103,14 @@ class UpdateCertificateTemplateSchema(Schema):
     accepts_electronic_signature = fields.Boolean(required=False)
     active = fields.Boolean(required=False)
     notes = fields.String(required=False, allow_none=True, validate=validate.Length(max=2000))
+
+
+class CertificatePreviewSchema(Schema):
+    provider_id = fields.Integer(required=True)
+
+
+class SignCertificatesSchema(Schema):
+    certificate_ids = fields.List(fields.Integer(), required=True, validate=validate.Length(min=1, max=20))
+    accept = fields.Boolean(required=True)
+    name = fields.String(required=True, validate=validate.Length(min=2, max=128))
+    title = fields.String(required=True, validate=validate.Length(min=2, max=128))

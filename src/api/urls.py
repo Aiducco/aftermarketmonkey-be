@@ -92,6 +92,11 @@ from src.api.views.integrations import (
 )
 from src.api.views.lanyard import (
     LanyardBusinessView,
+    LanyardCertificatePdfView,
+    LanyardCertificatePreviewView,
+    LanyardCertificateSignedCopyView,
+    LanyardCertificateSignView,
+    LanyardCertificatesView,
     LanyardDocumentFileView,
     LanyardDocumentsView,
     LanyardDocumentView,
@@ -806,6 +811,23 @@ urlpatterns = [
         "lanyard/tax-details/",
         LanyardTaxDetailsView.as_view(),
         name="lanyard_tax_details",
+    ),
+    path("lanyard/certificates/", LanyardCertificatesView.as_view(), name="lanyard_certificates"),
+    path(
+        "lanyard/certificates/preview/",
+        LanyardCertificatePreviewView.as_view(),
+        name="lanyard_certificates_preview",
+    ),
+    path("lanyard/certificates/sign/", LanyardCertificateSignView.as_view(), name="lanyard_certificates_sign"),
+    path(
+        "lanyard/certificates/<int:certificate_id>/pdf/",
+        LanyardCertificatePdfView.as_view(),
+        name="lanyard_certificate_pdf",
+    ),
+    path(
+        "lanyard/certificates/<int:certificate_id>/signed-copy/",
+        LanyardCertificateSignedCopyView.as_view(),
+        name="lanyard_certificate_signed_copy",
     ),
     path(
         "lanyard/places/autocomplete/",

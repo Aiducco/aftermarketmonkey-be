@@ -17,6 +17,7 @@ from src import enums as src_enums
 from src import models as src_models
 from src.api.services import billing as billing_services
 from src.api.services import integrations as integrations_services
+from src.api.services import lanyard_certificates
 from src.integrations.services import notifications as notifications_services
 
 logger = logging.getLogger(__name__)
@@ -275,6 +276,7 @@ def catalog(company_id: int) -> list[dict]:
     """DirectBrandCatalogItem for every direct-brand provider with a Providers row, with the company's access."""
     items = []
     configs = {db.provider_id: db for db in src_models.DirectBrand.objects.all()}
+    certificates = lanyard_certificates.certificate_status_by_provider(company_id)
     for provider in _direct_brand_providers():
         direct_brand = configs.get(provider.id)
         entry = integrations_services._get_catalog_entry_for_provider(provider.id) or {}
@@ -293,6 +295,8 @@ def catalog(company_id: int) -> list[dict]:
                 "access": _access_payload(request_row, connection),
                 "company_provider_id": connection.id if connection else None,
                 "shipping_policy": shipping_policy_payload(direct_brand) if direct_brand else _empty_policy(),
+                # Lanyard resale certificate to this brand: signed, more_states, awaiting_signed_copy, or none.
+                "certificate_status": certificates.get(provider.id, "none"),
             }
         )
     return items
