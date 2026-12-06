@@ -48,3 +48,5 @@ django-pgbulk
 meilisearch
 xhtml2pdfcurl-cffi==0.16.0
 playwright==1.64.1
+boto3
+anthropic

@@ -1,0 +1,1472 @@
+"""Lanyard: a shop's verified business profile (build step 1: Settings, Lanyard).
+
+One profile per company, created as a Draft the first time someone opens it. Trade name, phone and website stay on
+Company (shared with General Info). Each place the shop operates is a CompanyLocation (shared with Shop Locations) with
+its own address, Google listing, shop type, photos and checks; the primary one must be complete to submit, the others
+are verified when filled in. The profile row holds only the legal entity's new facts. Owners and Admins (UserProfile.is_company_admin) edit and submit; Members read.
+"""
+
+import datetime
+import difflib
+import hashlib
+import logging
+import re
+import threading
+import uuid
+
+from cryptography import fernet
+from django.conf import settings
+from django.contrib.auth import models as auth_models
+from django.db import IntegrityError, close_old_connections, transaction
+from django.utils import timezone
+
+from src import models as src_models
+from src.integrations.services import (
+    google_places,
+    lanyard_ai,
+    lanyard_storage,
+    notifications,
+    smarty,
+)
+
+logger = logging.getLogger(__name__)
+
+ERROR_ADMIN_REQUIRED = "admin_required"
+ERROR_NOT_FOUND = "not_found"
+ERROR_INVALID_FIELD = "invalid_field"
+ERROR_NOT_CONFIGURED = "not_configured"
+ERROR_PROVIDER = "provider_error"
+ERROR_INCOMPLETE = "incomplete"
+ERROR_ALREADY_SUBMITTED = "already_submitted"
+
+PART_BUSINESS = "business"
+PART_LOCATION = "location"
+PART_PHOTOS = "photos"
+PART_CERTIFICATE = "certificate"
+PARTS = [PART_BUSINESS, PART_LOCATION, PART_PHOTOS, PART_CERTIFICATE]
+
+PART_TODO = "todo"
+PART_PARTIAL = "partial"
+PART_DONE = "done"
+
+DOC_RESALE_CERTIFICATE = "resale_certificate"
+DOC_SALES_TAX_PERMIT = "sales_tax_permit"
+DOC_EIN_LETTER = "ein_letter"
+DOC_PHOTO_STOREFRONT = "photo_storefront"
+DOC_PHOTO_BAYS = "photo_bays"
+DOC_PHOTO_INSIDE = "photo_inside"
+PHOTO_TYPES = [DOC_PHOTO_STOREFRONT, DOC_PHOTO_BAYS, DOC_PHOTO_INSIDE]
+CERTIFICATE_TYPES = [DOC_RESALE_CERTIFICATE, DOC_SALES_TAX_PERMIT]
+# Which certificate: the state's own form or permit, the Multistate Tax Commission one, or the Streamlined one.
+CERTIFICATE_FORMS = ["state_form", "mtc", "sst"]
+
+DOC_UPLOADED = "uploaded"
+DOC_READING = "reading"
+DOC_READ = "read"
+DOC_READ_FAILED = "read_failed"
+DOC_CONFIRMED = "confirmed"
+DOC_VERIFIED = "verified"
+
+# The certificate fields the shop confirms, in screen order (lanyard_ai reads the same keys).
+CERTIFICATE_FIELDS = [
+    "document_title",
+    "purchaser_name",
+    "purchaser_address",
+    "permit_number",
+    "signed_by",
+    "signed_on",
+    "valid_until",
+]
+
+# Business fields that must be filled for the part to be done. The Google listing is optional ("Continue without a
+# listing"); trade name, phone and website live on Company.
+_BUSINESS_REQUIRED = [
+    "trade_name",
+    "legal_name",
+    "entity_type",
+    "ein_last4",
+    "registration_state",
+    "phone",
+    "main_contact_id",
+    "ap_email",
+]
+_ADDRESS_REQUIRED = ["address1", "city", "state", "postal_code"]
+
+EVENT_CREATED = "profile_created"
+EVENT_BUSINESS_SAVED = "business_saved"
+EVENT_LISTING_LINKED = "listing_linked"
+EVENT_LISTING_UNLINKED = "listing_unlinked"
+EVENT_CHECK = "check_updated"
+EVENT_LOCATION_SAVED = "location_saved"
+EVENT_LOCATION_CREATED = "location_created"
+EVENT_DOCUMENT_UPLOADED = "document_uploaded"
+EVENT_DOCUMENT_READ = "document_read"
+EVENT_DOCUMENT_CONFIRMED = "document_confirmed"
+EVENT_SUBMITTED = "submitted"
+
+# Check states (build plan, "Check states").
+CHECK_PENDING = "pending"
+CHECK_PASSED = "passed"
+CHECK_NEEDS_REVIEW = "needs_review"
+CHECK_VERIFIED = "verified"
+CHECK_FAILED = "failed"
+CHECK_NOT_PROVIDED = "not_provided"
+CHECK_EXPIRED = "expired"
+
+# Location checks (one per location): the listing and the address.
+CHECK_GOOGLE_LISTING = "google_listing"
+CHECK_ADDRESS = "address_commercial"
+# The location's permit number looked up with the state that issued it (by a person on the state's website for
+# now; a state API later). The AI only reads the certificate; it never verifies it.
+CHECK_RESALE_PERMIT = "resale_permit"
+PROVIDER_STATE_REGISTRY = "state_registry"
+# Checked by a person on submit (from step 2, Cobalt's registry and EIN checks run here first).
+CHECK_BUSINESS_REGISTRATION = "business_registration"
+CHECK_EIN = "ein"
+PROVIDER_MANUAL = "manual"
+
+
+class LanyardError(Exception):
+    def __init__(self, message: str, error_code: str, status: int = 400, field: str | None = None):
+        super().__init__(message)
+        self.message = message
+        self.error_code = error_code
+        self.status = status
+        self.field = field
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Access
+
+
+def _profile_for(user: auth_models.User, company_id: int) -> src_models.UserProfile | None:
+    return (
+        src_models.UserProfile.objects.filter(user_id=user.id, company_id=company_id, suspended_at__isnull=True)
+        .select_related("user")
+        .first()
+    )
+
+
+def can_edit(user: auth_models.User, company_id: int) -> bool:
+    """Owners and Admins edit and submit. There is no separate Owner role: both are is_company_admin."""
+    user_profile = _profile_for(user, company_id)
+    return bool(user_profile and user_profile.is_company_admin)
+
+
+def require_editor(user: auth_models.User, company_id: int) -> None:
+    """Admin check from the DB (never from the token)."""
+    if not can_edit(user, company_id):
+        raise LanyardError("Only an owner or admin can change Lanyard", ERROR_ADMIN_REQUIRED, 403)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Profile
+
+
+def primary_location(company_id: int) -> src_models.CompanyLocation | None:
+    """The shop's main address: the primary location, else the main space's, else the oldest."""
+    locations = src_models.CompanyLocation.objects.filter(company_id=company_id)
+    location = locations.filter(is_primary=True).order_by("id").first()
+    if location:
+        return location
+    main_space = src_models.Space.objects.filter(company_id=company_id, is_main=True).first()
+    if main_space and main_space.location_id:
+        return main_space.location
+    return locations.order_by("id").first()
+
+
+def log_event(profile: src_models.LanyardProfile, actor: auth_models.User | None, action: str, **details) -> None:
+    src_models.LanyardEvent.objects.create(profile=profile, actor=actor, action=action, details=details)
+
+
+def _default_main_contact(company_id: int, user: auth_models.User) -> src_models.UserProfile | None:
+    """The person opening Lanyard when they are an admin, else the company's first admin."""
+    admins = src_models.UserProfile.objects.filter(
+        company_id=company_id, is_company_admin=True, suspended_at__isnull=True
+    ).order_by("id")
+    return admins.filter(user_id=user.id).first() or admins.first()
+
+
+def get_or_create_profile(company_id: int, user: auth_models.User) -> src_models.LanyardProfile:
+    """The company's profile, created as a Draft on first open and pre-filled from what we already know."""
+    profile = src_models.LanyardProfile.objects.filter(company_id=company_id).first()
+    if profile:
+        return profile
+    company = src_models.Company.objects.get(id=company_id)
+    location = primary_location(company_id)
+    main_contact = _default_main_contact(company_id, user)
+    registration_state = (location.state if location else None) or company.state_province
+    try:
+        with transaction.atomic():
+            profile = src_models.LanyardProfile.objects.create(
+                company_id=company_id,
+                main_contact=main_contact,
+                registration_state=(registration_state or "").strip().upper()[:8] or None,
+            )
+            prefilled = []
+            # Phone is shared with General Info; a shop that only ever gave one on its location starts with that.
+            if not company.phone and location and location.phone:
+                company.phone = location.phone
+                company.save(update_fields=["phone", "updated_at"])
+                prefilled.append("phone")
+            log_event(
+                profile,
+                user,
+                EVENT_CREATED,
+                prefilled=prefilled,
+                main_contact_id=main_contact.id if main_contact else None,
+                location_id=location.id if location else None,
+            )
+    except IntegrityError:
+        # Two first opens at once: the other request created it.
+        profile = src_models.LanyardProfile.objects.get(company_id=company_id)
+    return profile
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Payload
+
+
+def _iso(value: datetime.datetime) -> str:
+    """Timestamps are naive UTC here (USE_TZ = False, TIME_ZONE = "UTC"); say so, or browsers read them as local."""
+    return value.isoformat() + ("Z" if value.tzinfo is None else "")
+
+
+def _member_label(user_profile: src_models.UserProfile) -> str:
+    return "Admin" if user_profile.is_company_admin else "Member"
+
+
+def _member_name(user_profile: src_models.UserProfile) -> str:
+    user = user_profile.user
+    return user.get_full_name() or user.email or user.username
+
+
+def _members(company_id: int) -> list[dict]:
+    rows = (
+        src_models.UserProfile.objects.filter(company_id=company_id, suspended_at__isnull=True)
+        .select_related("user")
+        .order_by("-is_company_admin", "id")
+    )
+    return [
+        {
+            "id": row.id,
+            "name": _member_name(row),
+            "email": row.user.email,
+            "role": "Owner" if row.is_company_admin and (row.role or "") == "owner" else _member_label(row),
+        }
+        for row in rows
+    ]
+
+
+def _document_payload(document: src_models.LanyardDocument) -> dict:
+    return {
+        "id": document.id,
+        "type": document.type,
+        "status": document.status,
+        "location_id": document.location_id,
+        "state": document.state,
+        "form": document.form,
+        "number": document.number,
+        "expires_on": document.expires_on.isoformat() if document.expires_on else None,
+        "file_name": document.file_name,
+        "mime": document.mime,
+        "size": document.size,
+        "extracted": document.extracted or None,
+        "created_at": _iso(document.created_at),
+        # Short-lived (lanyard_storage.LINK_TTL_SECONDS); the screen asks GET /lanyard/documents/<id>/file/ again.
+        "file_url": lanyard_storage.link(document.file_key, document.file_name),
+    }
+
+
+def _business_payload(profile: src_models.LanyardProfile, company: src_models.Company) -> dict:
+    """The legal entity: it may be registered in a different state from where it operates."""
+    return {
+        "trade_name": company.name or None,
+        "legal_name": profile.legal_name,
+        "entity_type": profile.entity_type,
+        "ein_last4": profile.ein_last4,
+        "registration_state": profile.registration_state,
+        "founded_year": profile.founded_year,
+        "website": company.website,
+        "phone": company.phone,
+        "main_contact_id": profile.main_contact_id,
+        "ap_email": profile.ap_email,
+    }
+
+
+def company_locations(company_id: int) -> list[src_models.CompanyLocation]:
+    """Every Shop Location of the company, the primary one first."""
+    primary = primary_location(company_id)
+    others = src_models.CompanyLocation.objects.filter(company_id=company_id).order_by("id")
+    if primary is None:
+        return list(others)
+    return [primary] + list(others.exclude(id=primary.id))
+
+
+def _check_payload(check: src_models.LanyardCheck, submitted_at: datetime.datetime | None = None) -> dict:
+    """What the shop sees of a check: status, when and the note meant for it (never the internal note). `changed`:
+    the checked value changed after the last submit, so we check it again."""
+    return {
+        "status": check.status,
+        "changed": bool(check.changed_at and submitted_at and check.changed_at >= submitted_at),
+        "checked_at": _iso(check.checked_at) if check.checked_at else None,
+        "note": check.note_to_shop,
+        "evidence": check.evidence,
+    }
+
+
+def _location_status(location: dict) -> tuple[str, list[str]]:
+    """Address and shop type, and for the primary location the three photos (optional elsewhere)."""
+    keys = _ADDRESS_REQUIRED + ["location_type"]
+    missing = [key for key in keys if not location.get(key)]
+    total = len(keys)
+    if location["is_primary"]:
+        photo_types = {photo["type"] for photo in location["photos"]}
+        missing += [photo_type for photo_type in PHOTO_TYPES if photo_type not in photo_types]
+        total += len(PHOTO_TYPES)
+    return _part_status(total - len(missing), total), missing
+
+
+def _location_payload(
+    location: src_models.CompanyLocation,
+    is_primary: bool,
+    documents: list[src_models.LanyardDocument],
+    checks: list[src_models.LanyardCheck],
+    submitted_at: datetime.datetime | None = None,
+) -> dict:
+    # Newest photo of each kind wins; older files stay for the record.
+    photos = []
+    seen_photo_types = set()
+    for document in documents:
+        if document.location_id == location.id and document.type in PHOTO_TYPES:
+            if document.type not in seen_photo_types:
+                seen_photo_types.add(document.type)
+                photos.append(_document_payload(document))
+    payload = {
+        "id": location.id,
+        "label": location.label,
+        "is_primary": is_primary,
+        "address1": location.address1 or None,
+        "address2": location.address2,
+        "city": location.city or None,
+        "state": location.state or None,
+        "postal_code": location.postal_code or None,
+        "country": location.country,
+        "location_type": location.location_type,
+        "google_place_id": location.google_place_id,
+        "google_place": location.google_place,
+        "address_type": location.address_type,
+        "is_mailbox": location.is_mailbox,
+        "address_checked_at": _iso(location.address_checked_at) if location.address_checked_at else None,
+        "photos": photos,
+        "checks": {
+            check.check_key: _check_payload(check, submitted_at) for check in checks if check.location_id == location.id
+        },
+    }
+    payload["status"], payload["missing"] = _location_status(payload)
+    return payload
+
+
+def _part_status(filled: int, required: int) -> str:
+    if filled >= required:
+        return PART_DONE
+    return PART_PARTIAL if filled else PART_TODO
+
+
+def _line_street_key(address: str | None) -> str:
+    """The street number and ZIP of a one-line address ("2420 W Buckeye Rd, Phoenix, AZ 85009")."""
+    words = re.sub(r"[^a-z0-9 ]+", " ", (address or "").lower()).split()
+    number = words[0] if words and words[0].isdigit() else ""
+    zips = re.findall(r"\b(\d{5})(?:-\d{4})?\b", address or "")
+    return "{}|{}".format(number, zips[-1] if zips else "")
+
+
+def _certificate_marks(
+    document: src_models.LanyardDocument, profile: src_models.LanyardProfile, location: dict | None
+) -> dict:
+    """Per field: the value to show (confirmed, else read), how sure the read was, and a match mark for the shop."""
+    extracted = document.extracted or {}
+    read = extracted.get("fields") or {}
+    confirmed = extracted.get("confirmed") or {}
+    company = profile.company
+    fields = {}
+    for key in CERTIFICATE_FIELDS:
+        read_field = read.get(key) or {}
+        value = confirmed[key] if key in confirmed else read_field.get("value")
+        confidence = None if key in confirmed else read_field.get("confidence")
+        mark, note = None, None
+        if key == "purchaser_name" and value:
+            if _names_match(value, company.name, profile.legal_name):
+                mark, note = "ok", "Matches your legal name"
+            else:
+                mark, note = "warn", "Different from your legal name"
+        elif key == "purchaser_address" and value:
+            line_key = _line_street_key(value)
+            if location and line_key != "|" and _street_key(location["address1"], location["postal_code"]) == line_key:
+                mark, note = "ok", "Matches this location"
+            else:
+                mark, note = "warn", "Not this location's address"
+        elif key == "valid_until" and value:
+            try:
+                expired = datetime.date.fromisoformat(value) < timezone.now().date()
+            except ValueError:
+                expired = False
+            if expired:
+                mark, note = "warn", "Expired"
+        if mark is None and confidence:
+            mark, note = ("ok", "Read clearly") if confidence == "high" else ("warn", "Please check")
+        fields[key] = {"value": value, "confidence": confidence, "mark": mark, "note": note}
+    read_state = (read.get("issuing_state") or {}).get("value")
+    return {
+        "fields": fields,
+        "read_state": read_state,
+        "state_matches": (read_state or "").upper() == (document.state or "").upper() if read_state else None,
+        "is_certificate": extracted.get("is_certificate"),
+        "read_error": extracted.get("error"),
+    }
+
+
+def _certificates(profile: src_models.LanyardProfile, documents: list, locations: list[dict]) -> list[dict]:
+    """The newest certificate for each location, with the fields to confirm and their match marks."""
+    by_id = {location["id"]: location for location in locations}
+    newest = {}
+    for document in documents:
+        if document.type in CERTIFICATE_TYPES and document.location_id in by_id:
+            newest.setdefault(document.location_id, document)
+    return [
+        {**_document_payload(document), **_certificate_marks(document, profile, by_id[location_id])}
+        for location_id, document in newest.items()
+    ]
+
+
+def _certificate_locations(locations: list[dict], certificates: list[dict]) -> list[dict]:
+    """Each location's certificate: the primary location's is required to submit, the others are optional and each
+    shows its own status, with its own permit lookup."""
+    by_location = {certificate["location_id"]: certificate for certificate in certificates}
+    entries = []
+    for location in locations:
+        certificate = by_location.get(location["id"])
+        entries.append(
+            {
+                "location_id": location["id"],
+                "label": location["label"],
+                "state": location["state"],
+                "required": location["is_primary"],
+                "certificate_id": certificate["id"] if certificate else None,
+                "status": certificate["status"] if certificate else None,
+                "permit_check": location["checks"].get(CHECK_RESALE_PERMIT),
+            }
+        )
+    return entries
+
+
+def _parts(business: dict, locations: list[dict], certificate_locations: list[dict]) -> list[dict]:
+    """Business, the primary location (address and shop type), its photos, and its certificate."""
+    business_missing = [key for key in _BUSINESS_REQUIRED if not business.get(key)]
+    business_filled = [key for key in _BUSINESS_REQUIRED if business.get(key)]
+
+    primary = locations[0] if locations else None
+    location_keys = _ADDRESS_REQUIRED + ["location_type"]
+    location_missing = [key for key in location_keys if not (primary or {}).get(key)]
+    photo_types = {photo["type"] for photo in (primary or {}).get("photos", [])}
+    photos_missing = [photo_type for photo_type in PHOTO_TYPES if photo_type not in photo_types]
+
+    required = [entry for entry in certificate_locations if entry["required"]]
+    certificate_done = any(entry["status"] in (DOC_CONFIRMED, DOC_VERIFIED) for entry in required)
+    started = any(entry["status"] for entry in required)
+    certificate_status = PART_DONE if certificate_done else (PART_PARTIAL if started else PART_TODO)
+
+    return [
+        {
+            "key": PART_BUSINESS,
+            "status": _part_status(len(business_filled), len(_BUSINESS_REQUIRED)),
+            "missing": business_missing,
+        },
+        {
+            "key": PART_LOCATION,
+            "status": _part_status(len(location_keys) - len(location_missing), len(location_keys)),
+            "missing": location_missing,
+        },
+        {
+            "key": PART_PHOTOS,
+            "status": _part_status(len(PHOTO_TYPES) - len(photos_missing), len(PHOTO_TYPES)),
+            "missing": photos_missing,
+        },
+        {
+            "key": PART_CERTIFICATE,
+            "status": certificate_status,
+            "missing": [] if certificate_done else ["certificate"],
+        },
+    ]
+
+
+def _prefilled(business: dict, locations: list[dict], company: src_models.Company, profile) -> list[dict]:
+    """What came from elsewhere, and from where (Overview's "Filled in for you")."""
+    items = []
+    if business.get("trade_name") or business.get("phone") or business.get("website"):
+        items.append({"key": "trade_name_phone_website", "source": "general_info"})
+    if locations:
+        items.append({"key": "address", "source": "shop_locations"})
+    elif company.city:
+        items.append({"key": "address", "source": "signup"})
+    if any(location["google_place_id"] for location in locations):
+        items.append({"key": "google_listing", "source": "google"})
+    if profile.main_contact_id:
+        items.append({"key": "main_contact", "source": "members"})
+    return items
+
+
+def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) -> dict:
+    company = profile.company
+    documents = list(profile.documents.order_by("-created_at", "-id"))
+    checks = list(profile.checks.all())
+    locations = [
+        _location_payload(location, index == 0, documents, checks, profile.submitted_at)
+        for index, location in enumerate(company_locations(profile.company_id))
+    ]
+    certificates = _certificates(profile, documents, locations)
+    certificate_locations = _certificate_locations(locations, certificates)
+    ein_letter_row = next((document for document in documents if document.type == DOC_EIN_LETTER), None)
+
+    business = _business_payload(profile, company)
+    parts = _parts(business, locations, certificate_locations)
+    submitted_by = profile.submitted_by
+    return {
+        "id": profile.id,
+        "status": profile.status,
+        "level": profile.level,
+        "can_edit": can_edit(user, profile.company_id),
+        "company_name": company.name,
+        "business": business,
+        "locations": locations,
+        # What sign-up gave us, to start the first location when the shop has none.
+        "signup_address": {
+            "city": company.city or None,
+            "state": company.state_province or None,
+            "postal_code": company.postal_code or None,
+        },
+        # Newest certificate per location, and each location's certificate status (the primary's is required).
+        "certificates": certificates,
+        "certificate_locations": certificate_locations,
+        "ein_letter": _document_payload(ein_letter_row) if ein_letter_row else None,
+        "parts": parts,
+        "parts_done": sum(1 for part in parts if part["status"] == PART_DONE),
+        "prefilled": _prefilled(business, locations, company, profile),
+        "members": _members(profile.company_id),
+        "checks": {
+            check.check_key: _check_payload(check, profile.submitted_at)
+            for check in checks
+            if check.location_id is None
+        },
+        "updated_at": _iso(profile.updated_at),
+        "submitted_at": _iso(profile.submitted_at) if profile.submitted_at else None,
+        "submitted_by_name": (submitted_by.get_full_name() or submitted_by.email) if submitted_by else None,
+        "started": profile.events.exclude(action=EVENT_CREATED).exists(),
+    }
+
+
+def get_profile(company_id: int, user: auth_models.User) -> dict:
+    profile = get_or_create_profile(company_id, user)
+    return profile_payload(profile, user)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# EIN
+
+
+def _fernet() -> fernet.Fernet:
+    key = getattr(settings, "LANYARD_FERNET_KEY", "")
+    if not key:
+        raise LanyardError("We can't store an EIN right now. Please try again later.", ERROR_NOT_CONFIGURED, 503)
+    return fernet.Fernet(key.encode() if isinstance(key, str) else key)
+
+
+def _normalize_ein(raw: str) -> str:
+    digits = re.sub(r"\D", "", raw or "")
+    if len(digits) != 9:
+        raise LanyardError("An EIN has 9 digits, like 12-3456789", ERROR_INVALID_FIELD, 400, field="ein")
+    return digits
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Business
+
+
+def _clean(value: str | None) -> str | None:
+    if value is None:
+        return None
+    return value.strip() or None
+
+
+def _phone_digits(value: str | None) -> str:
+    return re.sub(r"\D", "", value or "")
+
+
+def update_business(company_id: int, user: auth_models.User, data: dict) -> dict:
+    """Saves the Business section. Trade name, phone and website go to Company (shared with General Info); the rest
+    to the profile. Fields not sent are left as they are."""
+    require_editor(user, company_id)
+    since = timezone.now()
+    profile = get_or_create_profile(company_id, user)
+    company = profile.company
+    changed = []
+
+    if "phone" in data:
+        phone = _clean(data["phone"])
+        if phone and len(_phone_digits(phone)) < 10:
+            raise LanyardError("Enter a phone number with area code", ERROR_INVALID_FIELD, 400, field="phone")
+    if "main_contact_id" in data and data["main_contact_id"] is not None:
+        if not src_models.UserProfile.objects.filter(
+            id=data["main_contact_id"], company_id=company_id, suspended_at__isnull=True
+        ).exists():
+            raise LanyardError("Pick someone from your team", ERROR_INVALID_FIELD, 400, field="main_contact_id")
+    ein_digits = _normalize_ein(data["ein"]) if _clean(data.get("ein")) else None
+
+    with transaction.atomic():
+        company_fields = []
+        if "trade_name" in data and _clean(data["trade_name"]) and _clean(data["trade_name"]) != company.name:
+            company.name = _clean(data["trade_name"])
+            company_fields.append("name")
+        for key in ("phone", "website"):
+            if key in data and _clean(data[key]) != getattr(company, key):
+                setattr(company, key, _clean(data[key]))
+                company_fields.append(key)
+        if company_fields:
+            company.save(update_fields=company_fields + ["updated_at"])
+            changed += ["trade_name" if key == "name" else key for key in company_fields]
+
+        for key in ("legal_name", "entity_type", "ap_email"):
+            if key in data and _clean(data[key]) != getattr(profile, key):
+                setattr(profile, key, _clean(data[key]))
+                changed.append(key)
+        if "registration_state" in data:
+            state = (_clean(data["registration_state"]) or "").upper() or None
+            if state != profile.registration_state:
+                profile.registration_state = state
+                changed.append("registration_state")
+        if "founded_year" in data and data["founded_year"] != profile.founded_year:
+            profile.founded_year = data["founded_year"]
+            changed.append("founded_year")
+        if "main_contact_id" in data and data["main_contact_id"] != profile.main_contact_id:
+            profile.main_contact_id = data["main_contact_id"]
+            changed.append("main_contact_id")
+        if ein_digits and ein_digits != _decrypt_ein(profile):
+            profile.ein_encrypted = _fernet().encrypt(ein_digits.encode()).decode()
+            profile.ein_last4 = ein_digits[-4:]
+            changed.append("ein")
+        profile.save()
+
+        # Listing checks compare names; a new trade or legal name runs them again on the stored listings (no call).
+        if {"trade_name", "legal_name"} & set(changed):
+            for location in company_locations(company_id):
+                if location.google_place:
+                    _run_listing_check(profile, location, location.google_place)
+        # After submit, a new legal name, entity, state or EIN goes back to a person.
+        if profile.submitted_at and {"legal_name", "entity_type", "registration_state", "ein"} & set(changed):
+            _queue_business_checks(profile)
+        log_event(profile, user, EVENT_BUSINESS_SAVED, fields=changed)
+    _report_changes(profile, since)
+    return profile_payload(profile, user)
+
+
+def _decrypt_ein(profile: src_models.LanyardProfile) -> str:
+    if not profile.ein_encrypted:
+        return ""
+    try:
+        return _fernet().decrypt(profile.ein_encrypted.encode()).decode()
+    except (fernet.InvalidToken, LanyardError):
+        return ""
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Google listing
+
+
+def search_places(company_id: int, user: auth_models.User, query: str, session_token: str) -> dict:
+    require_editor(user, company_id)
+    if not google_places.is_configured():
+        return {"available": False, "suggestions": []}
+    query = (query or "").strip()
+    if len(query) < 3:
+        return {"available": True, "suggestions": []}
+    try:
+        return {"available": True, "suggestions": google_places.autocomplete(query, session_token)}
+    except google_places.GooglePlacesError as e:
+        raise LanyardError(str(e), ERROR_PROVIDER, 502)
+
+
+_NAME_SUFFIXES = {"llc", "inc", "corp", "corporation", "co", "company", "ltd", "lp", "llp", "pllc", "the"}
+
+
+def _name_key(name: str | None) -> str:
+    words = re.sub(r"[^a-z0-9 ]+", " ", (name or "").lower()).split()
+    return " ".join(word for word in words if word not in _NAME_SUFFIXES)
+
+
+def _names_match(listing_name: str, *names: str | None) -> bool:
+    listing_key = _name_key(listing_name)
+    for name in names:
+        key = _name_key(name)
+        if not key or not listing_key:
+            continue
+        if key in listing_key or listing_key in key:
+            return True
+        if difflib.SequenceMatcher(None, key, listing_key).ratio() >= 0.75:
+            return True
+    return False
+
+
+def _street_key(address1: str | None, postal_code: str | None) -> str:
+    words = re.sub(r"[^a-z0-9 ]+", " ", (address1 or "").lower()).split()
+    number = words[0] if words and words[0].isdigit() else ""
+    return "{}|{}".format(number, (postal_code or "")[:5])
+
+
+def _write_check(
+    profile: src_models.LanyardProfile, location_id: int | None, check_key: str, defaults: dict
+) -> src_models.LanyardCheck:
+    """Writes one check. After submit, a check whose checked value changes, or that is new, is marked changed: the
+    shop sees "Changed, we'll check it again" and our staff hear about it (see _report_changes)."""
+    existing = src_models.LanyardCheck.objects.filter(
+        profile=profile, location_id=location_id, check_key=check_key
+    ).first()
+    submitted = profile.status != src_models.LanyardProfile.STATUS_DRAFT and profile.submitted_at is not None
+    if submitted and (existing is None or existing.value_checked != defaults.get("value_checked")):
+        defaults = {**defaults, "changed_at": timezone.now()}
+    check, _ = src_models.LanyardCheck.objects.update_or_create(
+        profile=profile, location_id=location_id, check_key=check_key, defaults=defaults
+    )
+    return check
+
+
+def _report_changes(profile: src_models.LanyardProfile, since: datetime.datetime) -> None:
+    """After an edit to a submitted Lanyard: one staff notice listing the checks it sent back (none if nothing did)."""
+    if profile.status == src_models.LanyardProfile.STATUS_DRAFT or profile.submitted_at is None:
+        return
+    check_ids = list(profile.checks.filter(changed_at__gte=since).values_list("id", flat=True))
+    if check_ids:
+        transaction.on_commit(lambda: _notify_change_in_background(profile.id, check_ids))
+
+
+def _run_listing_check(
+    profile: src_models.LanyardProfile, location: src_models.CompanyLocation, place: dict
+) -> src_models.LanyardCheck:
+    """Google listing at that address, open (Level 2), per location: open, the location's address and a name like the
+    trade or legal name passes; anything else goes to our review with a note, and never blocks the shop."""
+    company = profile.company
+    parts = place.get("address_parts") or {}
+    is_open = place.get("business_status") == "OPERATIONAL"
+    name_ok = _names_match(place.get("name"), company.name, profile.legal_name)
+    address_known = bool(location.address1)
+    address_ok = (not address_known) or _street_key(location.address1, location.postal_code) == _street_key(
+        parts.get("address1"), parts.get("postal_code")
+    )
+    notes = []
+    if not is_open:
+        notes.append("Google shows this listing as not open.")
+    if not name_ok:
+        notes.append("The name on Google is different from your business name.")
+    if not address_ok:
+        notes.append("The address on Google is different from this address.")
+    status = CHECK_PASSED if (is_open and name_ok and address_ok) else CHECK_NEEDS_REVIEW
+    check = _write_check(
+        profile,
+        location.id,
+        CHECK_GOOGLE_LISTING,
+        {
+            "level": 2,
+            "status": status,
+            "provider": "google_places",
+            "value_checked": {
+                "place_id": place.get("place_id"),
+                "trade_name": company.name,
+                "legal_name": profile.legal_name,
+                "address1": location.address1,
+                "postal_code": location.postal_code,
+            },
+            "evidence": {
+                "name": place.get("name"),
+                "address": place.get("address"),
+                "business_status": place.get("business_status"),
+                "name_matches": name_ok,
+                "address_matches": address_ok if address_known else None,
+            },
+            "checked_at": timezone.now(),
+            "note_to_shop": " ".join(notes) or None,
+        },
+    )
+    log_event(profile, None, EVENT_CHECK, check_key=CHECK_GOOGLE_LISTING, location_id=location.id, status=status)
+    return check
+
+
+def _location_for(company_id: int, location_id: int) -> src_models.CompanyLocation:
+    location = src_models.CompanyLocation.objects.filter(id=location_id, company_id=company_id).first()
+    if location is None:
+        raise LanyardError("Location not found", ERROR_NOT_FOUND, 404)
+    return location
+
+
+def _place_details(place_id: str, session_token: str | None) -> dict:
+    if not google_places.is_configured():
+        raise LanyardError("Business search isn't available yet", ERROR_NOT_CONFIGURED, 503)
+    try:
+        return google_places.details(place_id, session_token)
+    except google_places.GooglePlacesError as e:
+        raise LanyardError(str(e), ERROR_PROVIDER, 502)
+
+
+def _require_unlinked(company_id: int, place_id: str, location_id: int | None = None) -> None:
+    """One listing belongs to one place: the same listing on two locations would make both checks meaningless."""
+    other = (
+        src_models.CompanyLocation.objects.filter(company_id=company_id, google_place_id=place_id)
+        .exclude(id=location_id)
+        .first()
+    )
+    if other:
+        raise LanyardError(
+            "That listing is already linked to {}".format(other.label), ERROR_INVALID_FIELD, 400, field="place_id"
+        )
+
+
+def _fill_company_from_place(company: src_models.Company, place: dict) -> list[str]:
+    """Website and phone, shared with General Info, when the company has none yet."""
+    filled = []
+    if not company.website and place.get("website"):
+        company.website = place["website"]
+        filled.append("website")
+    if not company.phone and place.get("phone"):
+        company.phone = place["phone"]
+        filled.append("phone")
+    if filled:
+        company.save(update_fields=filled + ["updated_at"])
+    return filled
+
+
+def set_listing(
+    company_id: int, user: auth_models.User, location_id: int, place_id: str, session_token: str | None
+) -> dict:
+    """Links a location's Google listing: stores it on the location, fills the company's website and phone when
+    empty, and runs the listing check for that location."""
+    require_editor(user, company_id)
+    since = timezone.now()
+    location = _location_for(company_id, location_id)
+    _require_unlinked(company_id, place_id, location.id)
+    profile = get_or_create_profile(company_id, user)
+    place = _place_details(place_id, session_token)
+    with transaction.atomic():
+        filled = _fill_company_from_place(profile.company, place)
+        location.google_place_id = place["place_id"]
+        location.google_place = place
+        location.save(update_fields=["google_place_id", "google_place", "updated_at"])
+        profile.save(update_fields=["updated_at"])
+        _run_listing_check(profile, location, place)
+        log_event(
+            profile, user, EVENT_LISTING_LINKED, location_id=location.id, place_id=place["place_id"], filled=filled
+        )
+    _report_changes(profile, since)
+    return profile_payload(profile, user)
+
+
+def clear_listing(company_id: int, user: auth_models.User, location_id: int) -> dict:
+    """Unlinks a location's listing ("Change" or "Not on Google"); its check goes back to not provided."""
+    require_editor(user, company_id)
+    since = timezone.now()
+    location = _location_for(company_id, location_id)
+    profile = get_or_create_profile(company_id, user)
+    with transaction.atomic():
+        old_place_id = location.google_place_id
+        location.google_place_id = None
+        location.google_place = None
+        location.save(update_fields=["google_place_id", "google_place", "updated_at"])
+        profile.save(update_fields=["updated_at"])
+        if profile.checks.filter(location=location, check_key=CHECK_GOOGLE_LISTING).exists():
+            _write_check(
+                profile,
+                location.id,
+                CHECK_GOOGLE_LISTING,
+                {
+                    "status": CHECK_NOT_PROVIDED,
+                    "checked_at": timezone.now(),
+                    "note_to_shop": None,
+                    "value_checked": None,
+                },
+            )
+        log_event(profile, user, EVENT_LISTING_UNLINKED, location_id=location.id, place_id=old_place_id)
+    _report_changes(profile, since)
+    return profile_payload(profile, user)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Location and the address check
+
+_US_STATES = {
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA",
+    "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK", "OR",
+    "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY", "PR",
+}  # fmt: skip
+_ADDRESS_FIELDS = ["address1", "address2", "city", "state", "postal_code"]
+
+
+def _address_note(result: dict) -> str | None:
+    """What the shop sees when the address needs a person: the fact only (the screen says who looks, and when)."""
+    if result.get("is_mailbox"):
+        return "This looks like a mailbox store."
+    if result.get("address_type") == "residential":
+        return "This looks like a home address."
+    return None
+
+
+def _address_value(location: src_models.CompanyLocation) -> dict:
+    return {key: (getattr(location, key) or "").strip().upper() for key in _ADDRESS_FIELDS}
+
+
+def _run_address_check(profile: src_models.LanyardProfile, location: src_models.CompanyLocation) -> None:
+    """Commercial address, not a mailbox store (Level 2), per location. Smarty answers once per address value: the answer is kept
+    on the location. Without Smarty, or when it fails, the check waits for our review and never blocks the shop."""
+    value = _address_value(location)
+    stored = location.address_check or {}
+    result = stored.get("result") if stored.get("value") == value else None
+    provider = "smarty" if smarty.is_configured() else None
+    if result is None and smarty.is_configured():
+        try:
+            result = smarty.check_address(
+                location.address1, location.address2, location.city, location.state, location.postal_code
+            )
+        except smarty.SmartyError:
+            result = None
+        if result is not None:
+            location.address_check = {"value": value, "result": result}
+            location.address_type = result["address_type"]
+            location.is_mailbox = result["is_mailbox"]
+            location.address_checked_at = timezone.now()
+            location.save(
+                update_fields=["address_check", "address_type", "is_mailbox", "address_checked_at", "updated_at"]
+            )
+
+    if result is None:
+        status, note = CHECK_PENDING, None
+    elif not result.get("found"):
+        status, note = CHECK_NEEDS_REVIEW, "We couldn't find this address."
+    elif result["address_type"] == "commercial" and result["is_mailbox"] is False:
+        status, note = CHECK_PASSED, None
+    else:
+        status, note = CHECK_NEEDS_REVIEW, _address_note(result)
+    _write_check(
+        profile,
+        location.id,
+        CHECK_ADDRESS,
+        {
+            "level": 2,
+            "status": status,
+            "provider": provider,
+            "value_checked": value,
+            "evidence": (
+                {"address_type": result["address_type"], "is_mailbox": result["is_mailbox"], "found": result["found"]}
+                if result
+                else None
+            ),
+            "checked_at": timezone.now() if result else None,
+            "note_to_shop": note,
+        },
+    )
+    log_event(profile, None, EVENT_CHECK, check_key=CHECK_ADDRESS, location_id=location.id, status=status)
+
+
+def _clean_address(data: dict) -> dict:
+    """The address fields sent, trimmed and validated (US state, 5 or 9 digit ZIP, required ones not blank)."""
+    cleaned = {key: _clean(data.get(key)) for key in _ADDRESS_FIELDS if key in data}
+    if cleaned.get("state"):
+        cleaned["state"] = cleaned["state"].upper()
+        if cleaned["state"] not in _US_STATES:
+            raise LanyardError("Pick a US state", ERROR_INVALID_FIELD, 400, field="state")
+    if cleaned.get("postal_code") and not re.fullmatch(r"\d{5}(-?\d{4})?", cleaned["postal_code"]):
+        raise LanyardError("Enter a 5-digit ZIP code", ERROR_INVALID_FIELD, 400, field="postal_code")
+    for key in _ADDRESS_REQUIRED:
+        if key in cleaned and not cleaned[key]:
+            raise LanyardError("This field is required", ERROR_INVALID_FIELD, 400, field=key)
+    return cleaned
+
+
+def _apply_address(location: src_models.CompanyLocation, cleaned: dict) -> bool:
+    """Writes the address fields; True when the address changed (its stored check no longer applies)."""
+    before = _address_value(location) if location.pk else None
+    for key, value in cleaned.items():
+        setattr(location, key, value if key == "address2" else (value or ""))
+    changed = before != _address_value(location)
+    if changed:
+        location.address_type = None
+        location.is_mailbox = None
+        location.address_checked_at = None
+    return changed
+
+
+def _run_location_checks(profile: src_models.LanyardProfile, location: src_models.CompanyLocation) -> None:
+    _run_address_check(profile, location)
+    if location.google_place:
+        _run_listing_check(profile, location, location.google_place)
+
+
+def update_location(company_id: int, user: auth_models.User, location_id: int, data: dict) -> dict:
+    """Saves one location (shared with Shop Locations): its address, name and shop type. A new address runs the
+    address check and, with a linked listing, the listing check again."""
+    require_editor(user, company_id)
+    since = timezone.now()
+    location = _location_for(company_id, location_id)
+    profile = get_or_create_profile(company_id, user)
+    cleaned = _clean_address(data)
+    with transaction.atomic():
+        address_changed = _apply_address(location, cleaned)
+        if "location_type" in data:
+            location.location_type = data["location_type"]
+        if _clean(data.get("label")):
+            location.label = _clean(data["label"])
+        location.save()
+        profile.save(update_fields=["updated_at"])
+        log_event(
+            profile,
+            user,
+            EVENT_LOCATION_SAVED,
+            location_id=location.id,
+            fields=sorted(set(data) - {"place_id", "session_token"}),
+            address_changed=address_changed,
+        )
+        has_check = profile.checks.filter(location=location, check_key=CHECK_ADDRESS).exists()
+        if address_changed or not has_check:
+            _run_location_checks(profile, location)
+    _report_changes(profile, since)
+    return profile_payload(profile, user)
+
+
+def create_location(company_id: int, user: auth_models.User, data: dict) -> dict:
+    """Adds a location (it shows in Shop Locations too), from a Google listing, an address, or both (typed fields
+    win over the listing's). The company's first location becomes its primary one."""
+    require_editor(user, company_id)
+    since = timezone.now()
+    profile = get_or_create_profile(company_id, user)
+    if data.get("place_id"):
+        _require_unlinked(company_id, data["place_id"])
+    place = _place_details(data["place_id"], data.get("session_token")) if data.get("place_id") else None
+    from_place = {key: value for key, value in ((place or {}).get("address_parts") or {}).items() if value}
+    cleaned = _clean_address({**{key: from_place.get(key) for key in _ADDRESS_FIELDS}, **data})
+    missing = [key for key in _ADDRESS_REQUIRED if not cleaned.get(key)]
+    if missing:
+        message = "That listing has no full street address. Type it below." if place else "This field is required"
+        raise LanyardError(message, ERROR_INVALID_FIELD, 400, field=missing[0])
+
+    company = profile.company
+    is_first = not src_models.CompanyLocation.objects.filter(company_id=company_id).exists()
+    count = src_models.CompanyLocation.objects.filter(company_id=company_id).count()
+    with transaction.atomic():
+        location = src_models.CompanyLocation(
+            company_id=company_id,
+            label=_clean(data.get("label"))
+            or ("Main shop" if is_first else cleaned.get("city") or "Location {}".format(count + 1)),
+            name=company.name,
+            is_primary=is_first,
+            country="US",
+            phone=(place or {}).get("phone") or (company.phone if is_first else None),
+            location_type=data.get("location_type"),
+        )
+        _apply_address(location, cleaned)
+        filled = []
+        if place:
+            location.google_place_id = place["place_id"]
+            location.google_place = place
+            filled = _fill_company_from_place(company, place)
+        location.save()
+        profile.save(update_fields=["updated_at"])
+        log_event(
+            profile,
+            user,
+            EVENT_LOCATION_CREATED,
+            location_id=location.id,
+            place_id=place["place_id"] if place else None,
+            filled=filled,
+        )
+        _run_location_checks(profile, location)
+    _report_changes(profile, since)
+    return profile_payload(profile, user)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Documents
+
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+_IMAGE_MIMES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/heic": "heic"}
+_PDF_MIMES = {"application/pdf": "pdf"}
+DOCUMENT_TYPES = PHOTO_TYPES + CERTIFICATE_TYPES + [DOC_EIN_LETTER]
+
+
+def _sniff_mime(head: bytes) -> str | None:
+    """The file's real type from its first bytes; the browser's claim is not trusted."""
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head[4:8] == b"ftyp" and head[8:12] in (b"heic", b"heix", b"mif1", b"msf1", b"heif"):
+        return "image/heic"
+    if head.startswith(b"%PDF-"):
+        return "application/pdf"
+    return None
+
+
+def upload_document(
+    company_id: int,
+    user: auth_models.User,
+    document_type: str,
+    upload,
+    location_id: int | None = None,
+    form: str | None = None,
+) -> dict:
+    """Stores one file privately and records it. The newest file of each type is the one the profile uses (photos
+    and certificates: per location); older ones stay for the record. Photos and certificates need their location; a
+    certificate is for that location's state. It is read after the upload commits, when reading is set up."""
+    require_editor(user, company_id)
+    if document_type not in DOCUMENT_TYPES:
+        raise LanyardError("Unknown document type", ERROR_INVALID_FIELD, 400, field="type")
+    location, state = None, None
+    if document_type in PHOTO_TYPES or document_type in CERTIFICATE_TYPES:
+        if not location_id:
+            raise LanyardError("Which location is this for?", ERROR_INVALID_FIELD, 400, field="location_id")
+        location = _location_for(company_id, location_id)
+    if document_type in CERTIFICATE_TYPES:
+        state = (location.state or "").upper()
+        if state not in _US_STATES:
+            raise LanyardError("Add this location's address first", ERROR_INVALID_FIELD, 400, field="location_id")
+        if form not in CERTIFICATE_FORMS:
+            raise LanyardError("Pick which certificate this is", ERROR_INVALID_FIELD, 400, field="form")
+    else:
+        form = None
+    if not lanyard_storage.is_configured():
+        raise LanyardError("File uploads aren't set up yet", ERROR_NOT_CONFIGURED, 503)
+    if upload is None:
+        raise LanyardError("Choose a file to upload", ERROR_INVALID_FIELD, 400, field="file")
+    if upload.size > MAX_UPLOAD_BYTES:
+        raise LanyardError("That file is over 15 MB", ERROR_INVALID_FIELD, 400, field="file")
+    data = upload.read()
+    mime = _sniff_mime(data[:16])
+    allowed = _IMAGE_MIMES if document_type in PHOTO_TYPES else {**_PDF_MIMES, **_IMAGE_MIMES}
+    if mime not in allowed:
+        message = "Upload a photo (JPG, PNG, WebP or HEIC)" if document_type in PHOTO_TYPES else "Upload a PDF or photo"
+        raise LanyardError(message, ERROR_INVALID_FIELD, 400, field="file")
+
+    profile = get_or_create_profile(company_id, user)
+    key = "lanyard/{}/{}.{}".format(company_id, uuid.uuid4().hex, allowed[mime])
+    try:
+        lanyard_storage.put(key, data, mime)
+    except lanyard_storage.LanyardStorageError as e:
+        raise LanyardError(str(e), ERROR_PROVIDER, 502)
+    will_read = document_type in CERTIFICATE_TYPES and lanyard_ai.is_configured() and mime != "image/heic"
+    with transaction.atomic():
+        document = src_models.LanyardDocument.objects.create(
+            profile=profile,
+            location=location,
+            type=document_type,
+            state=state,
+            form=form,
+            file_key=key,
+            file_name=(upload.name or "")[:255] or None,
+            mime=mime,
+            size=len(data),
+            sha256=hashlib.sha256(data).hexdigest(),
+            status=DOC_READING if will_read else DOC_UPLOADED,
+            uploaded_by=user,
+        )
+        profile.save(update_fields=["updated_at"])
+        log_event(
+            profile,
+            user,
+            EVENT_DOCUMENT_UPLOADED,
+            document_id=document.id,
+            type=document_type,
+            location_id=location.id if location else None,
+            state=state,
+        )
+        if will_read:
+            transaction.on_commit(lambda: _read_in_background(document.id))
+    return profile_payload(profile, user)
+
+
+def _read_in_background(document_id: int) -> None:
+    """No job queue here: a daemon thread reads the certificate; the screen polls GET /lanyard/ meanwhile. A read
+    left in `reading` (the process restarted) is picked up again by read_document from a shell or command."""
+
+    def _run() -> None:
+        close_old_connections()
+        try:
+            read_document(document_id)
+        except Exception:
+            logger.exception("Lanyard certificate read crashed for document %s", document_id)
+        finally:
+            close_old_connections()
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def read_document(document_id: int) -> None:
+    """Reads a certificate with lanyard_ai and stores what it found; a failed read leaves the fields for the shop."""
+    document = src_models.LanyardDocument.objects.select_related("profile").get(id=document_id)
+    if document.status != DOC_READING:
+        return
+    try:
+        extracted = lanyard_ai.read_certificate(lanyard_storage.read(document.file_key), document.mime, document.state)
+        status = DOC_READ
+    except (lanyard_ai.LanyardAIError, lanyard_storage.LanyardStorageError, OSError) as e:
+        extracted, status = {"error": str(e)}, DOC_READ_FAILED
+    # Only the read writes here; a shop that replaced or confirmed the file meanwhile keeps its version.
+    updated = src_models.LanyardDocument.objects.filter(id=document.id, status=DOC_READING).update(
+        extracted=extracted, status=status, updated_at=timezone.now()
+    )
+    if updated:
+        log_event(document.profile, None, EVENT_DOCUMENT_READ, document_id=document.id, status=status)
+
+
+def confirm_certificate(company_id: int, user: auth_models.User, document_id: int, data: dict) -> dict:
+    """The shop confirms (or corrects) what was read; the certificate then counts for its location. The AI read is
+    only a convenience: the permit number is looked up with the state (check resale_permit, pending until then),
+    and a person checks the file after submit."""
+    require_editor(user, company_id)
+    since = timezone.now()
+    document = src_models.LanyardDocument.objects.filter(
+        id=document_id, profile__company_id=company_id, type__in=CERTIFICATE_TYPES
+    ).first()
+    if document is None:
+        raise LanyardError("Certificate not found", ERROR_NOT_FOUND, 404)
+    if document.status == DOC_READING:
+        raise LanyardError("We're still reading this file", ERROR_INVALID_FIELD, 409)
+    fields = {key: _clean(data.get(key)) for key in CERTIFICATE_FIELDS}
+    for key in ("purchaser_name", "permit_number"):
+        if not fields[key]:
+            raise LanyardError("This field is required", ERROR_INVALID_FIELD, 400, field=key)
+    dates = {}
+    for key in ("signed_on", "valid_until"):
+        if fields[key]:
+            try:
+                dates[key] = datetime.date.fromisoformat(fields[key])
+            except ValueError:
+                raise LanyardError("Use a date like 2027-03-31", ERROR_INVALID_FIELD, 400, field=key)
+    if dates.get("valid_until") and dates["valid_until"] < timezone.now().date():
+        raise LanyardError(
+            "This certificate has expired. Upload a current one.", ERROR_INVALID_FIELD, 400, field="valid_until"
+        )
+    profile = document.profile
+    with transaction.atomic():
+        document.extracted = {**(document.extracted or {}), "confirmed": fields}
+        document.number = fields["permit_number"][:64]
+        document.issued_on = dates.get("signed_on")
+        document.expires_on = dates.get("valid_until")
+        document.status = DOC_CONFIRMED
+        document.save()
+        if document.location_id:
+            _queue_permit_check(profile, document)
+        profile.save(update_fields=["updated_at"])
+        log_event(profile, user, EVENT_DOCUMENT_CONFIRMED, document_id=document.id, state=document.state)
+    _report_changes(profile, since)
+    return profile_payload(profile, user)
+
+
+def _queue_check(
+    profile: src_models.LanyardProfile,
+    location_id: int | None,
+    check_key: str,
+    value: dict,
+    compare: tuple[str, ...],
+    provider: str,
+) -> None:
+    """A check a person settles (later an API): pending until then. Kept as it is while the compared values are
+    unchanged, so an earlier result stands; a change sends it back to pending."""
+    existing = src_models.LanyardCheck.objects.filter(
+        profile=profile, location_id=location_id, check_key=check_key
+    ).first()
+    if existing and all((existing.value_checked or {}).get(key) == value.get(key) for key in compare):
+        if existing.value_checked != value:
+            existing.value_checked = value
+            existing.save(update_fields=["value_checked"])
+        return
+    _write_check(
+        profile,
+        location_id,
+        check_key,
+        {
+            "level": 2,
+            "status": CHECK_PENDING,
+            "provider": provider,
+            "value_checked": value,
+            "evidence": None,
+            "checked_by": None,
+            "checked_at": None,
+            "note_to_shop": None,
+        },
+    )
+    log_event(profile, None, EVENT_CHECK, check_key=check_key, location_id=location_id, status=CHECK_PENDING)
+
+
+def _queue_permit_check(profile: src_models.LanyardProfile, document: src_models.LanyardDocument) -> None:
+    """The location's permit number looked up with the state (by a person on the state's website for now)."""
+    value = {
+        "state": document.state,
+        "permit_number": document.number,
+        "purchaser_name": (document.extracted or {}).get("confirmed", {}).get("purchaser_name"),
+        "document_id": document.id,
+    }
+    _queue_check(
+        profile,
+        document.location_id,
+        CHECK_RESALE_PERMIT,
+        value,
+        ("state", "permit_number", "purchaser_name"),
+        PROVIDER_STATE_REGISTRY,
+    )
+
+
+def document_link(company_id: int, user: auth_models.User, document_id: int) -> dict:
+    """A fresh short-lived link to one of the company's files (Members may view)."""
+    document = src_models.LanyardDocument.objects.filter(id=document_id, profile__company_id=company_id).first()
+    if document is None:
+        raise LanyardError("File not found", ERROR_NOT_FOUND, 404)
+    url = lanyard_storage.link(document.file_key, document.file_name)
+    if url is None:
+        raise LanyardError("File uploads aren't set up yet", ERROR_NOT_CONFIGURED, 503)
+    return {"url": url, "expires_in": lanyard_storage.LINK_TTL_SECONDS}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Submit
+
+
+def _run_submit_checks(profile: src_models.LanyardProfile, payload: dict) -> None:
+    """Every check a reviewer needs: the location checks that have not run yet, a listing marked not provided where
+    there is none, each confirmed certificate's permit lookup, and the business registration and EIN."""
+    for location in company_locations(profile.company_id):
+        keys = set(profile.checks.filter(location=location).values_list("check_key", flat=True))
+        if CHECK_ADDRESS not in keys and location.address1:
+            _run_address_check(profile, location)
+        if CHECK_GOOGLE_LISTING not in keys and not location.google_place_id:
+            _write_check(profile, location.id, CHECK_GOOGLE_LISTING, {"level": 2, "status": CHECK_NOT_PROVIDED})
+    certificate_ids = [
+        certificate["id"]
+        for certificate in payload["certificates"]
+        if certificate["status"] in (DOC_CONFIRMED, DOC_VERIFIED)
+    ]
+    for document in src_models.LanyardDocument.objects.filter(id__in=certificate_ids):
+        _queue_permit_check(profile, document)
+    _queue_business_checks(profile)
+
+
+def _queue_business_checks(profile: src_models.LanyardProfile) -> None:
+    """The legal entity's registration with its state and the EIN: a person checks both (from step 2, Cobalt first).
+    Run on submit, and again when the shop changes these details later."""
+    company = profile.company
+    _queue_check(
+        profile,
+        None,
+        CHECK_BUSINESS_REGISTRATION,
+        {
+            "legal_name": profile.legal_name,
+            "entity_type": profile.entity_type,
+            "registration_state": profile.registration_state,
+            "trade_name": company.name,
+        },
+        ("legal_name", "entity_type", "registration_state"),
+        PROVIDER_STATE_REGISTRY,
+    )
+    _queue_check(
+        profile,
+        None,
+        CHECK_EIN,
+        {"ein_last4": profile.ein_last4, "legal_name": profile.legal_name},
+        ("ein_last4", "legal_name"),
+        PROVIDER_MANUAL,
+    )
+
+
+def submit_profile(company_id: int, user: auth_models.User, data: dict) -> dict:
+    """Owner or Admin sends the Lanyard for review: every part must be done and the shop confirms it may act for the
+    business. Sets In review and Level 1, writes the checks a person settles, logs it and tells our staff."""
+    require_editor(user, company_id)
+    if not data.get("attest"):
+        raise LanyardError("Confirm that you can act for the business", ERROR_INVALID_FIELD, 400, field="attest")
+    profile = get_or_create_profile(company_id, user)
+    with transaction.atomic():
+        profile = src_models.LanyardProfile.objects.select_for_update().get(id=profile.id)
+        if profile.status in (src_models.LanyardProfile.STATUS_IN_REVIEW, src_models.LanyardProfile.STATUS_VERIFIED):
+            raise LanyardError("Your Lanyard is already submitted", ERROR_ALREADY_SUBMITTED, 409)
+        payload = profile_payload(profile, user)
+        missing = [part["key"] for part in payload["parts"] if part["status"] != PART_DONE]
+        if missing:
+            raise LanyardError("Finish every part before you submit", ERROR_INCOMPLETE, 400, field=",".join(missing))
+        _run_submit_checks(profile, payload)
+        now = timezone.now()
+        profile.status = src_models.LanyardProfile.STATUS_IN_REVIEW
+        profile.level = max(profile.level, 1)
+        profile.submitted_at = now
+        profile.submitted_by = user
+        profile.attested_at = now
+        profile.save()
+        log_event(profile, user, EVENT_SUBMITTED, locations=len(payload["locations"]))
+        profile_id = profile.id
+        transaction.on_commit(lambda: _notify_staff_in_background(profile_id))
+    return profile_payload(profile, user)
+
+
+def _notify_staff_in_background(profile_id: int) -> None:
+    thread = threading.Thread(target=_notify_staff, args=(profile_id,), daemon=True)
+    thread.start()
+
+
+def _notify_staff(profile_id: int) -> None:
+    """Emails our support list that a Lanyard waits for review, with what needs a person."""
+    try:
+        profile = src_models.LanyardProfile.objects.select_related("company", "submitted_by").get(id=profile_id)
+        company = profile.company
+        submitter = profile.submitted_by
+        lines = [
+            "{} (company {}) submitted its Lanyard (profile {}).".format(company.name, company.id, profile.id),
+            "Submitted by {} <{}>.".format(
+                (submitter.get_full_name() or submitter.email) if submitter else "?",
+                submitter.email if submitter else "?",
+            ),
+            "Legal name: {} ({}, registered in {}).".format(
+                profile.legal_name or "-", profile.entity_type or "-", profile.registration_state or "-"
+            ),
+            "Checks waiting for a person:",
+        ]
+        labels = {location.id: location.label for location in company_locations(company.id)}
+        open_checks = profile.checks.exclude(status__in=[CHECK_PASSED, CHECK_VERIFIED, CHECK_NOT_PROVIDED])
+        for check in open_checks.order_by("location_id", "check_key"):
+            where = labels.get(check.location_id, "Business") if check.location_id else "Business"
+            lines.append("- {}: {} ({})".format(where, check.check_key, check.status))
+        notifications.send_staff_notice("Lanyard submitted: {}".format(company.name), lines)
+    except Exception:
+        logger.exception("Lanyard staff notice failed for profile %s", profile_id)
+    finally:
+        close_old_connections()
+
+
+def _notify_change_in_background(profile_id: int, check_ids: list[int]) -> None:
+    thread = threading.Thread(target=_notify_change, args=(profile_id, check_ids), daemon=True)
+    thread.start()
+
+
+def _notify_change(profile_id: int, check_ids: list[int]) -> None:
+    """Emails our support list that a submitted Lanyard changed, with the checks that went back for review."""
+    try:
+        profile = src_models.LanyardProfile.objects.select_related("company").get(id=profile_id)
+        company = profile.company
+        labels = {location.id: location.label for location in company_locations(company.id)}
+        lines = [
+            "{} (company {}) changed its Lanyard (profile {}, {}).".format(
+                company.name, company.id, profile.id, profile.get_status_display()
+            ),
+            "Checks to look at again:",
+        ]
+        for check in profile.checks.filter(id__in=check_ids).order_by("location_id", "check_key"):
+            where = labels.get(check.location_id, "Location") if check.location_id else "Business"
+            lines.append("- {}: {} ({})".format(where, check.check_key, check.status))
+        notifications.send_staff_notice("Lanyard changed during review: {}".format(company.name), lines)
+    except Exception:
+        logger.exception("Lanyard change notice failed for profile %s", profile_id)
+    finally:
+        close_old_connections()

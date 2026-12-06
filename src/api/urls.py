@@ -78,6 +78,19 @@ from src.api.views.integrations import (
     ProviderConnectView,
     ProvidersCatalogView,
 )
+from src.api.views.lanyard import (
+    LanyardBusinessView,
+    LanyardDocumentFileView,
+    LanyardDocumentsView,
+    LanyardDocumentView,
+    LanyardFileView,
+    LanyardLocationListingView,
+    LanyardLocationsView,
+    LanyardLocationView,
+    LanyardPlacesAutocompleteView,
+    LanyardProfileView,
+    LanyardSubmitView,
+)
 from src.api.views.onboarding import (
     CompanyDetailsView,
     DistributorCredentialsInfoView,
@@ -764,5 +777,60 @@ urlpatterns = [
         "inbound-email/resend/",
         ResendInboundWebhookView.as_view(),
         name="inbound_email_resend",
+    ),
+    path(
+        "lanyard/",
+        LanyardProfileView.as_view(),
+        name="lanyard_profile",
+    ),
+    path(
+        "lanyard/business/",
+        LanyardBusinessView.as_view(),
+        name="lanyard_business",
+    ),
+    path(
+        "lanyard/places/autocomplete/",
+        LanyardPlacesAutocompleteView.as_view(),
+        name="lanyard_places_autocomplete",
+    ),
+    path(
+        "lanyard/locations/",
+        LanyardLocationsView.as_view(),
+        name="lanyard_locations",
+    ),
+    path(
+        "lanyard/locations/<int:location_id>/",
+        LanyardLocationView.as_view(),
+        name="lanyard_location",
+    ),
+    path(
+        "lanyard/locations/<int:location_id>/listing/",
+        LanyardLocationListingView.as_view(),
+        name="lanyard_location_listing",
+    ),
+    path(
+        "lanyard/documents/",
+        LanyardDocumentsView.as_view(),
+        name="lanyard_documents",
+    ),
+    path(
+        "lanyard/documents/<int:document_id>/",
+        LanyardDocumentView.as_view(),
+        name="lanyard_document",
+    ),
+    path(
+        "lanyard/documents/<int:document_id>/file/",
+        LanyardDocumentFileView.as_view(),
+        name="lanyard_document_file",
+    ),
+    path(
+        "lanyard/files/<str:token>/",
+        LanyardFileView.as_view(),
+        name="lanyard_file",
+    ),
+    path(
+        "lanyard/submit/",
+        LanyardSubmitView.as_view(),
+        name="lanyard_submit",
     ),
 ]
