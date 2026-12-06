@@ -13,7 +13,12 @@ from common import exceptions as common_exceptions
 from common import utils as common_utils
 from src.api.schemas import lanyard as lanyard_schema
 from src.api.services import lanyard as lanyard_service
-from src.api.services import lanyard_certificates, lanyard_sharing
+from src.api.services import (
+    lanyard_certificates,
+    lanyard_email,
+    lanyard_sharing,
+    lanyard_trade,
+)
 from src.integrations.services import lanyard_storage
 
 logger = logging.getLogger(__name__)
@@ -495,3 +500,82 @@ class LanyardCertificateSignedCopyView(views.View):
                 company_id, request.user, certificate_id, request.FILES.get("file")
             ),
         )
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Connections and trade history (step 4)
+
+
+def _connections_payload(company_id: int, user) -> dict:
+    return {
+        **lanyard_trade.connections(company_id),
+        "email": lanyard_email.email_payload(company_id),
+        "can_edit": lanyard_service.can_edit(user, company_id),
+    }
+
+
+class LanyardConnectionsView(views.View):
+    """GET /api/lanyard/connections/ — distributors, direct brands and the connected mailbox"""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(request, None, lambda company_id, data: _connections_payload(company_id, request.user))
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardEmailConnectView(views.View):
+    """POST /api/lanyard/email/connect/ — Owner or Admin: the Google consent URL to connect Gmail (read-only)"""
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(request, None, lambda company_id, data: lanyard_email.start_connect(company_id, request.user))
+
+
+class LanyardEmailCallbackView(views.View):
+    """GET /api/lanyard/email/google/callback/ — Google's redirect after consent (no JWT: the signed state says who).
+    Always redirects back to Settings > Lanyard > Connections with the outcome."""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        target = lanyard_email.finish_connect(
+            request.GET.get("code"), request.GET.get("state"), request.GET.get("error")
+        )
+        return http.HttpResponseRedirect(target)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardEmailDisconnectView(views.View):
+    """POST /api/lanyard/email/disconnect/ — Owner or Admin disconnects the mailbox, optionally deleting what we found"""
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(
+            request,
+            lanyard_schema.EmailDisconnectSchema(),
+            lambda company_id, data: lanyard_email.disconnect(
+                company_id, request.user, data.get("delete_history", False)
+            ),
+        )
+
+
+class LanyardEmailSendersView(views.View):
+    """GET /api/lanyard/email/senders/ — the supplier senders we read and what we found"""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(request, None, lambda company_id, data: lanyard_email.senders(company_id))
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardEmailSenderExcludeView(views.View):
+    """POST /api/lanyard/email/senders/exclude/ — Owner or Admin stops reading a sender ({sender, include?})"""
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        def call(company_id: int, data: dict) -> dict:
+            if data.get("include"):
+                return lanyard_email.include_sender(company_id, request.user, data["sender"])
+            return lanyard_email.exclude_sender(company_id, request.user, data["sender"])
+
+        return _json_call(request, lanyard_schema.EmailSenderSchema(), call)
+
+
+class LanyardTradeView(views.View):
+    """GET /api/lanyard/trade/ — trade history per supplier and the Level 3 proof"""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(request, None, lambda company_id, data: lanyard_trade.history(company_id))
