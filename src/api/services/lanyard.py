@@ -303,10 +303,12 @@ def company_locations(company_id: int) -> list[src_models.CompanyLocation]:
     return [primary] + list(others.exclude(id=primary.id))
 
 
-def _check_payload(check: src_models.LanyardCheck) -> dict:
-    """What the shop sees of a check: status, when and the note meant for it (never the internal note)."""
+def _check_payload(check: src_models.LanyardCheck, submitted_at: datetime.datetime | None = None) -> dict:
+    """What the shop sees of a check: status, when and the note meant for it (never the internal note). `changed`:
+    the checked value changed after the last submit, so we check it again."""
     return {
         "status": check.status,
+        "changed": bool(check.changed_at and submitted_at and check.changed_at >= submitted_at),
         "checked_at": _iso(check.checked_at) if check.checked_at else None,
         "note": check.note_to_shop,
         "evidence": check.evidence,
@@ -330,6 +332,7 @@ def _location_payload(
     is_primary: bool,
     documents: list[src_models.LanyardDocument],
     checks: list[src_models.LanyardCheck],
+    submitted_at: datetime.datetime | None = None,
 ) -> dict:
     # Newest photo of each kind wins; older files stay for the record.
     photos = []
@@ -356,7 +359,9 @@ def _location_payload(
         "is_mailbox": location.is_mailbox,
         "address_checked_at": _iso(location.address_checked_at) if location.address_checked_at else None,
         "photos": photos,
-        "checks": {check.check_key: _check_payload(check) for check in checks if check.location_id == location.id},
+        "checks": {
+            check.check_key: _check_payload(check, submitted_at) for check in checks if check.location_id == location.id
+        },
     }
     payload["status"], payload["missing"] = _location_status(payload)
     return payload
@@ -516,7 +521,7 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
     documents = list(profile.documents.order_by("-created_at", "-id"))
     checks = list(profile.checks.all())
     locations = [
-        _location_payload(location, index == 0, documents, checks)
+        _location_payload(location, index == 0, documents, checks, profile.submitted_at)
         for index, location in enumerate(company_locations(profile.company_id))
     ]
     certificates = _certificates(profile, documents, locations)
@@ -548,7 +553,11 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
         "parts_done": sum(1 for part in parts if part["status"] == PART_DONE),
         "prefilled": _prefilled(business, locations, company, profile),
         "members": _members(profile.company_id),
-        "checks": {check.check_key: _check_payload(check) for check in checks if check.location_id is None},
+        "checks": {
+            check.check_key: _check_payload(check, profile.submitted_at)
+            for check in checks
+            if check.location_id is None
+        },
         "updated_at": _iso(profile.updated_at),
         "submitted_at": _iso(profile.submitted_at) if profile.submitted_at else None,
         "submitted_by_name": (submitted_by.get_full_name() or submitted_by.email) if submitted_by else None,
@@ -597,6 +606,7 @@ def update_business(company_id: int, user: auth_models.User, data: dict) -> dict
     """Saves the Business section. Trade name, phone and website go to Company (shared with General Info); the rest
     to the profile. Fields not sent are left as they are."""
     require_editor(user, company_id)
+    since = timezone.now()
     profile = get_or_create_profile(company_id, user)
     company = profile.company
     changed = []
@@ -651,7 +661,11 @@ def update_business(company_id: int, user: auth_models.User, data: dict) -> dict
             for location in company_locations(company_id):
                 if location.google_place:
                     _run_listing_check(profile, location, location.google_place)
+        # After submit, a new legal name, entity, state or EIN goes back to a person.
+        if profile.submitted_at and {"legal_name", "entity_type", "registration_state", "ein"} & set(changed):
+            _queue_business_checks(profile)
         log_event(profile, user, EVENT_BUSINESS_SAVED, fields=changed)
+    _report_changes(profile, since)
     return profile_payload(profile, user)
 
 
@@ -708,6 +722,32 @@ def _street_key(address1: str | None, postal_code: str | None) -> str:
     return "{}|{}".format(number, (postal_code or "")[:5])
 
 
+def _write_check(
+    profile: src_models.LanyardProfile, location_id: int | None, check_key: str, defaults: dict
+) -> src_models.LanyardCheck:
+    """Writes one check. After submit, a check whose checked value changes, or that is new, is marked changed: the
+    shop sees "Changed, we'll check it again" and our staff hear about it (see _report_changes)."""
+    existing = src_models.LanyardCheck.objects.filter(
+        profile=profile, location_id=location_id, check_key=check_key
+    ).first()
+    submitted = profile.status != src_models.LanyardProfile.STATUS_DRAFT and profile.submitted_at is not None
+    if submitted and (existing is None or existing.value_checked != defaults.get("value_checked")):
+        defaults = {**defaults, "changed_at": timezone.now()}
+    check, _ = src_models.LanyardCheck.objects.update_or_create(
+        profile=profile, location_id=location_id, check_key=check_key, defaults=defaults
+    )
+    return check
+
+
+def _report_changes(profile: src_models.LanyardProfile, since: datetime.datetime) -> None:
+    """After an edit to a submitted Lanyard: one staff notice listing the checks it sent back (none if nothing did)."""
+    if profile.status == src_models.LanyardProfile.STATUS_DRAFT or profile.submitted_at is None:
+        return
+    check_ids = list(profile.checks.filter(changed_at__gte=since).values_list("id", flat=True))
+    if check_ids:
+        transaction.on_commit(lambda: _notify_change_in_background(profile.id, check_ids))
+
+
 def _run_listing_check(
     profile: src_models.LanyardProfile, location: src_models.CompanyLocation, place: dict
 ) -> src_models.LanyardCheck:
@@ -729,11 +769,11 @@ def _run_listing_check(
     if not address_ok:
         notes.append("The address on Google is different from this address.")
     status = CHECK_PASSED if (is_open and name_ok and address_ok) else CHECK_NEEDS_REVIEW
-    check, _ = src_models.LanyardCheck.objects.update_or_create(
-        profile=profile,
-        location=location,
-        check_key=CHECK_GOOGLE_LISTING,
-        defaults={
+    check = _write_check(
+        profile,
+        location.id,
+        CHECK_GOOGLE_LISTING,
+        {
             "level": 2,
             "status": status,
             "provider": "google_places",
@@ -808,6 +848,7 @@ def set_listing(
     """Links a location's Google listing: stores it on the location, fills the company's website and phone when
     empty, and runs the listing check for that location."""
     require_editor(user, company_id)
+    since = timezone.now()
     location = _location_for(company_id, location_id)
     _require_unlinked(company_id, place_id, location.id)
     profile = get_or_create_profile(company_id, user)
@@ -822,12 +863,14 @@ def set_listing(
         log_event(
             profile, user, EVENT_LISTING_LINKED, location_id=location.id, place_id=place["place_id"], filled=filled
         )
+    _report_changes(profile, since)
     return profile_payload(profile, user)
 
 
 def clear_listing(company_id: int, user: auth_models.User, location_id: int) -> dict:
     """Unlinks a location's listing ("Change" or "Not on Google"); its check goes back to not provided."""
     require_editor(user, company_id)
+    since = timezone.now()
     location = _location_for(company_id, location_id)
     profile = get_or_create_profile(company_id, user)
     with transaction.atomic():
@@ -836,10 +879,20 @@ def clear_listing(company_id: int, user: auth_models.User, location_id: int) -> 
         location.google_place = None
         location.save(update_fields=["google_place_id", "google_place", "updated_at"])
         profile.save(update_fields=["updated_at"])
-        src_models.LanyardCheck.objects.filter(
-            profile=profile, location=location, check_key=CHECK_GOOGLE_LISTING
-        ).update(status=CHECK_NOT_PROVIDED, checked_at=timezone.now(), note_to_shop=None, value_checked=None)
+        if profile.checks.filter(location=location, check_key=CHECK_GOOGLE_LISTING).exists():
+            _write_check(
+                profile,
+                location.id,
+                CHECK_GOOGLE_LISTING,
+                {
+                    "status": CHECK_NOT_PROVIDED,
+                    "checked_at": timezone.now(),
+                    "note_to_shop": None,
+                    "value_checked": None,
+                },
+            )
         log_event(profile, user, EVENT_LISTING_UNLINKED, location_id=location.id, place_id=old_place_id)
+    _report_changes(profile, since)
     return profile_payload(profile, user)
 
 
@@ -898,11 +951,11 @@ def _run_address_check(profile: src_models.LanyardProfile, location: src_models.
         status, note = CHECK_PASSED, None
     else:
         status, note = CHECK_NEEDS_REVIEW, _address_note(result)
-    src_models.LanyardCheck.objects.update_or_create(
-        profile=profile,
-        location=location,
-        check_key=CHECK_ADDRESS,
-        defaults={
+    _write_check(
+        profile,
+        location.id,
+        CHECK_ADDRESS,
+        {
             "level": 2,
             "status": status,
             "provider": provider,
@@ -957,6 +1010,7 @@ def update_location(company_id: int, user: auth_models.User, location_id: int, d
     """Saves one location (shared with Shop Locations): its address, name and shop type. A new address runs the
     address check and, with a linked listing, the listing check again."""
     require_editor(user, company_id)
+    since = timezone.now()
     location = _location_for(company_id, location_id)
     profile = get_or_create_profile(company_id, user)
     cleaned = _clean_address(data)
@@ -979,6 +1033,7 @@ def update_location(company_id: int, user: auth_models.User, location_id: int, d
         has_check = profile.checks.filter(location=location, check_key=CHECK_ADDRESS).exists()
         if address_changed or not has_check:
             _run_location_checks(profile, location)
+    _report_changes(profile, since)
     return profile_payload(profile, user)
 
 
@@ -986,6 +1041,7 @@ def create_location(company_id: int, user: auth_models.User, data: dict) -> dict
     """Adds a location (it shows in Shop Locations too), from a Google listing, an address, or both (typed fields
     win over the listing's). The company's first location becomes its primary one."""
     require_editor(user, company_id)
+    since = timezone.now()
     profile = get_or_create_profile(company_id, user)
     if data.get("place_id"):
         _require_unlinked(company_id, data["place_id"])
@@ -1028,6 +1084,7 @@ def create_location(company_id: int, user: auth_models.User, data: dict) -> dict
             filled=filled,
         )
         _run_location_checks(profile, location)
+    _report_changes(profile, since)
     return profile_payload(profile, user)
 
 
@@ -1171,6 +1228,7 @@ def confirm_certificate(company_id: int, user: auth_models.User, document_id: in
     only a convenience: the permit number is looked up with the state (check resale_permit, pending until then),
     and a person checks the file after submit."""
     require_editor(user, company_id)
+    since = timezone.now()
     document = src_models.LanyardDocument.objects.filter(
         id=document_id, profile__company_id=company_id, type__in=CERTIFICATE_TYPES
     ).first()
@@ -1205,6 +1263,7 @@ def confirm_certificate(company_id: int, user: auth_models.User, document_id: in
             _queue_permit_check(profile, document)
         profile.save(update_fields=["updated_at"])
         log_event(profile, user, EVENT_DOCUMENT_CONFIRMED, document_id=document.id, state=document.state)
+    _report_changes(profile, since)
     return profile_payload(profile, user)
 
 
@@ -1226,11 +1285,11 @@ def _queue_check(
             existing.value_checked = value
             existing.save(update_fields=["value_checked"])
         return
-    src_models.LanyardCheck.objects.update_or_create(
-        profile=profile,
-        location_id=location_id,
-        check_key=check_key,
-        defaults={
+    _write_check(
+        profile,
+        location_id,
+        check_key,
+        {
             "level": 2,
             "status": CHECK_PENDING,
             "provider": provider,
@@ -1280,15 +1339,12 @@ def document_link(company_id: int, user: auth_models.User, document_id: int) -> 
 def _run_submit_checks(profile: src_models.LanyardProfile, payload: dict) -> None:
     """Every check a reviewer needs: the location checks that have not run yet, a listing marked not provided where
     there is none, each confirmed certificate's permit lookup, and the business registration and EIN."""
-    company = profile.company
     for location in company_locations(profile.company_id):
         keys = set(profile.checks.filter(location=location).values_list("check_key", flat=True))
         if CHECK_ADDRESS not in keys and location.address1:
             _run_address_check(profile, location)
         if CHECK_GOOGLE_LISTING not in keys and not location.google_place_id:
-            src_models.LanyardCheck.objects.create(
-                profile=profile, location=location, check_key=CHECK_GOOGLE_LISTING, level=2, status=CHECK_NOT_PROVIDED
-            )
+            _write_check(profile, location.id, CHECK_GOOGLE_LISTING, {"level": 2, "status": CHECK_NOT_PROVIDED})
     certificate_ids = [
         certificate["id"]
         for certificate in payload["certificates"]
@@ -1296,6 +1352,13 @@ def _run_submit_checks(profile: src_models.LanyardProfile, payload: dict) -> Non
     ]
     for document in src_models.LanyardDocument.objects.filter(id__in=certificate_ids):
         _queue_permit_check(profile, document)
+    _queue_business_checks(profile)
+
+
+def _queue_business_checks(profile: src_models.LanyardProfile) -> None:
+    """The legal entity's registration with its state and the EIN: a person checks both (from step 2, Cobalt first).
+    Run on submit, and again when the shop changes these details later."""
+    company = profile.company
     _queue_check(
         profile,
         None,
@@ -1378,5 +1441,32 @@ def _notify_staff(profile_id: int) -> None:
         notifications.send_staff_notice("Lanyard submitted: {}".format(company.name), lines)
     except Exception:
         logger.exception("Lanyard staff notice failed for profile %s", profile_id)
+    finally:
+        close_old_connections()
+
+
+def _notify_change_in_background(profile_id: int, check_ids: list[int]) -> None:
+    thread = threading.Thread(target=_notify_change, args=(profile_id, check_ids), daemon=True)
+    thread.start()
+
+
+def _notify_change(profile_id: int, check_ids: list[int]) -> None:
+    """Emails our support list that a submitted Lanyard changed, with the checks that went back for review."""
+    try:
+        profile = src_models.LanyardProfile.objects.select_related("company").get(id=profile_id)
+        company = profile.company
+        labels = {location.id: location.label for location in company_locations(company.id)}
+        lines = [
+            "{} (company {}) changed its Lanyard (profile {}, {}).".format(
+                company.name, company.id, profile.id, profile.get_status_display()
+            ),
+            "Checks to look at again:",
+        ]
+        for check in profile.checks.filter(id__in=check_ids).order_by("location_id", "check_key"):
+            where = labels.get(check.location_id, "Location") if check.location_id else "Business"
+            lines.append("- {}: {} ({})".format(where, check.check_key, check.status))
+        notifications.send_staff_notice("Lanyard changed during review: {}".format(company.name), lines)
+    except Exception:
+        logger.exception("Lanyard change notice failed for profile %s", profile_id)
     finally:
         close_old_connections()

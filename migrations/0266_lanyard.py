@@ -189,6 +189,7 @@ class Migration(migrations.Migration):
                 ("provider", models.CharField(blank=True, max_length=32, null=True)),
                 ("checked_at", models.DateTimeField(blank=True, null=True)),
                 ("expires_at", models.DateTimeField(blank=True, null=True)),
+                ("changed_at", models.DateTimeField(blank=True, null=True)),
                 ("note_to_shop", models.TextField(blank=True, null=True)),
                 ("note_internal", models.TextField(blank=True, null=True)),
                 (

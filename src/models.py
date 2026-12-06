@@ -754,6 +754,8 @@ class LanyardCheck(django_db_models.Model):
     )
     checked_at = django_db_models.DateTimeField(null=True, blank=True)
     expires_at = django_db_models.DateTimeField(null=True, blank=True)
+    # When the checked value changed (or the check appeared) after submit; a reviewer clears it once they look.
+    changed_at = django_db_models.DateTimeField(null=True, blank=True)
     note_to_shop = django_db_models.TextField(null=True, blank=True)
     note_internal = django_db_models.TextField(null=True, blank=True)
 
