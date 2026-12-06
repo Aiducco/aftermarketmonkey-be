@@ -712,9 +712,9 @@ def _run_listing_check(
     if not is_open:
         notes.append("Google shows this listing as not open.")
     if not name_ok:
-        notes.append("The name on Google is different from your business name. We'll look at this after you submit.")
+        notes.append("The name on Google is different from your business name.")
     if not address_ok:
-        notes.append("The address on Google is different from this address. We'll look at this after you submit.")
+        notes.append("The address on Google is different from this address.")
     status = CHECK_PASSED if (is_open and name_ok and address_ok) else CHECK_NEEDS_REVIEW
     check, _ = src_models.LanyardCheck.objects.update_or_create(
         profile=profile,
@@ -839,7 +839,15 @@ _US_STATES = {
     "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY", "PR",
 }  # fmt: skip
 _ADDRESS_FIELDS = ["address1", "address2", "city", "state", "postal_code"]
-_NOTE_REVIEW_LATER = "We'll look at this after you submit."
+
+
+def _address_note(result: dict) -> str | None:
+    """What the shop sees when the address needs a person: the fact only (the screen says who looks, and when)."""
+    if result.get("is_mailbox"):
+        return "This looks like a mailbox store."
+    if result.get("address_type") == "residential":
+        return "This looks like a home address."
+    return None
 
 
 def _address_value(location: src_models.CompanyLocation) -> dict:
@@ -870,13 +878,13 @@ def _run_address_check(profile: src_models.LanyardProfile, location: src_models.
             )
 
     if result is None:
-        status, note = CHECK_PENDING, _NOTE_REVIEW_LATER
+        status, note = CHECK_PENDING, None
     elif not result.get("found"):
-        status, note = CHECK_NEEDS_REVIEW, "We couldn't find this address. " + _NOTE_REVIEW_LATER
+        status, note = CHECK_NEEDS_REVIEW, "We couldn't find this address."
     elif result["address_type"] == "commercial" and result["is_mailbox"] is False:
         status, note = CHECK_PASSED, None
     else:
-        status, note = CHECK_NEEDS_REVIEW, _NOTE_REVIEW_LATER
+        status, note = CHECK_NEEDS_REVIEW, _address_note(result)
     src_models.LanyardCheck.objects.update_or_create(
         profile=profile,
         location=location,
@@ -1217,7 +1225,7 @@ def _queue_permit_check(profile: src_models.LanyardProfile, document: src_models
             "evidence": None,
             "checked_by": None,
             "checked_at": None,
-            "note_to_shop": "We look this permit number up with the state after you submit.",
+            "note_to_shop": None,
         },
     )
     log_event(
