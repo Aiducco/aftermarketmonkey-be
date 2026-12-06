@@ -62,3 +62,28 @@ class SubmitSchema(Schema):
     """The shop confirms it may act for the business and that the details are true."""
 
     attest = fields.Boolean(required=True)
+
+
+class ReplyRequestSchema(Schema):
+    """The shop answers something our reviewer asked."""
+
+    reply = fields.String(required=True, validate=validate.Length(min=1, max=4000))
+
+
+class SettleCheckSchema(Schema):
+    """A reviewer settles one check: Verified, Failed (note_to_shop required, the shop sees it) or reopen."""
+
+    action = fields.String(required=True, validate=validate.OneOf(["verify", "fail", "reopen"]))
+    note_to_shop = fields.String(required=False, allow_none=True, validate=validate.Length(max=2000))
+    note_internal = fields.String(required=False, allow_none=True, validate=validate.Length(max=4000))
+
+
+class AskShopSchema(Schema):
+    """A reviewer asks the shop for one thing, about one check where there is one."""
+
+    message = fields.String(required=True, validate=validate.Length(min=1, max=2000))
+    check_id = fields.Integer(required=False, allow_none=True)
+
+
+class NotVerifiedSchema(Schema):
+    note = fields.String(required=False, allow_none=True, validate=validate.Length(max=2000))
