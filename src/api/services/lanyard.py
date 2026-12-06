@@ -11,16 +11,17 @@ import difflib
 import hashlib
 import logging
 import re
+import threading
 import uuid
 
 from cryptography import fernet
 from django.conf import settings
 from django.contrib.auth import models as auth_models
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, close_old_connections, transaction
 from django.utils import timezone
 
 from src import models as src_models
-from src.integrations.services import google_places, lanyard_storage, smarty
+from src.integrations.services import google_places, lanyard_ai, lanyard_storage, smarty
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,26 @@ DOC_PHOTO_BAYS = "photo_bays"
 DOC_PHOTO_INSIDE = "photo_inside"
 PHOTO_TYPES = [DOC_PHOTO_STOREFRONT, DOC_PHOTO_BAYS, DOC_PHOTO_INSIDE]
 CERTIFICATE_TYPES = [DOC_RESALE_CERTIFICATE, DOC_SALES_TAX_PERMIT]
+# Which certificate: the state's own form or permit, the Multistate Tax Commission one, or the Streamlined one.
+CERTIFICATE_FORMS = ["state_form", "mtc", "sst"]
+
+DOC_UPLOADED = "uploaded"
+DOC_READING = "reading"
+DOC_READ = "read"
+DOC_READ_FAILED = "read_failed"
+DOC_CONFIRMED = "confirmed"
+DOC_VERIFIED = "verified"
+
+# The certificate fields the shop confirms, in screen order (lanyard_ai reads the same keys).
+CERTIFICATE_FIELDS = [
+    "document_title",
+    "purchaser_name",
+    "purchaser_address",
+    "permit_number",
+    "signed_by",
+    "signed_on",
+    "valid_until",
+]
 
 # Business fields that must be filled for the part to be done. The Google listing is optional ("Continue without a
 # listing"); trade name, phone and website live on Company.
@@ -71,6 +92,8 @@ EVENT_CHECK = "check_updated"
 EVENT_LOCATION_SAVED = "location_saved"
 EVENT_LOCATION_CREATED = "location_created"
 EVENT_DOCUMENT_UPLOADED = "document_uploaded"
+EVENT_DOCUMENT_READ = "document_read"
+EVENT_DOCUMENT_CONFIRMED = "document_confirmed"
 
 # Check states (build plan, "Check states").
 CHECK_PENDING = "pending"
@@ -84,6 +107,10 @@ CHECK_EXPIRED = "expired"
 # Location checks (one per location): the listing and the address.
 CHECK_GOOGLE_LISTING = "google_listing"
 CHECK_ADDRESS = "address_commercial"
+# The location's permit number looked up with the state that issued it (by a person on the state's website for
+# now; a state API later). The AI only reads the certificate; it never verifies it.
+CHECK_RESALE_PERMIT = "resale_permit"
+PROVIDER_STATE_REGISTRY = "state_registry"
 
 
 class LanyardError(Exception):
@@ -223,7 +250,9 @@ def _document_payload(document: src_models.LanyardDocument) -> dict:
         "id": document.id,
         "type": document.type,
         "status": document.status,
+        "location_id": document.location_id,
         "state": document.state,
+        "form": document.form,
         "number": document.number,
         "expires_on": document.expires_on.isoformat() if document.expires_on else None,
         "file_name": document.file_name,
@@ -326,8 +355,95 @@ def _part_status(filled: int, required: int) -> str:
     return PART_PARTIAL if filled else PART_TODO
 
 
-def _parts(business: dict, locations: list[dict], certificate: dict | None) -> list[dict]:
-    """Business, the primary location (address and shop type), its photos, and the certificate."""
+def _line_street_key(address: str | None) -> str:
+    """The street number and ZIP of a one-line address ("2420 W Buckeye Rd, Phoenix, AZ 85009")."""
+    words = re.sub(r"[^a-z0-9 ]+", " ", (address or "").lower()).split()
+    number = words[0] if words and words[0].isdigit() else ""
+    zips = re.findall(r"\b(\d{5})(?:-\d{4})?\b", address or "")
+    return "{}|{}".format(number, zips[-1] if zips else "")
+
+
+def _certificate_marks(
+    document: src_models.LanyardDocument, profile: src_models.LanyardProfile, location: dict | None
+) -> dict:
+    """Per field: the value to show (confirmed, else read), how sure the read was, and a match mark for the shop."""
+    extracted = document.extracted or {}
+    read = extracted.get("fields") or {}
+    confirmed = extracted.get("confirmed") or {}
+    company = profile.company
+    fields = {}
+    for key in CERTIFICATE_FIELDS:
+        read_field = read.get(key) or {}
+        value = confirmed[key] if key in confirmed else read_field.get("value")
+        confidence = None if key in confirmed else read_field.get("confidence")
+        mark, note = None, None
+        if key == "purchaser_name" and value:
+            if _names_match(value, company.name, profile.legal_name):
+                mark, note = "ok", "Matches your legal name"
+            else:
+                mark, note = "warn", "Different from your legal name"
+        elif key == "purchaser_address" and value:
+            line_key = _line_street_key(value)
+            if location and line_key != "|" and _street_key(location["address1"], location["postal_code"]) == line_key:
+                mark, note = "ok", "Matches this location"
+            else:
+                mark, note = "warn", "Not this location's address"
+        elif key == "valid_until" and value:
+            try:
+                expired = datetime.date.fromisoformat(value) < timezone.now().date()
+            except ValueError:
+                expired = False
+            if expired:
+                mark, note = "warn", "Expired"
+        if mark is None and confidence:
+            mark, note = ("ok", "Read clearly") if confidence == "high" else ("warn", "Please check")
+        fields[key] = {"value": value, "confidence": confidence, "mark": mark, "note": note}
+    read_state = (read.get("issuing_state") or {}).get("value")
+    return {
+        "fields": fields,
+        "read_state": read_state,
+        "state_matches": (read_state or "").upper() == (document.state or "").upper() if read_state else None,
+        "is_certificate": extracted.get("is_certificate"),
+        "read_error": extracted.get("error"),
+    }
+
+
+def _certificates(profile: src_models.LanyardProfile, documents: list, locations: list[dict]) -> list[dict]:
+    """The newest certificate for each location, with the fields to confirm and their match marks."""
+    by_id = {location["id"]: location for location in locations}
+    newest = {}
+    for document in documents:
+        if document.type in CERTIFICATE_TYPES and document.location_id in by_id:
+            newest.setdefault(document.location_id, document)
+    return [
+        {**_document_payload(document), **_certificate_marks(document, profile, by_id[location_id])}
+        for location_id, document in newest.items()
+    ]
+
+
+def _certificate_locations(locations: list[dict], certificates: list[dict]) -> list[dict]:
+    """Each location's certificate: the primary location's is required to submit, the others are optional and each
+    shows its own status, with its own permit lookup."""
+    by_location = {certificate["location_id"]: certificate for certificate in certificates}
+    entries = []
+    for location in locations:
+        certificate = by_location.get(location["id"])
+        entries.append(
+            {
+                "location_id": location["id"],
+                "label": location["label"],
+                "state": location["state"],
+                "required": location["is_primary"],
+                "certificate_id": certificate["id"] if certificate else None,
+                "status": certificate["status"] if certificate else None,
+                "permit_check": location["checks"].get(CHECK_RESALE_PERMIT),
+            }
+        )
+    return entries
+
+
+def _parts(business: dict, locations: list[dict], certificate_locations: list[dict]) -> list[dict]:
+    """Business, the primary location (address and shop type), its photos, and its certificate."""
     business_missing = [key for key in _BUSINESS_REQUIRED if not business.get(key)]
     business_filled = [key for key in _BUSINESS_REQUIRED if business.get(key)]
 
@@ -337,8 +453,10 @@ def _parts(business: dict, locations: list[dict], certificate: dict | None) -> l
     photo_types = {photo["type"] for photo in (primary or {}).get("photos", [])}
     photos_missing = [photo_type for photo_type in PHOTO_TYPES if photo_type not in photo_types]
 
-    certificate_done = bool(certificate and certificate["status"] in ("confirmed", "verified"))
-    certificate_status = PART_DONE if certificate_done else (PART_PARTIAL if certificate else PART_TODO)
+    required = [entry for entry in certificate_locations if entry["required"]]
+    certificate_done = any(entry["status"] in (DOC_CONFIRMED, DOC_VERIFIED) for entry in required)
+    started = any(entry["status"] for entry in required)
+    certificate_status = PART_DONE if certificate_done else (PART_PARTIAL if started else PART_TODO)
 
     return [
         {
@@ -388,12 +506,12 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
         _location_payload(location, index == 0, documents, checks)
         for index, location in enumerate(company_locations(profile.company_id))
     ]
-    certificate_row = next((document for document in documents if document.type in CERTIFICATE_TYPES), None)
-    certificate = _document_payload(certificate_row) if certificate_row else None
+    certificates = _certificates(profile, documents, locations)
+    certificate_locations = _certificate_locations(locations, certificates)
     ein_letter_row = next((document for document in documents if document.type == DOC_EIN_LETTER), None)
 
     business = _business_payload(profile, company)
-    parts = _parts(business, locations, certificate)
+    parts = _parts(business, locations, certificate_locations)
     submitted_by = profile.submitted_by
     return {
         "id": profile.id,
@@ -409,7 +527,9 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
             "state": company.state_province or None,
             "postal_code": company.postal_code or None,
         },
-        "certificate": certificate,
+        # Newest certificate per location, and each location's certificate status (the primary's is required).
+        "certificates": certificates,
+        "certificate_locations": certificate_locations,
         "ein_letter": _document_payload(ein_letter_row) if ein_letter_row else None,
         "parts": parts,
         "parts_done": sum(1 for part in parts if part["status"] == PART_DONE),
@@ -915,18 +1035,32 @@ def _sniff_mime(head: bytes) -> str | None:
 
 
 def upload_document(
-    company_id: int, user: auth_models.User, document_type: str, upload, location_id: int | None = None
+    company_id: int,
+    user: auth_models.User,
+    document_type: str,
+    upload,
+    location_id: int | None = None,
+    form: str | None = None,
 ) -> dict:
-    """Stores one file privately and records it. The newest file of each type is the one the profile uses (for
-    photos: per location); older ones stay for the record. Photos need the location they show."""
+    """Stores one file privately and records it. The newest file of each type is the one the profile uses (photos
+    and certificates: per location); older ones stay for the record. Photos and certificates need their location; a
+    certificate is for that location's state. It is read after the upload commits, when reading is set up."""
     require_editor(user, company_id)
     if document_type not in DOCUMENT_TYPES:
         raise LanyardError("Unknown document type", ERROR_INVALID_FIELD, 400, field="type")
-    location = None
-    if document_type in PHOTO_TYPES:
+    location, state = None, None
+    if document_type in PHOTO_TYPES or document_type in CERTIFICATE_TYPES:
         if not location_id:
-            raise LanyardError("Which location is this photo of?", ERROR_INVALID_FIELD, 400, field="location_id")
+            raise LanyardError("Which location is this for?", ERROR_INVALID_FIELD, 400, field="location_id")
         location = _location_for(company_id, location_id)
+    if document_type in CERTIFICATE_TYPES:
+        state = (location.state or "").upper()
+        if state not in _US_STATES:
+            raise LanyardError("Add this location's address first", ERROR_INVALID_FIELD, 400, field="location_id")
+        if form not in CERTIFICATE_FORMS:
+            raise LanyardError("Pick which certificate this is", ERROR_INVALID_FIELD, 400, field="form")
+    else:
+        form = None
     if not lanyard_storage.is_configured():
         raise LanyardError("File uploads aren't set up yet", ERROR_NOT_CONFIGURED, 503)
     if upload is None:
@@ -946,21 +1080,149 @@ def upload_document(
         lanyard_storage.put(key, data, mime)
     except lanyard_storage.LanyardStorageError as e:
         raise LanyardError(str(e), ERROR_PROVIDER, 502)
+    will_read = document_type in CERTIFICATE_TYPES and lanyard_ai.is_configured() and mime != "image/heic"
     with transaction.atomic():
         document = src_models.LanyardDocument.objects.create(
             profile=profile,
             location=location,
             type=document_type,
+            state=state,
+            form=form,
             file_key=key,
             file_name=(upload.name or "")[:255] or None,
             mime=mime,
             size=len(data),
             sha256=hashlib.sha256(data).hexdigest(),
+            status=DOC_READING if will_read else DOC_UPLOADED,
             uploaded_by=user,
         )
         profile.save(update_fields=["updated_at"])
-        log_event(profile, user, EVENT_DOCUMENT_UPLOADED, document_id=document.id, type=document_type)
+        log_event(
+            profile,
+            user,
+            EVENT_DOCUMENT_UPLOADED,
+            document_id=document.id,
+            type=document_type,
+            location_id=location.id if location else None,
+            state=state,
+        )
+        if will_read:
+            transaction.on_commit(lambda: _read_in_background(document.id))
     return profile_payload(profile, user)
+
+
+def _read_in_background(document_id: int) -> None:
+    """No job queue here: a daemon thread reads the certificate; the screen polls GET /lanyard/ meanwhile. A read
+    left in `reading` (the process restarted) is picked up again by read_document from a shell or command."""
+
+    def _run() -> None:
+        close_old_connections()
+        try:
+            read_document(document_id)
+        except Exception:
+            logger.exception("Lanyard certificate read crashed for document %s", document_id)
+        finally:
+            close_old_connections()
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def read_document(document_id: int) -> None:
+    """Reads a certificate with lanyard_ai and stores what it found; a failed read leaves the fields for the shop."""
+    document = src_models.LanyardDocument.objects.select_related("profile").get(id=document_id)
+    if document.status != DOC_READING:
+        return
+    try:
+        extracted = lanyard_ai.read_certificate(lanyard_storage.read(document.file_key), document.mime, document.state)
+        status = DOC_READ
+    except (lanyard_ai.LanyardAIError, lanyard_storage.LanyardStorageError, OSError) as e:
+        extracted, status = {"error": str(e)}, DOC_READ_FAILED
+    # Only the read writes here; a shop that replaced or confirmed the file meanwhile keeps its version.
+    updated = src_models.LanyardDocument.objects.filter(id=document.id, status=DOC_READING).update(
+        extracted=extracted, status=status, updated_at=timezone.now()
+    )
+    if updated:
+        log_event(document.profile, None, EVENT_DOCUMENT_READ, document_id=document.id, status=status)
+
+
+def confirm_certificate(company_id: int, user: auth_models.User, document_id: int, data: dict) -> dict:
+    """The shop confirms (or corrects) what was read; the certificate then counts for its location. The AI read is
+    only a convenience: the permit number is looked up with the state (check resale_permit, pending until then),
+    and a person checks the file after submit."""
+    require_editor(user, company_id)
+    document = src_models.LanyardDocument.objects.filter(
+        id=document_id, profile__company_id=company_id, type__in=CERTIFICATE_TYPES
+    ).first()
+    if document is None:
+        raise LanyardError("Certificate not found", ERROR_NOT_FOUND, 404)
+    if document.status == DOC_READING:
+        raise LanyardError("We're still reading this file", ERROR_INVALID_FIELD, 409)
+    fields = {key: _clean(data.get(key)) for key in CERTIFICATE_FIELDS}
+    for key in ("purchaser_name", "permit_number"):
+        if not fields[key]:
+            raise LanyardError("This field is required", ERROR_INVALID_FIELD, 400, field=key)
+    dates = {}
+    for key in ("signed_on", "valid_until"):
+        if fields[key]:
+            try:
+                dates[key] = datetime.date.fromisoformat(fields[key])
+            except ValueError:
+                raise LanyardError("Use a date like 2027-03-31", ERROR_INVALID_FIELD, 400, field=key)
+    if dates.get("valid_until") and dates["valid_until"] < timezone.now().date():
+        raise LanyardError(
+            "This certificate has expired. Upload a current one.", ERROR_INVALID_FIELD, 400, field="valid_until"
+        )
+    profile = document.profile
+    with transaction.atomic():
+        document.extracted = {**(document.extracted or {}), "confirmed": fields}
+        document.number = fields["permit_number"][:64]
+        document.issued_on = dates.get("signed_on")
+        document.expires_on = dates.get("valid_until")
+        document.status = DOC_CONFIRMED
+        document.save()
+        if document.location_id:
+            _queue_permit_check(profile, document)
+        profile.save(update_fields=["updated_at"])
+        log_event(profile, user, EVENT_DOCUMENT_CONFIRMED, document_id=document.id, state=document.state)
+    return profile_payload(profile, user)
+
+
+def _queue_permit_check(profile: src_models.LanyardProfile, document: src_models.LanyardDocument) -> None:
+    """The location's permit lookup with the state: pending until a person (later a state API) looks it up. Kept as
+    it is while the state, number and name are unchanged, so an earlier result stands."""
+    value = {
+        "state": document.state,
+        "permit_number": document.number,
+        "purchaser_name": (document.extracted or {}).get("confirmed", {}).get("purchaser_name"),
+        "document_id": document.id,
+    }
+    existing = src_models.LanyardCheck.objects.filter(
+        profile=profile, location_id=document.location_id, check_key=CHECK_RESALE_PERMIT
+    ).first()
+    compare = ("state", "permit_number", "purchaser_name")
+    if existing and all((existing.value_checked or {}).get(key) == value[key] for key in compare):
+        if existing.value_checked != value:
+            existing.value_checked = value
+            existing.save(update_fields=["value_checked"])
+        return
+    src_models.LanyardCheck.objects.update_or_create(
+        profile=profile,
+        location_id=document.location_id,
+        check_key=CHECK_RESALE_PERMIT,
+        defaults={
+            "level": 2,
+            "status": CHECK_PENDING,
+            "provider": PROVIDER_STATE_REGISTRY,
+            "value_checked": value,
+            "evidence": None,
+            "checked_by": None,
+            "checked_at": None,
+            "note_to_shop": "We look this permit number up with the state after you submit.",
+        },
+    )
+    log_event(
+        profile, None, EVENT_CHECK, check_key=CHECK_RESALE_PERMIT, location_id=document.location_id, status="pending"
+    )
 
 
 def document_link(company_id: int, user: auth_models.User, document_id: int) -> dict:

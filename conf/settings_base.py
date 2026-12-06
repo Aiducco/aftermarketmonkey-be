@@ -237,6 +237,8 @@ LANYARD_S3_ACCESS_KEY_ID = os.environ.get("LANYARD_S3_ACCESS_KEY_ID", "")
 LANYARD_S3_SECRET_ACCESS_KEY = os.environ.get("LANYARD_S3_SECRET_ACCESS_KEY", "")
 LANYARD_FILE_STORE = os.environ.get("LANYARD_FILE_STORE", "")
 LANYARD_FILE_BASE_URL = os.environ.get("LANYARD_FILE_BASE_URL", "")
+# Anthropic API key for reading certificates (src.integrations.services.lanyard_ai); "" means the shop types them in.
+LANYARD_ANTHROPIC_API_KEY = os.environ.get("LANYARD_ANTHROPIC_API_KEY", "")
 
 # Always CC'd on every purchase-order email sent via EmailOrderAdapter, in addition to whichever
 # cc_email an order account itself configures (src/integrations/orders/email_order.py). Empty

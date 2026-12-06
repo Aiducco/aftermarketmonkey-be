@@ -44,3 +44,15 @@ class CreateLocationSchema(UpdateLocationSchema):
 
     place_id = fields.String(required=False, allow_none=True, validate=validate.Length(max=255))
     session_token = fields.String(required=False, allow_none=True, validate=validate.Length(max=64))
+
+
+class ConfirmCertificateSchema(Schema):
+    """What the shop confirms on its certificate. Dates are YYYY-MM-DD; the service checks them."""
+
+    document_title = fields.String(required=False, allow_none=True, validate=validate.Length(max=255))
+    purchaser_name = fields.String(required=True, allow_none=True, validate=validate.Length(max=255))
+    purchaser_address = fields.String(required=False, allow_none=True, validate=validate.Length(max=255))
+    permit_number = fields.String(required=True, allow_none=True, validate=validate.Length(max=64))
+    signed_by = fields.String(required=False, allow_none=True, validate=validate.Length(max=255))
+    signed_on = fields.String(required=False, allow_none=True, validate=validate.Length(max=10))
+    valid_until = fields.String(required=False, allow_none=True, validate=validate.Length(max=10))

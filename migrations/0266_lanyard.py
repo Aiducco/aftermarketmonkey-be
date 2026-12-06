@@ -129,6 +129,7 @@ class Migration(migrations.Migration):
                 ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name="ID")),
                 ("type", models.CharField(max_length=32)),
                 ("state", models.CharField(blank=True, max_length=8, null=True)),
+                ("form", models.CharField(blank=True, max_length=16, null=True)),
                 ("number", models.CharField(blank=True, max_length=64, null=True)),
                 ("issued_on", models.DateField(blank=True, null=True)),
                 ("expires_on", models.DateField(blank=True, null=True)),

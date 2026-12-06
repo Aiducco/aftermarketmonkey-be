@@ -702,14 +702,17 @@ class LanyardProfile(django_db_models.Model):
 
 class LanyardDocument(django_db_models.Model):
     """A file on a Lanyard: a certificate, permit, IRS letter or shop photo. The file itself is private storage
-    (lanyard_storage) under file_key; `extracted` holds the fields the AI read, each with a confidence."""
+    (lanyard_storage) under file_key; `extracted` holds the fields the AI read (each with a confidence) and what the
+    shop confirmed. Status: uploaded, reading, read, read_failed, confirmed (later verified, rejected, expired)."""
 
     profile = django_db_models.ForeignKey(LanyardProfile, on_delete=django_db_models.CASCADE, related_name="documents")
     location = django_db_models.ForeignKey(
         CompanyLocation, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
     )
     type = django_db_models.CharField(max_length=32)
+    # Certificates: the state they are for, and which form (state_form, mtc, sst).
     state = django_db_models.CharField(max_length=8, null=True, blank=True)
+    form = django_db_models.CharField(max_length=16, null=True, blank=True)
     number = django_db_models.CharField(max_length=64, null=True, blank=True)
     issued_on = django_db_models.DateField(null=True, blank=True)
     expires_on = django_db_models.DateField(null=True, blank=True)
@@ -732,8 +735,8 @@ class LanyardDocument(django_db_models.Model):
 
 
 class LanyardCheck(django_db_models.Model):
-    """One check on a Lanyard. Location checks (address_commercial, google_listing) carry their location; profile
-    checks (e.g. the certificate) have none. Keeps the value it checked, so a change to that value sends the check
+    """One check on a Lanyard. Location checks (address_commercial, google_listing, resale_permit) carry their
+    location; profile checks (e.g. the EIN) have none. Keeps the value it checked, so a change to that value sends the check
     back to pending."""
 
     profile = django_db_models.ForeignKey(LanyardProfile, on_delete=django_db_models.CASCADE, related_name="checks")

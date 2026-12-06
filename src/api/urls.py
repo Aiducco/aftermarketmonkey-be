@@ -82,6 +82,7 @@ from src.api.views.lanyard import (
     LanyardBusinessView,
     LanyardDocumentFileView,
     LanyardDocumentsView,
+    LanyardDocumentView,
     LanyardFileView,
     LanyardLocationListingView,
     LanyardLocationsView,
@@ -810,6 +811,11 @@ urlpatterns = [
         "lanyard/documents/",
         LanyardDocumentsView.as_view(),
         name="lanyard_documents",
+    ),
+    path(
+        "lanyard/documents/<int:document_id>/",
+        LanyardDocumentView.as_view(),
+        name="lanyard_document",
     ),
     path(
         "lanyard/documents/<int:document_id>/file/",

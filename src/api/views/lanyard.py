@@ -190,8 +190,8 @@ class LanyardLocationListingView(views.View):
 
 @method_decorator(csrf_exempt, name="dispatch")
 class LanyardDocumentsView(views.View):
-    """POST /api/lanyard/documents/ — Upload a photo or document (multipart: type, file, location_id for photos);
-    returns the profile"""
+    """POST /api/lanyard/documents/ — Upload a photo or document (multipart: type, file; location_id for photos;
+    state and form for certificates, which are then read in the background); returns the profile"""
 
     def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
         company_id, user_id, err = _auth_and_company(request)
@@ -205,7 +205,29 @@ class LanyardDocumentsView(views.View):
                 request.POST.get("type", ""),
                 request.FILES.get("file"),
                 int(location_id) if location_id and location_id.isdigit() else None,
+                form=request.POST.get("form") or None,
             )
+        except lanyard_service.LanyardError as e:
+            return _error_response(e)
+        return _json_response({"data": profile})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardDocumentView(views.View):
+    """PATCH /api/lanyard/documents/<id>/ — Confirm (or correct) the fields read from a certificate"""
+
+    def patch(self, request: http.HttpRequest, document_id: int, *args: typing.Any, **kwargs: typing.Any):
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            data = _validate_body(request, lanyard_schema.ConfirmCertificateSchema())
+        except common_exceptions.ValidationSchemaException as e:
+            return _invalid_payload(e)
+        except json.JSONDecodeError:
+            return _json_response({"message": "Invalid JSON body"}, status=400)
+        try:
+            profile = lanyard_service.confirm_certificate(company_id, request.user, document_id, data)
         except lanyard_service.LanyardError as e:
             return _error_response(e)
         return _json_response({"data": profile})
