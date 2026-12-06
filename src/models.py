@@ -767,6 +767,39 @@ class LanyardTaxRegistration(django_db_models.Model):
         ]
 
 
+class LanyardCertificateTemplate(django_db_models.Model):
+    """A resale certificate form Lanyard fills in: the MTC or SST multistate form, or later a state's own (e.g.
+    AZ-5000A). The blank PDF is bundled (builtin/...) or uploaded by staff; field_map says which value goes in which
+    PDF field (see lanyard_certificate_pdf). A change to the PDF, its fields or the states it covers is a new version
+    (a new row, the old one made inactive); certificates already made keep the version they were made with."""
+
+    code = django_db_models.CharField(max_length=32)
+    version = django_db_models.PositiveIntegerField(default=1)
+    name = django_db_models.CharField(max_length=128)
+    covers_states = django_db_models.JSONField(default=list, blank=True)
+    pdf_template_key = django_db_models.CharField(max_length=512)
+    pdf_file_name = django_db_models.CharField(max_length=255, null=True, blank=True)
+    field_map = django_db_models.JSONField(default=dict, blank=True)
+    # What the signer agrees to in the sign dialog, above their typed name.
+    statement_text = django_db_models.TextField()
+    # {"months": 12} or {"until": "dec31"} to override the per-state limits; empty uses them.
+    validity_rule = django_db_models.JSONField(default=dict, blank=True)
+    accepts_electronic_signature = django_db_models.BooleanField(default=True)
+    active = django_db_models.BooleanField(default=True)
+    notes = django_db_models.TextField(null=True, blank=True)
+    created_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    updated_at = django_db_models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "lanyard_certificate_templates"
+        constraints = [
+            django_db_models.UniqueConstraint(fields=["code", "version"], name="lanyard_certificate_template_version")
+        ]
+
+
 class LanyardCheck(django_db_models.Model):
     """One check on a Lanyard. Location checks (address_commercial, google_listing, resale_permit) carry their
     location; profile checks (e.g. the EIN) have none. Keeps the value it checked, so a change to that value sends the check

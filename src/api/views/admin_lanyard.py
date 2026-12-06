@@ -11,7 +11,7 @@ from django.views.decorators.csrf import csrf_exempt
 from common import exceptions as common_exceptions
 from src.api.schemas import lanyard as lanyard_schema
 from src.api.services import lanyard as lanyard_service
-from src.api.services import lanyard_review
+from src.api.services import lanyard_certificates, lanyard_review
 from src.api.views.admin import _require_staff
 from src.api.views.lanyard import (
     _error_response,
@@ -118,3 +118,66 @@ class AdminLanyardNotVerifiedView(views.View):
             lanyard_schema.NotVerifiedSchema(),
             lambda data: lanyard_review.mark_not_verified(profile_id, request.user, data),
         )
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Resale certificate forms
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class AdminLanyardTemplatesView(views.View):
+    """GET /api/admin/lanyard/certificate-templates/ — every form and version, plus the value keys a field map can use.
+    POST (multipart: code, name, covers_states, field_map, statement_text, validity_rule,
+    accepts_electronic_signature, notes, file) — a new version, made active; without a file it reuses the last PDF.
+    Staff only"""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _run(request, None, lambda data: lanyard_certificates.list_templates())
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _run(
+            request,
+            None,
+            lambda data: lanyard_certificates.create_version(
+                request.user, request.POST.dict(), request.FILES.get("file")
+            ),
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class AdminLanyardTemplateView(views.View):
+    """GET /api/admin/lanyard/certificate-templates/<id>/ — one version with its field map and the PDF's fields.
+    PATCH {name?, statement_text?, validity_rule?, accepts_electronic_signature?, active?, notes?}. Staff only"""
+
+    def get(
+        self, request: http.HttpRequest, template_id: int, *args: typing.Any, **kwargs: typing.Any
+    ) -> http.HttpResponse:
+        return _run(request, None, lambda data: lanyard_certificates.get_template(template_id))
+
+    def patch(
+        self, request: http.HttpRequest, template_id: int, *args: typing.Any, **kwargs: typing.Any
+    ) -> http.HttpResponse:
+        return _run(
+            request,
+            lanyard_schema.UpdateCertificateTemplateSchema(),
+            lambda data: lanyard_certificates.update_template(template_id, data),
+        )
+
+
+class AdminLanyardTemplatePdfView(views.View):
+    """GET /api/admin/lanyard/certificate-templates/<id>/pdf/?sample=1 — the blank form, or filled with made-up
+    details to check the field map. Staff only"""
+
+    def get(
+        self, request: http.HttpRequest, template_id: int, *args: typing.Any, **kwargs: typing.Any
+    ) -> http.HttpResponse:
+        denied = _require_staff(request)
+        if denied:
+            return denied
+        try:
+            pdf, file_name = lanyard_certificates.template_pdf(template_id, sample=request.GET.get("sample") == "1")
+        except lanyard_service.LanyardError as e:
+            return _error_response(e)
+        response = http.HttpResponse(pdf, content_type="application/pdf")
+        response["Content-Disposition"] = 'inline; filename="{}"'.format(file_name.replace('"', ""))
+        return response

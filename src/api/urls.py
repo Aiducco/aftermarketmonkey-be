@@ -33,6 +33,9 @@ from src.api.views.admin_lanyard import (
     AdminLanyardQueueView,
     AdminLanyardRequestCloseView,
     AdminLanyardRequestsView,
+    AdminLanyardTemplatePdfView,
+    AdminLanyardTemplatesView,
+    AdminLanyardTemplateView,
 )
 from src.api.views.apollo import ApolloPhoneWebhookView
 from src.api.views.authentication import ChangePasswordView, LoginView
@@ -888,5 +891,20 @@ urlpatterns = [
         "admin/lanyard/<int:profile_id>/not-verified/",
         AdminLanyardNotVerifiedView.as_view(),
         name="admin_lanyard_not_verified",
+    ),
+    path(
+        "admin/lanyard/certificate-templates/",
+        AdminLanyardTemplatesView.as_view(),
+        name="admin_lanyard_certificate_templates",
+    ),
+    path(
+        "admin/lanyard/certificate-templates/<int:template_id>/",
+        AdminLanyardTemplateView.as_view(),
+        name="admin_lanyard_certificate_template",
+    ),
+    path(
+        "admin/lanyard/certificate-templates/<int:template_id>/pdf/",
+        AdminLanyardTemplatePdfView.as_view(),
+        name="admin_lanyard_certificate_template_pdf",
     ),
 ]
