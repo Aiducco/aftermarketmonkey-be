@@ -73,7 +73,8 @@ def _error_response_for(e: purchase_orders_services.PurchaseOrderServiceError) -
         content=simplejson.dumps(
             {
                 "message": str(e),
-                **({"error_code": error_code, "upgrade_required": True} if is_plan_limit else {}),
+                **({"error_code": error_code} if error_code else {}),
+                **({"upgrade_required": True} if is_plan_limit else {}),
             }
         ),
         status=402 if is_plan_limit else 400,
@@ -281,7 +282,7 @@ class PurchaseOrderOrderAccountView(views.View):
         except spaces_services.SpaceError as e:
             return _space_error_response(e)
         except purchase_orders_services.PurchaseOrderServiceError as e:
-            return _error_response(str(e))
+            return _error_response_for(e)
         except Exception:
             logger.exception(
                 "{} Error reassigning order account for purchase_order_id={}".format(_LOG_PREFIX, purchase_order_id)

@@ -1,0 +1,8 @@
+{% autoescape off %}
+{{ subject }}
+
+{% for line in lines %}{{ line }}
+{% endfor %}
+--
+AftermarketScout (direct brands)
+{% endautoescape %}

@@ -1,0 +1,17 @@
+{% autoescape off %}
+{{ shop_name }} is waiting for your approval
+
+{{ shop_name }} has asked for access to {{ brand_name }} on AftermarketScout. Until you
+approve it, the shop sees no {{ brand_name }} prices, stock or order button.
+
+Shop: {{ shop_name }}
+Location: {{ city }}, {{ state }}
+Contact: {{ contact_name }} ({{ contact_email }})
+
+Review the request: {{ app_url }}
+
+Questions? Reach us at support@aftermarketscout.com.
+
+--
+AftermarketScout
+{% endautoescape %}

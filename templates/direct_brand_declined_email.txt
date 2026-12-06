@@ -1,0 +1,18 @@
+{% autoescape off %}
+Your {{ brand_name }} request was declined
+
+{{ brand_name }} declined the access request from {{ shop_name }}. You will not see
+{{ brand_name }} prices, stock or an order button.
+
+Brand: {{ brand_name }}
+Account: {{ shop_name }}
+Status: Declined
+{% if reason %}
+Reason given: {{ reason }}
+{% endif %}
+
+Questions about this decision? Contact {{ brand_name }} directly, or reach us at support@aftermarketscout.com.
+
+--
+AftermarketScout
+{% endautoescape %}

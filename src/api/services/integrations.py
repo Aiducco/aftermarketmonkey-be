@@ -116,6 +116,12 @@ CONNECTION_ERROR_PLAN_LIMIT_REACHED = billing_services.PLAN_LIMIT_ERROR_CODE
 CONNECTION_ERROR_INTEGRATION_PAUSED = "integration_paused"
 INTEGRATION_PAUSED_MESSAGE = "This distributor is paused on your plan. Upgrade to reactivate it."
 CONNECTION_ERROR_SPACE_ALREADY_HAS_FEED = "space_already_has_feed"
+# Direct brands (catalog entry flagged ``direct_brand``) are connected only by the brand's approval, never by the shop.
+CONNECTION_ERROR_DIRECT_BRAND_REQUIRES_APPROVAL = "direct_brand_requires_approval"
+DIRECT_BRAND_REQUIRES_APPROVAL_MESSAGE = "This brand sells direct. Request access from the Direct Brands tab."
+# A direct-brand connection and its order accounts are managed by the brand (approval, revoke), never by the shop.
+CONNECTION_ERROR_DIRECT_BRAND_MANAGED = "direct_brand_managed"
+DIRECT_BRAND_MANAGED_MESSAGE = "This connection is managed by the brand. Ask the brand to change your access."
 _SPACE_ALREADY_HAS_FEED_MESSAGE = (
     "This space already uses an account for this distributor. Stop using it first to connect another."
 )
@@ -2136,6 +2142,8 @@ def _connect_company_provider(
     catalog_entry = _get_catalog_entry_for_provider(provider_id)
     if not catalog_entry:
         return None, "Provider not found in catalog", CONNECTION_ERROR_NOT_FOUND
+    if catalog_entry.get("direct_brand"):
+        return None, DIRECT_BRAND_REQUIRES_APPROVAL_MESSAGE, CONNECTION_ERROR_DIRECT_BRAND_REQUIRES_APPROVAL
 
     existing = src_models.CompanyProviders.objects.filter(
         company_id=company_id,
@@ -2364,6 +2372,11 @@ def _connection_company_ids(company_id: int, scope: typing.Optional[spaces_servi
     return [company_id]
 
 
+def _is_direct_brand_connection(cp: src_models.CompanyProviders) -> bool:
+    """Whether the connection's provider kind is flagged ``direct_brand`` in the catalog (active or not)."""
+    return bool((src_constants.catalog_entry_for_kind(cp.provider.kind) or {}).get("direct_brand"))
+
+
 def update_connection(
     company_id: int,
     company_provider_id: int,
@@ -2395,6 +2408,8 @@ def update_connection(
         return None, "Connection not found", CONNECTION_ERROR_NOT_FOUND
     if scope is not None:
         spaces_services.ensure_connection_visible(scope, cp)
+    if _is_direct_brand_connection(cp):
+        return None, DIRECT_BRAND_MANAGED_MESSAGE, CONNECTION_ERROR_DIRECT_BRAND_MANAGED
     if cp.paused_at is not None:
         return None, INTEGRATION_PAUSED_MESSAGE, CONNECTION_ERROR_INTEGRATION_PAUSED
 
@@ -2555,7 +2570,7 @@ def _deactivate_tenant_connection(cp: src_models.CompanyProviders) -> None:
     """A feed tenant's connection that has orders cannot be deleted (purchase orders protect it, and its
     distributor orders would cascade): it is deactivated instead, with its feed and order credentials, statuses and
     ``SpaceProvider`` rows cleared. The distributor then reads as not connected in the space; a later connect
-    reactivates the row."""
+    reactivates the row. A direct brand's revoke uses it for the shop's own connection too."""
     with transaction.atomic():
         for account in cp.order_accounts.all():
             # An account with orders is kept (cleared and inactive): deleting it would cascade to its
@@ -2666,6 +2681,8 @@ def _disconnect_provider(
                     spaces_services.ERROR_FEED_IN_USE,
                     extra={"spaces": others},
                 )
+    if cp.provider and _is_direct_brand_connection(cp):
+        return False, DIRECT_BRAND_MANAGED_MESSAGE
 
     if namespace is None:
         _delete_connection(cp, is_tenant)
@@ -3031,6 +3048,8 @@ def create_order_account(
         return None, "Connection not found", CONNECTION_ERROR_NOT_FOUND
     if scope is not None:
         spaces_services.ensure_connection_visible(scope, cp)
+    if _is_direct_brand_connection(cp):
+        return None, DIRECT_BRAND_MANAGED_MESSAGE, CONNECTION_ERROR_DIRECT_BRAND_MANAGED
     if cp.paused_at is not None:
         return None, INTEGRATION_PAUSED_MESSAGE, CONNECTION_ERROR_INTEGRATION_PAUSED
 
@@ -3134,6 +3153,8 @@ def update_order_account(
     cp = account.company_provider
     if scope is not None:
         spaces_services.ensure_connection_visible(scope, cp)
+    if _is_direct_brand_connection(cp):
+        return None, DIRECT_BRAND_MANAGED_MESSAGE, CONNECTION_ERROR_DIRECT_BRAND_MANAGED
     if cp.paused_at is not None:
         return None, INTEGRATION_PAUSED_MESSAGE, CONNECTION_ERROR_INTEGRATION_PAUSED
     catalog_entry = _get_catalog_entry_for_provider(cp.provider_id)
@@ -3246,7 +3267,7 @@ def delete_order_account(
         src_models.CompanyProviderOrderAccount.objects.filter(
             id=order_account_id, company_provider__company_id__in=_connection_company_ids(company_id, scope)
         )
-        .select_related("company_provider")
+        .select_related("company_provider__provider")
         .first()
     )
     if not account:
@@ -3254,6 +3275,8 @@ def delete_order_account(
     cp = account.company_provider
     if scope is not None:
         spaces_services.ensure_connection_visible(scope, cp)
+    if _is_direct_brand_connection(cp):
+        return False, DIRECT_BRAND_MANAGED_MESSAGE
     if cp.paused_at is not None:
         return False, INTEGRATION_PAUSED_MESSAGE
     was_default = account.is_default
@@ -4055,6 +4078,12 @@ def get_execution_run_parts_history(
 # ---------------------------------------------------------------------------
 # Integration requests
 # ---------------------------------------------------------------------------
+
+
+def is_direct_brand_provider(provider_id: int) -> bool:
+    """True when the provider's catalog entry is flagged ``direct_brand``."""
+    entry = _get_catalog_entry_for_provider(provider_id)
+    return bool(entry and entry.get("direct_brand"))
 
 
 def create_integration_request(company_id: int, provider_id: int) -> typing.Tuple[bool, typing.Optional[str]]:

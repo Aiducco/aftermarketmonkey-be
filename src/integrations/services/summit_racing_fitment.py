@@ -28,8 +28,6 @@ import threading
 import typing
 from concurrent import futures
 
-import pgbulk
-
 import src.models as src_models
 from src.integrations.clients.summit_racing import applications as summit_applications
 from src.integrations.clients.summit_racing import client as summit_client
@@ -37,6 +35,7 @@ from src.integrations.clients.summit_racing import exceptions as summit_exceptio
 from src.integrations.clients.summit_racing import sku_index as summit_sku_index
 from src.integrations.clients.summit_racing import token as summit_token
 from src.integrations.services import master_parts
+from src.integrations.utils.fitment_writes import upsert_master_part_fitments
 
 logger = logging.getLogger(__name__)
 
@@ -388,8 +387,7 @@ def _flush(rows: typing.List[src_models.MasterPartFitment], *, dry_run: bool) ->
     deduped = master_parts._dedupe_master_part_fitments_for_upsert(rows, context="Summit Racing applications")
     if dry_run:
         return len(deduped)
-    pgbulk.upsert(
-        src_models.MasterPartFitment,
+    upsert_master_part_fitments(
         deduped,
         unique_fields=_UNIQUE_FIELDS,
         update_fields=["source_provider"],

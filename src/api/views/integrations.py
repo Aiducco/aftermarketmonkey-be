@@ -207,6 +207,14 @@ class ProviderConnectionView(views.View):
         except spaces_services.SpaceError as e:
             return _space_error_response(e)
         if not success:
+            if err == integrations_services.DIRECT_BRAND_MANAGED_MESSAGE:
+                return http.HttpResponse(
+                    headers={"Content-Type": "application/json"},
+                    content=simplejson.dumps(
+                        {"message": err, "error_code": integrations_services.CONNECTION_ERROR_DIRECT_BRAND_MANAGED}
+                    ),
+                    status=400,
+                )
             return http.HttpResponse(
                 headers={"Content-Type": "application/json"},
                 content=simplejson.dumps({"message": err or "Connection not found"}),
@@ -657,6 +665,14 @@ class OrderAccountDetailView(views.View):
                         }
                     ),
                     status=402,
+                )
+            if err == integrations_services.DIRECT_BRAND_MANAGED_MESSAGE:
+                return http.HttpResponse(
+                    headers={"Content-Type": "application/json"},
+                    content=simplejson.dumps(
+                        {"message": err, "error_code": integrations_services.CONNECTION_ERROR_DIRECT_BRAND_MANAGED}
+                    ),
+                    status=400,
                 )
             status = 404 if err == "Order account not found" else 400
             return http.HttpResponse(
@@ -1132,6 +1148,18 @@ class IntegrationRequestsView(views.View):
             return http.HttpResponse(
                 headers={"Content-Type": "application/json"},
                 content=simplejson.dumps({"message": "provider_id is required"}),
+                status=400,
+            )
+
+        if integrations_services.is_direct_brand_provider(provider_id):
+            return http.HttpResponse(
+                headers={"Content-Type": "application/json"},
+                content=simplejson.dumps(
+                    {
+                        "message": integrations_services.DIRECT_BRAND_REQUIRES_APPROVAL_MESSAGE,
+                        "error_code": integrations_services.CONNECTION_ERROR_DIRECT_BRAND_REQUIRES_APPROVAL,
+                    }
+                ),
                 status=400,
             )
 

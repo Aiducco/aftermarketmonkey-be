@@ -7,6 +7,7 @@ from django.conf import settings
 from django.contrib.auth import authenticate
 from django.contrib.auth import models as auth_models
 from django.contrib.auth.hashers import check_password
+from django.db import transaction
 
 from common import utils as common_utils
 from src import enums as src_enums
@@ -32,6 +33,18 @@ def decode_jwt_token(token: str) -> dict:
         )
         logger.exception("{} {}.".format(_LOG_PREFIX, msg))
         raise authentication_exceptions.InvalidJWTTokenError(msg)
+
+
+def _is_brand_user(company_id) -> bool:
+    # Navigation-only flag (the brand-portal APIs re-check server-side). Never let it break login.
+    if company_id is None:
+        return False
+    try:
+        with transaction.atomic():  # a savepoint: a failed query must not abort the caller's transaction
+            return src_models.DirectBrand.objects.filter(brand_company_id=company_id).exists()
+    except Exception:
+        logger.exception("{} Unable to resolve is_brand_user (company_id={}).".format(_LOG_PREFIX, company_id))
+        return False
 
 
 def create_jwt_token(user: auth_models.User) -> str:
@@ -61,6 +74,7 @@ def create_jwt_token(user: auth_models.User) -> str:
             # real backstop is the backend's own feature_not_available 403 on the API itself.
             # Plan (Inventory Management) or the per-company flag -- see inventory_access.
             "has_shopmonkey_inventory_sync": inventory_access_services.company_has_inventory_access(company_id),
+            "is_brand_user": _is_brand_user(company_id),
             "exp": datetime.datetime.utcnow() + datetime.timedelta(hours=12),
         },
         key=settings.JWT_SECRET,

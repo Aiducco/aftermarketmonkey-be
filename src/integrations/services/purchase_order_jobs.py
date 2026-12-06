@@ -376,6 +376,11 @@ def _run_quote(po: src_models.PurchaseOrder, adapter: order_base.DistributorOrde
             chosen = next((o for o in priced_options if o.get("code") == po.ship_method), None)
         if chosen is None and priced_options:
             chosen = min(priced_options, key=lambda o: o["cost"])
+        default_code = getattr(adapter, "default_ship_option_code", None)
+        if chosen is None and default_code:
+            # An adapter whose options can all be unpriced (a direct brand billing shipping after the order) names
+            # the option that is selected by default.
+            chosen = next((o for o in shipment["ship_options"] if o.get("code") == default_code), None)
         shipment["selected_ship_option_id"] = chosen["id"] if chosen else None
         if chosen and chosen.get("code") and not po.ship_method:
             po.ship_method = chosen["code"]

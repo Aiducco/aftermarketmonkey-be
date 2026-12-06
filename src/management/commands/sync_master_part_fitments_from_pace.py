@@ -62,6 +62,8 @@ from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.db import connection, transaction
 
+from src.integrations.utils.fitment_writes import DIRECT_BRAND_FITMENT_LOCK
+
 logger = logging.getLogger(__name__)
 
 _LOG_PREFIX = "[PACE-FITMENT]"
@@ -130,6 +132,11 @@ from (
 group by master_part_id, make, model, island
 """
 
+_SQL_COUNT_OWNED = """
+select count(*) from stg_pf_ranges r
+where exists (select 1 from direct_brand_fitment_owners o where o.master_part_id = r.master_part_id)
+"""
+
 _SQL_INSERT = """
 insert into master_part_fitments
     (master_part_id, year_start, year_end, make, model, submodel, engine, drive_type,
@@ -137,6 +144,7 @@ insert into master_part_fitments
 select r.master_part_id, r.year_start, r.year_end, r.make, r.model, '', '', '',
        null, now(), now()
 from stg_pf_ranges r
+where not exists (select 1 from direct_brand_fitment_owners o where o.master_part_id = r.master_part_id)
 on conflict (master_part_id, year_start, year_end, make, model, submodel, engine, drive_type)
 do nothing
 """
@@ -204,8 +212,14 @@ class Command(BaseCommand):
 
             t = time.monotonic()
             with transaction.atomic():
+                # Shared with the direct-brand reconcile's exclusive lock; held to the end of this transaction.
+                c.execute("select pg_advisory_xact_lock_shared(%s)", [DIRECT_BRAND_FITMENT_LOCK])
+                c.execute(_SQL_COUNT_OWNED)
+                skipped = c.fetchone()[0]
                 c.execute(_SQL_INSERT)
                 inserted = c.rowcount
+            if skipped:
+                logger.info("%s skipped %s range(s) on direct-brand masters", _LOG_PREFIX, skipped)
             after = self._count(c, "master_part_fitments")
             self.stdout.write(self.style.SUCCESS(
                 "  inserted %s fitment row(s) in %.0fs  (table %s -> %s)" % (
