@@ -757,24 +757,42 @@ def _write_check(
     return check
 
 
-def _report_changes(profile: src_models.LanyardProfile, since: datetime.datetime, user: auth_models.User) -> None:
+def _report_changes(
+    profile: src_models.LanyardProfile,
+    since: datetime.datetime,
+    user: auth_models.User,
+    resent_check_ids: list[int] | None = None,
+) -> None:
     """After an edit to a submitted Lanyard: one staff notice listing the checks it sent back (none if nothing did).
-    A change to what an open request is about answers it; then the level and status follow the checks again."""
+    Open requests about a changed check, or about one the shop re-sent (`resent_check_ids`, e.g. a clearer copy of
+    the same certificate), count as answered; then the level and status follow the checks again."""
     if profile.status == src_models.LanyardProfile.STATUS_DRAFT or profile.submitted_at is None:
         return
     check_ids = list(profile.checks.filter(changed_at__gte=since).values_list("id", flat=True))
-    if not check_ids:
+    answered = _answer_requests_by_change(profile, user, check_ids + list(resent_check_ids or []))
+    if not check_ids and not answered:
         return
+    compute_level(profile, user)
+    if check_ids:
+        transaction.on_commit(lambda: _notify_change_in_background(profile.id, check_ids))
+    elif answered:
+        transaction.on_commit(lambda: _notify_change_in_background(profile.id, list(resent_check_ids or [])))
+
+
+def _answer_requests_by_change(profile: src_models.LanyardProfile, user: auth_models.User, check_ids: list[int]) -> int:
+    """Open requests about these checks are answered by the change itself."""
+    if not check_ids:
+        return 0
     now = timezone.now()
-    for request in profile.requests.filter(
-        check_item_id__in=check_ids, answered_at__isnull=True, closed_at__isnull=True
-    ):
+    requests = list(
+        profile.requests.filter(check_item_id__in=check_ids, answered_at__isnull=True, closed_at__isnull=True)
+    )
+    for request in requests:
         request.answered_at = now
         request.answered_by = user
         request.save(update_fields=["answered_at", "answered_by"])
         log_event(profile, user, EVENT_REQUEST_ANSWERED, request_id=request.id, by_change=True)
-    compute_level(profile, user)
-    transaction.on_commit(lambda: _notify_change_in_background(profile.id, check_ids))
+    return len(requests)
 
 
 def _run_listing_check(
@@ -1292,7 +1310,12 @@ def confirm_certificate(company_id: int, user: auth_models.User, document_id: in
             _queue_permit_check(profile, document)
         profile.save(update_fields=["updated_at"])
         log_event(profile, user, EVENT_DOCUMENT_CONFIRMED, document_id=document.id, state=document.state)
-    _report_changes(profile, since, user)
+    permit_check_ids = list(
+        profile.checks.filter(location_id=document.location_id, check_key=CHECK_RESALE_PERMIT).values_list(
+            "id", flat=True
+        )
+    )
+    _report_changes(profile, since, user, resent_check_ids=permit_check_ids)
     return profile_payload(profile, user)
 
 
