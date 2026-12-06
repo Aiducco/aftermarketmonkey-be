@@ -217,6 +217,14 @@ DIRECT_BRANDS_INBOUND_ADDRESS = os.environ.get("DIRECT_BRANDS_INBOUND_ADDRESS", 
 DIRECT_BRANDS_FILE_STORE = os.environ.get("DIRECT_BRANDS_FILE_STORE", "")
 DIRECT_BRANDS_STAGING_ORDER_EMAIL = os.environ.get("DIRECT_BRANDS_STAGING_ORDER_EMAIL", "")
 
+# Lanyard (src.api.services.lanyard). Each outside provider runs only when its key is set; without one its check stays
+# pending for our review and the shop is never blocked.
+# Fernet key (urlsafe base64, 32 bytes) that encrypts EINs at rest; "" refuses to store an EIN.
+LANYARD_FERNET_KEY = os.environ.get("LANYARD_FERNET_KEY", "")
+# Google Places API (New), server-side key: business search, listing details and the listing check.
+GOOGLE_PLACES_API_KEY = os.environ.get("GOOGLE_PLACES_API_KEY", "")
+GOOGLE_PLACES_BASE_URL = os.environ.get("GOOGLE_PLACES_BASE_URL", "https://places.googleapis.com/v1")
+
 # Always CC'd on every purchase-order email sent via EmailOrderAdapter, in addition to whichever
 # cc_email an order account itself configures (src/integrations/orders/email_order.py). Empty
 # string disables the platform-wide default and leaves CC entirely up to each order account.

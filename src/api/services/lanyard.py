@@ -5,18 +5,26 @@ Company (shared with General Info) and the address on the primary CompanyLocatio
 profile row holds only what is new. Owners and Admins (UserProfile.is_company_admin) edit and submit; Members read.
 """
 
+import difflib
 import logging
+import re
 
+from cryptography import fernet
+from django.conf import settings
 from django.contrib.auth import models as auth_models
 from django.db import IntegrityError, transaction
+from django.utils import timezone
 
 from src import models as src_models
+from src.integrations.services import google_places
 
 logger = logging.getLogger(__name__)
 
 ERROR_ADMIN_REQUIRED = "admin_required"
 ERROR_NOT_FOUND = "not_found"
 ERROR_INVALID_FIELD = "invalid_field"
+ERROR_NOT_CONFIGURED = "not_configured"
+ERROR_PROVIDER = "provider_error"
 
 PART_BUSINESS = "business"
 PART_LOCATION = "location"
@@ -52,6 +60,21 @@ _BUSINESS_REQUIRED = [
 _ADDRESS_REQUIRED = ["address1", "city", "state", "postal_code"]
 
 EVENT_CREATED = "profile_created"
+EVENT_BUSINESS_SAVED = "business_saved"
+EVENT_LISTING_LINKED = "listing_linked"
+EVENT_LISTING_UNLINKED = "listing_unlinked"
+EVENT_CHECK = "check_updated"
+
+# Check states (build plan, "Check states").
+CHECK_PENDING = "pending"
+CHECK_PASSED = "passed"
+CHECK_NEEDS_REVIEW = "needs_review"
+CHECK_VERIFIED = "verified"
+CHECK_FAILED = "failed"
+CHECK_NOT_PROVIDED = "not_provided"
+CHECK_EXPIRED = "expired"
+
+CHECK_GOOGLE_LISTING = "google_listing"
 
 
 class LanyardError(Exception):
@@ -175,8 +198,7 @@ def _members(company_id: int) -> list[dict]:
             "id": row.id,
             "name": _member_name(row),
             "email": row.user.email,
-            "role": _member_label(row),
-            "is_owner": (row.role or "") == "owner",
+            "role": "Owner" if row.is_company_admin and (row.role or "") == "owner" else _member_label(row),
         }
         for row in rows
     ]
@@ -345,6 +367,8 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
         "parts_done": sum(1 for part in parts if part["status"] == PART_DONE),
         "prefilled": _prefilled(business, location_data, profile),
         "members": _members(profile.company_id),
+        "checks": _checks_payload(profile),
+        "updated_at": profile.updated_at.isoformat(),
         "submitted_at": profile.submitted_at.isoformat() if profile.submitted_at else None,
         "submitted_by_name": (submitted_by.get_full_name() or submitted_by.email) if submitted_by else None,
         "started": profile.events.exclude(action=EVENT_CREATED).exists(),
@@ -353,4 +377,297 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
 
 def get_profile(company_id: int, user: auth_models.User) -> dict:
     profile = get_or_create_profile(company_id, user)
+    return profile_payload(profile, user)
+
+
+def _checks_payload(profile: src_models.LanyardProfile) -> dict:
+    """Each check the shop sees, by key: status, when and the note meant for the shop (never the internal note)."""
+    return {
+        check.check_key: {
+            "status": check.status,
+            "checked_at": check.checked_at.isoformat() if check.checked_at else None,
+            "note": check.note_to_shop,
+            "evidence": check.evidence if check.check_key == CHECK_GOOGLE_LISTING else None,
+        }
+        for check in profile.checks.all()
+    }
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# EIN
+
+
+def _fernet() -> fernet.Fernet:
+    key = getattr(settings, "LANYARD_FERNET_KEY", "")
+    if not key:
+        raise LanyardError("We can't store an EIN right now. Please try again later.", ERROR_NOT_CONFIGURED, 503)
+    return fernet.Fernet(key.encode() if isinstance(key, str) else key)
+
+
+def _normalize_ein(raw: str) -> str:
+    digits = re.sub(r"\D", "", raw or "")
+    if len(digits) != 9:
+        raise LanyardError("An EIN has 9 digits, like 12-3456789", ERROR_INVALID_FIELD, 400, field="ein")
+    return digits
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Business
+
+
+def _clean(value: str | None) -> str | None:
+    if value is None:
+        return None
+    return value.strip() or None
+
+
+def _phone_digits(value: str | None) -> str:
+    return re.sub(r"\D", "", value or "")
+
+
+def update_business(company_id: int, user: auth_models.User, data: dict) -> dict:
+    """Saves the Business section. Trade name, phone and website go to Company (shared with General Info); the rest
+    to the profile. Fields not sent are left as they are."""
+    require_editor(user, company_id)
+    profile = get_or_create_profile(company_id, user)
+    company = profile.company
+    changed = []
+
+    if "phone" in data:
+        phone = _clean(data["phone"])
+        if phone and len(_phone_digits(phone)) < 10:
+            raise LanyardError("Enter a phone number with area code", ERROR_INVALID_FIELD, 400, field="phone")
+    if "main_contact_id" in data and data["main_contact_id"] is not None:
+        if not src_models.UserProfile.objects.filter(
+            id=data["main_contact_id"], company_id=company_id, suspended_at__isnull=True
+        ).exists():
+            raise LanyardError("Pick someone from your team", ERROR_INVALID_FIELD, 400, field="main_contact_id")
+    ein_digits = _normalize_ein(data["ein"]) if _clean(data.get("ein")) else None
+
+    with transaction.atomic():
+        company_fields = []
+        if "trade_name" in data and _clean(data["trade_name"]) and _clean(data["trade_name"]) != company.name:
+            company.name = _clean(data["trade_name"])
+            company_fields.append("name")
+        for key in ("phone", "website"):
+            if key in data and _clean(data[key]) != getattr(company, key):
+                setattr(company, key, _clean(data[key]))
+                company_fields.append(key)
+        if company_fields:
+            company.save(update_fields=company_fields + ["updated_at"])
+            changed += ["trade_name" if key == "name" else key for key in company_fields]
+
+        for key in ("legal_name", "entity_type", "ap_email"):
+            if key in data and _clean(data[key]) != getattr(profile, key):
+                setattr(profile, key, _clean(data[key]))
+                changed.append(key)
+        if "registration_state" in data:
+            state = (_clean(data["registration_state"]) or "").upper() or None
+            if state != profile.registration_state:
+                profile.registration_state = state
+                changed.append("registration_state")
+        if "founded_year" in data and data["founded_year"] != profile.founded_year:
+            profile.founded_year = data["founded_year"]
+            changed.append("founded_year")
+        if "main_contact_id" in data and data["main_contact_id"] != profile.main_contact_id:
+            profile.main_contact_id = data["main_contact_id"]
+            changed.append("main_contact_id")
+        if ein_digits and ein_digits != _decrypt_ein(profile):
+            profile.ein_encrypted = _fernet().encrypt(ein_digits.encode()).decode()
+            profile.ein_last4 = ein_digits[-4:]
+            changed.append("ein")
+        profile.save()
+
+        # The listing check compared names; a new trade or legal name runs it again on the stored listing (no call).
+        if profile.google_place and ({"trade_name", "legal_name"} & set(changed)):
+            _run_listing_check(profile, profile.google_place)
+        log_event(profile, user, EVENT_BUSINESS_SAVED, fields=changed)
+    return profile_payload(profile, user)
+
+
+def _decrypt_ein(profile: src_models.LanyardProfile) -> str:
+    if not profile.ein_encrypted:
+        return ""
+    try:
+        return _fernet().decrypt(profile.ein_encrypted.encode()).decode()
+    except (fernet.InvalidToken, LanyardError):
+        return ""
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Google listing
+
+
+def search_places(company_id: int, user: auth_models.User, query: str, session_token: str) -> dict:
+    require_editor(user, company_id)
+    if not google_places.is_configured():
+        return {"available": False, "suggestions": []}
+    query = (query or "").strip()
+    if len(query) < 3:
+        return {"available": True, "suggestions": []}
+    try:
+        return {"available": True, "suggestions": google_places.autocomplete(query, session_token)}
+    except google_places.GooglePlacesError as e:
+        raise LanyardError(str(e), ERROR_PROVIDER, 502)
+
+
+_NAME_SUFFIXES = {"llc", "inc", "corp", "corporation", "co", "company", "ltd", "lp", "llp", "pllc", "the"}
+
+
+def _name_key(name: str | None) -> str:
+    words = re.sub(r"[^a-z0-9 ]+", " ", (name or "").lower()).split()
+    return " ".join(word for word in words if word not in _NAME_SUFFIXES)
+
+
+def _names_match(listing_name: str, *names: str | None) -> bool:
+    listing_key = _name_key(listing_name)
+    for name in names:
+        key = _name_key(name)
+        if not key or not listing_key:
+            continue
+        if key in listing_key or listing_key in key:
+            return True
+        if difflib.SequenceMatcher(None, key, listing_key).ratio() >= 0.75:
+            return True
+    return False
+
+
+def _street_key(address1: str | None, postal_code: str | None) -> str:
+    words = re.sub(r"[^a-z0-9 ]+", " ", (address1 or "").lower()).split()
+    number = words[0] if words and words[0].isdigit() else ""
+    return "{}|{}".format(number, (postal_code or "")[:5])
+
+
+def _run_listing_check(profile: src_models.LanyardProfile, place: dict) -> src_models.LanyardCheck:
+    """Google listing at that address, open (Level 2): open, same address and a similar name passes; anything else
+    goes to our review with a note, and never blocks the shop."""
+    company = profile.company
+    location = primary_location(profile.company_id)
+    parts = place.get("address_parts") or {}
+    is_open = place.get("business_status") == "OPERATIONAL"
+    name_ok = _names_match(place.get("name"), company.name, profile.legal_name)
+    address_known = bool(location and location.address1)
+    address_ok = (not address_known) or _street_key(location.address1, location.postal_code) == _street_key(
+        parts.get("address1"), parts.get("postal_code")
+    )
+    notes = []
+    if not is_open:
+        notes.append("Google shows this listing as not open.")
+    if not name_ok:
+        notes.append("The name on Google is different from your business name. We'll look at this after you submit.")
+    if not address_ok:
+        notes.append("The address on Google is different from your shop address. We'll look at this after you submit.")
+    status = CHECK_PASSED if (is_open and name_ok and address_ok) else CHECK_NEEDS_REVIEW
+    check, _ = src_models.LanyardCheck.objects.update_or_create(
+        profile=profile,
+        check_key=CHECK_GOOGLE_LISTING,
+        defaults={
+            "level": 2,
+            "status": status,
+            "provider": "google_places",
+            "value_checked": {
+                "place_id": place.get("place_id"),
+                "trade_name": company.name,
+                "legal_name": profile.legal_name,
+                "address1": location.address1 if location else None,
+                "postal_code": location.postal_code if location else None,
+            },
+            "evidence": {
+                "name": place.get("name"),
+                "address": place.get("address"),
+                "business_status": place.get("business_status"),
+                "name_matches": name_ok,
+                "address_matches": address_ok if address_known else None,
+            },
+            "checked_at": timezone.now(),
+            "note_to_shop": " ".join(notes) or None,
+        },
+    )
+    log_event(profile, None, EVENT_CHECK, check_key=CHECK_GOOGLE_LISTING, status=status)
+    return check
+
+
+def _fill_location_from_place(company_id: int, place: dict) -> list[str]:
+    """A shop with no street address yet takes the listing's; one that has an address keeps it (the check compares
+    them instead). The listing id goes on the primary location either way."""
+    parts = place.get("address_parts") or {}
+    location = primary_location(company_id)
+    filled = []
+    if location is None and parts.get("address1") and parts.get("city") and parts.get("state"):
+        company = src_models.Company.objects.get(id=company_id)
+        location = src_models.CompanyLocation(
+            company_id=company_id,
+            label="Main shop",
+            name=company.name,
+            is_primary=True,
+            address1=parts["address1"],
+            address2=parts.get("address2") or None,
+            city=parts["city"],
+            state=parts["state"],
+            postal_code=parts.get("postal_code") or "",
+            country=parts.get("country") or "US",
+            phone=place.get("phone"),
+        )
+        filled.append("address")
+    elif location is not None and not location.address1 and parts.get("address1"):
+        for key in ("address1", "city", "state", "postal_code"):
+            setattr(location, key, parts.get(key) or getattr(location, key))
+        location.address2 = parts.get("address2") or location.address2
+        filled.append("address")
+    if location is None:
+        return filled
+    location.google_place_id = place.get("place_id")
+    location.save()
+    return filled
+
+
+def set_listing(company_id: int, user: auth_models.User, place_id: str, session_token: str | None) -> dict:
+    """Links the shop's Google listing: stores it, fills website and phone when empty (and the address when there is
+    none), and runs the listing check."""
+    require_editor(user, company_id)
+    if not google_places.is_configured():
+        raise LanyardError("Business search isn't available yet", ERROR_NOT_CONFIGURED, 503)
+    profile = get_or_create_profile(company_id, user)
+    try:
+        place = google_places.details(place_id, session_token)
+    except google_places.GooglePlacesError as e:
+        raise LanyardError(str(e), ERROR_PROVIDER, 502)
+
+    with transaction.atomic():
+        company = profile.company
+        filled = []
+        if not company.website and place.get("website"):
+            company.website = place["website"]
+            filled.append("website")
+        if not company.phone and place.get("phone"):
+            company.phone = place["phone"]
+            filled.append("phone")
+        if filled:
+            company.save(update_fields=filled + ["updated_at"])
+        filled += _fill_location_from_place(company_id, place)
+        profile.google_place_id = place["place_id"]
+        profile.google_place = place
+        profile.save(update_fields=["google_place_id", "google_place", "updated_at"])
+        _run_listing_check(profile, place)
+        log_event(profile, user, EVENT_LISTING_LINKED, place_id=place["place_id"], filled=filled)
+    return profile_payload(profile, user)
+
+
+def clear_listing(company_id: int, user: auth_models.User) -> dict:
+    """Unlinks the listing ("Change" or "Continue without a listing"); the check goes back to not provided."""
+    require_editor(user, company_id)
+    profile = get_or_create_profile(company_id, user)
+    with transaction.atomic():
+        old_place_id = profile.google_place_id
+        profile.google_place_id = None
+        profile.google_place = None
+        profile.save(update_fields=["google_place_id", "google_place", "updated_at"])
+        src_models.LanyardCheck.objects.filter(profile=profile, check_key=CHECK_GOOGLE_LISTING).update(
+            status=CHECK_NOT_PROVIDED, checked_at=timezone.now(), note_to_shop=None, value_checked=None
+        )
+        if old_place_id:
+            src_models.CompanyLocation.objects.filter(company_id=company_id, google_place_id=old_place_id).update(
+                google_place_id=None
+            )
+        log_event(profile, user, EVENT_LISTING_UNLINKED, place_id=old_place_id)
     return profile_payload(profile, user)

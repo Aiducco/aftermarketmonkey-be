@@ -78,7 +78,12 @@ from src.api.views.integrations import (
     ProviderConnectView,
     ProvidersCatalogView,
 )
-from src.api.views.lanyard import LanyardProfileView
+from src.api.views.lanyard import (
+    LanyardBusinessView,
+    LanyardListingView,
+    LanyardPlacesAutocompleteView,
+    LanyardProfileView,
+)
 from src.api.views.onboarding import (
     CompanyDetailsView,
     DistributorCredentialsInfoView,
@@ -770,5 +775,20 @@ urlpatterns = [
         "lanyard/",
         LanyardProfileView.as_view(),
         name="lanyard_profile",
+    ),
+    path(
+        "lanyard/business/",
+        LanyardBusinessView.as_view(),
+        name="lanyard_business",
+    ),
+    path(
+        "lanyard/business/listing/",
+        LanyardListingView.as_view(),
+        name="lanyard_listing",
+    ),
+    path(
+        "lanyard/places/autocomplete/",
+        LanyardPlacesAutocompleteView.as_view(),
+        name="lanyard_places_autocomplete",
     ),
 ]

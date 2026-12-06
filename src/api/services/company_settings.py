@@ -105,6 +105,8 @@ def get_company_settings(company_id: int, user) -> dict | None:
         "city": company.city,
         "postal_code": company.postal_code,
         "tax_id": company.tax_id,
+        "phone": company.phone,
+        "website": company.website,
         "is_admin": profile.is_company_admin,
     }
 
@@ -119,8 +121,10 @@ def update_company_settings(
     city: str | None = None,
     postal_code: str | None = None,
     tax_id: str | None = None,
+    phone: str | None = None,
+    website: str | None = None,
 ) -> dict | None:
-    """Update company. User must be company admin."""
+    """Update company. User must be company admin. Phone and website are shared with Lanyard's Business section."""
     ok, err = _is_company_admin(user, company_id)
     if not ok:
         return None
@@ -144,6 +148,10 @@ def update_company_settings(
         company.postal_code = postal_code.strip() or None
     if tax_id is not None:
         company.tax_id = tax_id.strip() or None
+    if phone is not None:
+        company.phone = phone.strip() or None
+    if website is not None:
+        company.website = website.strip() or None
     company.save()
 
     return get_company_settings(company_id, user)
