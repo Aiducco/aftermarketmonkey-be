@@ -82,16 +82,34 @@ class DirectBrandRequestAccessView(views.View):
         if err:
             return _auth_error(err)
         try:
-            _validate_body(request, direct_brands_schema.RequestAccessSchema())
+            body = _validate_body(request, direct_brands_schema.RequestAccessSchema())
         except common_exceptions.ValidationSchemaException as e:
             return _invalid_payload(e)
         except json.JSONDecodeError:
             return _json_response({"message": "Invalid JSON body"}, status=400)
         try:
-            access = direct_brands_service.request_access(company_id, request.user, provider_id)
+            access = direct_brands_service.request_access(
+                company_id, request.user, provider_id, share=body.get("share", False), message=body.get("message")
+            )
         except direct_brands_service.DirectBrandError as e:
             return _error_response(e)
         return _json_response({"data": access})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class DirectBrandShareView(views.View):
+    """GET /api/direct-brands/<provider_id>/share/ — What asking this brand takes: its Lanyard minimum, what is missing,
+    what would be shared and a preview of what the brand would see"""
+
+    def get(self, request: http.HttpRequest, provider_id: int, *args: typing.Any, **kwargs: typing.Any):
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            data = direct_brands_service.share_requirements(company_id, request.user, provider_id)
+        except direct_brands_service.DirectBrandError as e:
+            return _error_response(e)
+        return _json_response({"data": data})
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -161,6 +179,43 @@ class BrandPortalRequestView(views.View):
             data = direct_brands_service.update_dealer_account_number(
                 request.user, request_id, body["dealer_account_number"]
             )
+        except direct_brands_service.DirectBrandError as e:
+            return _error_response(e)
+        return _json_response({"data": data})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class BrandPortalRequestLanyardView(views.View):
+    """GET /api/brand-portal/requests/<request_id>/lanyard/ — The shop's shared Lanyard and the questions (logged as a
+    view on the shop's Lanyard)"""
+
+    def get(self, request: http.HttpRequest, request_id: int, *args: typing.Any, **kwargs: typing.Any):
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            data = direct_brands_service.request_lanyard(request.user, request_id)
+        except direct_brands_service.DirectBrandError as e:
+            return _error_response(e)
+        return _json_response({"data": data})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class BrandPortalRequestAskView(views.View):
+    """POST /api/brand-portal/requests/<request_id>/ask/ — Ask the shop for information (one open question at a time)"""
+
+    def post(self, request: http.HttpRequest, request_id: int, *args: typing.Any, **kwargs: typing.Any):
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            body = _validate_body(request, direct_brands_schema.AskShopSchema())
+        except common_exceptions.ValidationSchemaException as e:
+            return _invalid_payload(e)
+        except json.JSONDecodeError:
+            return _json_response({"message": "Invalid JSON body"}, status=400)
+        try:
+            data = direct_brands_service.ask_shop(request.user, request_id, body["message"])
         except direct_brands_service.DirectBrandError as e:
             return _error_response(e)
         return _json_response({"data": data})

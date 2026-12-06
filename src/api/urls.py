@@ -69,11 +69,14 @@ from src.api.views.direct_brands import (
     BrandPortalCertificatesView,
     BrandPortalCertificatesZipView,
     BrandPortalRequestActionView,
+    BrandPortalRequestAskView,
+    BrandPortalRequestLanyardView,
     BrandPortalRequestsView,
     BrandPortalRequestView,
     BrandPortalSettingsView,
     DirectBrandCatalogView,
     DirectBrandRequestAccessView,
+    DirectBrandShareView,
 )
 from src.api.views.inbound_email import ResendInboundWebhookView
 from src.api.views.integrations import (
@@ -95,6 +98,7 @@ from src.api.views.integrations import (
     ProvidersCatalogView,
 )
 from src.api.views.lanyard import (
+    LanyardBrandQuestionReplyView,
     LanyardBusinessView,
     LanyardCertificatePdfView,
     LanyardCertificatePreviewView,
@@ -112,6 +116,8 @@ from src.api.views.lanyard import (
     LanyardPlacesAutocompleteView,
     LanyardProfileView,
     LanyardRequestReplyView,
+    LanyardShareRevokeView,
+    LanyardSharesView,
     LanyardSubmitView,
     LanyardTaxDetailsView,
 )
@@ -760,6 +766,11 @@ urlpatterns = [
         name="direct_brands_request_access",
     ),
     path(
+        "direct-brands/<int:provider_id>/share/",
+        DirectBrandShareView.as_view(),
+        name="direct_brands_share",
+    ),
+    path(
         "brand-portal/requests/",
         BrandPortalRequestsView.as_view(),
         name="brand_portal_requests",
@@ -768,6 +779,16 @@ urlpatterns = [
         "brand-portal/requests/<int:request_id>/",
         BrandPortalRequestView.as_view(),
         name="brand_portal_request",
+    ),
+    path(
+        "brand-portal/requests/<int:request_id>/lanyard/",
+        BrandPortalRequestLanyardView.as_view(),
+        name="brand_portal_request_lanyard",
+    ),
+    path(
+        "brand-portal/requests/<int:request_id>/ask/",
+        BrandPortalRequestAskView.as_view(),
+        name="brand_portal_request_ask",
     ),
     path(
         "brand-portal/requests/<int:request_id>/approve/",
@@ -903,6 +924,17 @@ urlpatterns = [
         "lanyard/requests/<int:request_id>/reply/",
         LanyardRequestReplyView.as_view(),
         name="lanyard_request_reply",
+    ),
+    path("lanyard/shares/", LanyardSharesView.as_view(), name="lanyard_shares"),
+    path(
+        "lanyard/shares/<int:provider_id>/revoke/",
+        LanyardShareRevokeView.as_view(),
+        name="lanyard_share_revoke",
+    ),
+    path(
+        "lanyard/brand-questions/<int:question_id>/reply/",
+        LanyardBrandQuestionReplyView.as_view(),
+        name="lanyard_brand_question_reply",
     ),
     path(
         "admin/lanyard/",

@@ -933,6 +933,56 @@ class LanyardRequest(django_db_models.Model):
         indexes = [django_db_models.Index(fields=["profile", "asked_at"], name="lanyard_request_profile_at")]
 
 
+class LanyardShare(django_db_models.Model):
+    """A shop's consent to show its Lanyard to one direct brand (given when it asks for access). One row per brand;
+    revoking sets revoked_at and sharing again clears it. scopes: what the brand sees (basic, contact)."""
+
+    profile = django_db_models.ForeignKey(LanyardProfile, on_delete=django_db_models.CASCADE, related_name="shares")
+    provider = django_db_models.ForeignKey(Providers, on_delete=django_db_models.CASCADE, related_name="lanyard_shares")
+    scopes = django_db_models.JSONField(default=list, blank=True)
+    # The shop's note to the brand, sent with the request.
+    message = django_db_models.TextField(null=True, blank=True)
+    consented_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    consented_at = django_db_models.DateTimeField()
+    revoked_at = django_db_models.DateTimeField(null=True, blank=True)
+    revoked_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+
+    class Meta:
+        db_table = "lanyard_shares"
+        constraints = [
+            django_db_models.UniqueConstraint(fields=["profile", "provider"], name="lanyard_share_profile_provider"),
+        ]
+
+
+class LanyardBrandQuestion(django_db_models.Model):
+    """A brand's question to a shop about its access request (Ask for information). Tied to the request, so a brand
+    can ask a shop that hasn't shared its Lanyard. One open at a time per request; the shop's reply answers it, and
+    approving or declining the request closes it."""
+
+    request = django_db_models.ForeignKey(
+        IntegrationRequest, on_delete=django_db_models.CASCADE, related_name="lanyard_questions"
+    )
+    message = django_db_models.TextField()
+    asked_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    asked_at = django_db_models.DateTimeField(auto_now_add=True)
+    reply = django_db_models.TextField(null=True, blank=True)
+    answered_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    answered_at = django_db_models.DateTimeField(null=True, blank=True)
+    closed_at = django_db_models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "lanyard_brand_questions"
+        indexes = [django_db_models.Index(fields=["request", "asked_at"], name="lanyard_bq_request_at")]
+
+
 class CompanyFeatureFlags(django_db_models.Model):
     """
     Per-company feature gate, independent of plan tier -- for staged rollouts where a feature
@@ -4052,6 +4102,9 @@ class DirectBrand(django_db_models.Model):
     # whether one multistate certificate (MTC/SST) may cover several states.
     needed_states = django_db_models.JSONField(default=list, blank=True)
     accepts_multistate = django_db_models.BooleanField(default=True)
+    # Lanyard a shop needs before it can ask for access: 0 none, 1 submitted, 2 Verified business. Only new requests
+    # are checked; shops already approved keep their access.
+    lanyard_min_level = django_db_models.PositiveSmallIntegerField(default=0)
     settings_updated_by = django_db_models.ForeignKey(
         auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
     )

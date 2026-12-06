@@ -2,7 +2,17 @@ from marshmallow import Schema, fields, validate
 
 
 class RequestAccessSchema(Schema):
-    """POST /api/direct-brands/<provider_id>/request-access/: empty body."""
+    """POST /api/direct-brands/<provider_id>/request-access/: optional consent to share the Lanyard with the brand,
+    and a note to it (kept with the share). An empty body asks without sharing."""
+
+    share = fields.Boolean(required=False, load_default=False)
+    message = fields.String(required=False, allow_none=True, validate=validate.Length(max=1000))
+
+
+class AskShopSchema(Schema):
+    """POST /api/brand-portal/requests/<id>/ask/: the brand's question to the shop."""
+
+    message = fields.String(required=True, validate=validate.Length(min=1, max=2000))
 
 
 class DealerAccountSchema(Schema):
