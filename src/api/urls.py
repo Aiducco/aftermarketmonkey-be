@@ -65,6 +65,7 @@ from src.api.views.company_settings import (
 )
 from src.api.views.direct_brands import (
     BrandPortalActivityView,
+    BrandPortalAlertsView,
     BrandPortalCertificatePdfView,
     BrandPortalCertificatesView,
     BrandPortalCertificatesZipView,
@@ -824,6 +825,16 @@ urlpatterns = [
         "brand-portal/activity/",
         BrandPortalActivityView.as_view(),
         name="brand_portal_activity",
+    ),
+    path(
+        "brand-portal/alerts/",
+        BrandPortalAlertsView.as_view(),
+        name="brand_portal_alerts",
+    ),
+    path(
+        "brand-portal/alerts/read/",
+        BrandPortalAlertsView.as_view(),
+        name="brand_portal_alerts_read",
     ),
     path(
         "brand-portal/certificates/",

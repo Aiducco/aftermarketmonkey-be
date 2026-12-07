@@ -358,6 +358,15 @@ def _check_payload(check: src_models.LanyardCheck, submitted_at: datetime.dateti
         "checked_at": _iso(check.checked_at) if check.checked_at else None,
         "note": check.note_to_shop,
         "evidence": check.evidence,
+        # A scheduled re-check found something different (lanyard_alerts): the Overview lists it as a to-do. Never for
+        # sanctions, which the shop only sees as in review.
+        "found_on_recheck": bool(
+            check.check_key != CHECK_SANCTIONS
+            and check.status == CHECK_NEEDS_REVIEW
+            and check.changed_at
+            and check.last_rechecked_at
+            and check.changed_at >= check.last_rechecked_at
+        ),
     }
 
 
@@ -924,6 +933,29 @@ def _run_listing_check(
 ) -> src_models.LanyardCheck:
     """Google listing at that address, open (Level 2), per location: open, the location's address and a name like the
     trade or legal name passes; anything else goes to our review with a note, and never blocks the shop."""
+    status, value, evidence, note = _listing_result(profile, location, place)
+    check = _write_check(
+        profile,
+        location.id,
+        CHECK_GOOGLE_LISTING,
+        {
+            "level": 2,
+            "status": status,
+            "provider": "google_places",
+            "value_checked": value,
+            "evidence": evidence,
+            "checked_at": timezone.now(),
+            "note_to_shop": note,
+        },
+    )
+    log_event(profile, None, EVENT_CHECK, check_key=CHECK_GOOGLE_LISTING, location_id=location.id, status=status)
+    return check
+
+
+def _listing_result(
+    profile: src_models.LanyardProfile, location: src_models.CompanyLocation, place: dict
+) -> tuple[str, dict, dict, str | None]:
+    """(status, value checked, evidence, note to the shop) for a Google listing answer."""
     company = profile.company
     parts = place.get("address_parts") or {}
     is_open = place.get("business_status") == "OPERATIONAL"
@@ -940,34 +972,21 @@ def _run_listing_check(
     if not address_ok:
         notes.append("The address on Google is different from this address.")
     status = CHECK_PASSED if (is_open and name_ok and address_ok) else CHECK_NEEDS_REVIEW
-    check = _write_check(
-        profile,
-        location.id,
-        CHECK_GOOGLE_LISTING,
-        {
-            "level": 2,
-            "status": status,
-            "provider": "google_places",
-            "value_checked": {
-                "place_id": place.get("place_id"),
-                "trade_name": company.name,
-                "legal_name": profile.legal_name,
-                "address1": location.address1,
-                "postal_code": location.postal_code,
-            },
-            "evidence": {
-                "name": place.get("name"),
-                "address": place.get("address"),
-                "business_status": place.get("business_status"),
-                "name_matches": name_ok,
-                "address_matches": address_ok if address_known else None,
-            },
-            "checked_at": timezone.now(),
-            "note_to_shop": " ".join(notes) or None,
-        },
-    )
-    log_event(profile, None, EVENT_CHECK, check_key=CHECK_GOOGLE_LISTING, location_id=location.id, status=status)
-    return check
+    value = {
+        "place_id": place.get("place_id"),
+        "trade_name": company.name,
+        "legal_name": profile.legal_name,
+        "address1": location.address1,
+        "postal_code": location.postal_code,
+    }
+    evidence = {
+        "name": place.get("name"),
+        "address": place.get("address"),
+        "business_status": place.get("business_status"),
+        "name_matches": name_ok,
+        "address_matches": address_ok if address_known else None,
+    }
+    return status, value, evidence, " ".join(notes) or None
 
 
 def _location_for(company_id: int, location_id: int) -> src_models.CompanyLocation:
@@ -1183,6 +1202,28 @@ def _run_photos_check(profile: src_models.LanyardProfile, location: src_models.C
     log_event(profile, None, EVENT_CHECK, check_key=CHECK_PHOTOS, location_id=location.id, status=CHECK_NEEDS_REVIEW)
 
 
+def _phone_result(number: str) -> tuple[str, str | None, dict | None, str | None]:
+    """(status, note to the shop, Twilio's answer, provider) for an E.164 number. Pending when Twilio isn't set up or
+    doesn't answer."""
+    provider = "twilio" if twilio_lookup.is_configured() else None
+    result = None
+    if provider:
+        try:
+            result = twilio_lookup.line_type(number)
+        except twilio_lookup.TwilioLookupError:
+            result = None
+    if result is None:
+        return CHECK_PENDING, None, None, provider
+    if not result["valid"]:
+        return CHECK_NEEDS_REVIEW, "We couldn't find this number. Check it in Business.", result, provider
+    if result["line_type"] in twilio_lookup.PASS_TYPES:
+        return CHECK_PASSED, None, result, provider
+    return CHECK_NEEDS_REVIEW, PHONE_NOT_FIXED_NOTE, result, provider
+
+
+PHONE_NOT_FIXED_NOTE = "This looks like an internet or toll-free number; we'll take a look."
+
+
 def _run_phone_check(profile: src_models.LanyardProfile, force: bool = False) -> None:
     """Business phone is a landline or mobile (Level 2). Twilio answers once per number: the answer is kept on the
     check with the number, so an unchanged number is never looked up again (force: a reviewer's rerun). Without Twilio,
@@ -1194,23 +1235,9 @@ def _run_phone_check(profile: src_models.LanyardProfile, force: bool = False) ->
     if number is None:
         status, note, result, provider = CHECK_NOT_PROVIDED, "Add your business phone in Business.", None, None
     else:
-        result = None
         if not force and existing and existing.value_checked == value and existing.evidence:
             return
-        provider = "twilio" if twilio_lookup.is_configured() else None
-        if provider:
-            try:
-                result = twilio_lookup.line_type(number)
-            except twilio_lookup.TwilioLookupError:
-                result = None
-        if result is None:
-            status, note = CHECK_PENDING, None
-        elif not result["valid"]:
-            status, note = CHECK_NEEDS_REVIEW, "We couldn't find this number. Check it in Business."
-        elif result["line_type"] in twilio_lookup.PASS_TYPES:
-            status, note = CHECK_PASSED, None
-        else:
-            status, note = CHECK_NEEDS_REVIEW, "This looks like an internet or toll-free number; we'll take a look."
+        status, note, result, provider = _phone_result(number)
     _write_check(
         profile,
         None,
@@ -2096,7 +2123,28 @@ def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | 
                 transaction.on_commit(
                     lambda: _email_shop_in_background(profile_id, SHOP_EMAIL_TRADE_DROPPED, {"reason": reason})
                 )
+            elif level == 1 and old[1] >= 2:
+                why = _level2_drop_reason(missing)
+                transaction.on_commit(
+                    lambda: _email_shop_in_background(profile_id, SHOP_EMAIL_LEVEL_DROPPED, {"reason": why})
+                )
+            dropped = level < old[1] or (status == Profile.STATUS_NOT_VERIFIED and old[0] != status)
+            if dropped and old[1] >= 1:
+                from src.api.services import lanyard_alerts  # imports this module
+
+                lanyard_alerts.tell_brands(profile, old[1], level, status)
     return old
+
+
+def _level2_drop_reason(missing: list[dict]) -> str:
+    """Why Level 2 no longer holds, in the shop's words: a failed check, or checks still open when the 14 days ran
+    out."""
+    failed = [item for item in missing if item["status"] == CHECK_FAILED]
+    items = failed or missing
+    labels = sorted({CHECK_LABELS.get(item["check_key"], item["check_key"]) for item in items})
+    if failed:
+        return "This check didn't pass: {}.".format("; ".join(labels))
+    return "These checks were still open after {} days: {}.".format(LEVEL_HOLD_DAYS, "; ".join(labels))
 
 
 def trade_drop_reason(trade: src_models.LanyardCheck | None) -> str:
@@ -2163,6 +2211,8 @@ SHOP_EMAIL_NEEDS_INFO = "needs_info"
 SHOP_EMAIL_CHECK_FAILED = "check_failed"
 SHOP_EMAIL_TRADE_VERIFIED = "trade_verified"
 SHOP_EMAIL_TRADE_DROPPED = "trade_dropped"
+SHOP_EMAIL_LEVEL_DROPPED = "level_dropped"
+SHOP_EMAIL_RECHECK = "recheck"
 
 
 # Management commands set this to False: a daemon thread dies with the process before the email goes out.
@@ -2203,6 +2253,19 @@ def _email_shop(profile_id: int, kind: str, context: dict) -> None:
                 ),
                 "It holds while we see at least one order every {} days.".format(lanyard_trade.CURRENT_DAYS),
             ]
+            button = "Open your Lanyard"
+        elif kind == SHOP_EMAIL_LEVEL_DROPPED:
+            subject = "Your Lanyard is back to Level 1"
+            lines = [
+                "{} is no longer a Verified business (Level 2).".format(company.name),
+                context.get("reason", ""),
+                "Open your Lanyard to see what's left; it comes back once the checks pass.",
+            ]
+            button = "Open your Lanyard"
+        elif kind == SHOP_EMAIL_RECHECK:
+            subject = context.get("subject") or "Something changed on your Lanyard"
+            lines = list(context.get("lines") or [])
+            lines.append("You keep your level for {} days while we look.".format(LEVEL_HOLD_DAYS))
             button = "Open your Lanyard"
         elif kind == SHOP_EMAIL_TRADE_DROPPED:
             subject = "Your Lanyard is back to Verified business (Level 2)"

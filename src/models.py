@@ -876,6 +876,8 @@ class LanyardCheck(django_db_models.Model):
     changed_at = django_db_models.DateTimeField(null=True, blank=True)
     note_to_shop = django_db_models.TextField(null=True, blank=True)
     note_internal = django_db_models.TextField(null=True, blank=True)
+    # The last scheduled re-check (lanyard_rechecks), whatever it found. Null until the first one.
+    last_rechecked_at = django_db_models.DateTimeField(null=True, blank=True)
 
     class Meta:
         db_table = "lanyard_checks"
@@ -981,6 +983,33 @@ class LanyardBrandQuestion(django_db_models.Model):
     class Meta:
         db_table = "lanyard_brand_questions"
         indexes = [django_db_models.Index(fields=["request", "asked_at"], name="lanyard_bq_request_at")]
+
+
+class LanyardBrandAlert(django_db_models.Model):
+    """Something a brand should know about a shop that shares its Lanyard with it and is pending or approved there:
+    the shop dropped a level, or is no longer verified. Shown in Brand Portal (Activity, Alerts) and emailed to the
+    brand's users. Brands the shop doesn't share with never get one."""
+
+    KIND_LEVEL_DROPPED = "level_dropped"
+    KIND_NOT_VERIFIED = "not_verified"
+
+    provider = django_db_models.ForeignKey(Providers, on_delete=django_db_models.CASCADE, related_name="lanyard_alerts")
+    profile = django_db_models.ForeignKey(
+        LanyardProfile, on_delete=django_db_models.CASCADE, related_name="brand_alerts"
+    )
+    request = django_db_models.ForeignKey(
+        IntegrationRequest, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="lanyard_alerts"
+    )
+    kind = django_db_models.CharField(max_length=24)
+    level_from = django_db_models.PositiveSmallIntegerField()
+    level_to = django_db_models.PositiveSmallIntegerField()
+    message = django_db_models.TextField()
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    read_at = django_db_models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "lanyard_brand_alerts"
+        indexes = [django_db_models.Index(fields=["provider", "created_at"], name="lanyard_alert_provider_at")]
 
 
 class SupplierEmailDomain(django_db_models.Model):

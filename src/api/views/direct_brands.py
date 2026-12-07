@@ -11,6 +11,7 @@ from common import exceptions as common_exceptions
 from common import utils as common_utils
 from src.api.schemas import direct_brands as direct_brands_schema
 from src.api.services import direct_brands as direct_brands_service
+from src.api.services import lanyard_alerts as lanyard_alerts_service
 
 logger = logging.getLogger(__name__)
 
@@ -238,6 +239,32 @@ class BrandPortalActivityView(views.View):
             return _invalid_payload(e)
         try:
             data = direct_brands_service.activity(request.user, query.get("from_date"), query.get("to_date"))
+        except direct_brands_service.DirectBrandError as e:
+            return _error_response(e)
+        return _json_response({"data": data})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class BrandPortalAlertsView(views.View):
+    """GET /api/brand-portal/alerts/ — Lanyard alerts about shops that share with the caller's brand, and the unread count
+    POST /api/brand-portal/alerts/read/ — Marks them all read"""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            data = lanyard_alerts_service.list_alerts(request.user)
+        except direct_brands_service.DirectBrandError as e:
+            return _error_response(e)
+        return _json_response({"data": data})
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        company_id, user_id, err = _auth_and_company(request)
+        if err:
+            return _auth_error(err)
+        try:
+            data = lanyard_alerts_service.mark_alerts_read(request.user)
         except direct_brands_service.DirectBrandError as e:
             return _error_response(e)
         return _json_response({"data": data})
