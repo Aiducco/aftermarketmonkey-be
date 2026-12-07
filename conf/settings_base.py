@@ -302,6 +302,15 @@ COBALT_BASE_URL = os.environ.get("COBALT_BASE_URL", "https://apigateway.cobaltin
 LANYARD_ANTHROPIC_API_KEY = os.environ.get("LANYARD_ANTHROPIC_API_KEY", "")
 # Only for verification against a local fake; unset uses Anthropic's API.
 LANYARD_ANTHROPIC_BASE_URL = os.environ.get("LANYARD_ANTHROPIC_BASE_URL") or None
+# 6.5c reputation report (claude-sonnet-5-5 with web search): days between runs once a person settled one, and the
+# list prices used to record each run's cost (USD). Check them against the first real runs and the console's bill.
+LANYARD_REPUTATION_DAYS = int(os.environ.get("LANYARD_REPUTATION_DAYS", "90"))
+LANYARD_REPUTATION_PRICES = {
+    "input_per_mtok": 2.0,
+    "cache_read_per_mtok": 0.10,
+    "output_per_mtok": 10.0,
+    "search_per_1000": 10.0,
+}
 # Gmail (read-only) for Lanyard trade history: a web OAuth client in our Google Cloud project, gmail.readonly scope.
 # "" client id: Connect Gmail is offered as "not available yet". The redirect URI is this API's
 # lanyard/email/google/callback/ and must be registered on the client. Base URLs point at a local fake in verification.

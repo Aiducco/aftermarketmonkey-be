@@ -46,7 +46,10 @@ _SOURCES = {
         None: "Confirmed by our team",
     },
     lanyard.CHECK_STREETVIEW: {None: "Google Street View, compared with your storefront photo by our team"},
-    lanyard.CHECK_REPUTATION: {None: "Public reviews and websites, read by our team"},
+    lanyard.CHECK_REPUTATION: {
+        "claude_web_search": "Public reviews and websites, searched by AI and read by our team",
+        None: "Public reviews and websites, read by our team",
+    },
     lanyard.CHECK_CONTROL: {
         "domain_email": "A code we emailed to an address at your website",
         "listed_phone": "A code we sent to the phone number on your Google listing",
