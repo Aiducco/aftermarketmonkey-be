@@ -22,7 +22,9 @@ _DETAILS_FIELDS = ",".join(
         "businessStatus",
         "rating",
         "userRatingCount",
+        "primaryType",
         "primaryTypeDisplayName",
+        "regularOpeningHours",
         "websiteUri",
         "nationalPhoneNumber",
         "googleMapsUri",
@@ -103,6 +105,35 @@ def _address_parts(components: list[dict]) -> dict:
     }
 
 
+_MINUTES_PER_WEEK = 7 * 24 * 60
+
+
+def _minute_of_week(point: dict) -> int:
+    return (point.get("day") or 0) * 24 * 60 + (point.get("hour") or 0) * 60 + (point.get("minute") or 0)
+
+
+def _hours(raw: dict | None) -> dict | None:
+    """The listing's regular hours: Google's lines per weekday, the open periods, and the hours open in a week. A
+    period with no close is open around the clock."""
+    if not raw or not raw.get("periods"):
+        return None
+    periods, minutes = [], 0
+    for period in raw["periods"]:
+        start, end = period.get("open") or {}, period.get("close")
+        if end is None:
+            minutes = _MINUTES_PER_WEEK
+            periods.append({"open": start, "close": None})
+            continue
+        length = _minute_of_week(end) - _minute_of_week(start)
+        minutes += length if length > 0 else length + _MINUTES_PER_WEEK
+        periods.append({"open": start, "close": end})
+    return {
+        "weekday_descriptions": raw.get("weekdayDescriptions") or [],
+        "periods": periods,
+        "hours_per_week": round(min(minutes, _MINUTES_PER_WEEK) / 60, 1),
+    }
+
+
 def details(place_id: str, session_token: str | None = None) -> dict:
     """The listing as we store it on the profile (LanyardProfile.google_place)."""
     params = {"sessionToken": session_token} if session_token else {}
@@ -127,6 +158,8 @@ def details(place_id: str, session_token: str | None = None) -> dict:
         "rating": data.get("rating"),
         "user_rating_count": data.get("userRatingCount"),
         "primary_type": (data.get("primaryTypeDisplayName") or {}).get("text"),
+        "primary_type_code": data.get("primaryType"),
+        "hours": _hours(data.get("regularOpeningHours")),
         "website": data.get("websiteUri"),
         "phone": data.get("nationalPhoneNumber"),
         "maps_url": data.get("googleMapsUri"),

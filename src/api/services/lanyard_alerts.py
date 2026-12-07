@@ -26,7 +26,7 @@ from django.utils import timezone
 
 from src import enums as src_enums
 from src import models as src_models
-from src.api.services import direct_brands, lanyard, lanyard_sharing
+from src.api.services import direct_brands, lanyard, lanyard_facts, lanyard_sharing
 from src.integrations.services import (
     cobalt,
     google_places,
@@ -148,6 +148,9 @@ def _run(check: src_models.LanyardCheck) -> tuple[str, dict | None, str | None, 
             if not value.get("place_id") or check.location is None:
                 return OUTCOME_SKIPPED, None, None, None
             place = lanyard._place_details(value["place_id"], None)
+            lanyard_facts.write_google(
+                profile, check.location, place
+            )  # hours and type stay current, whatever the check
             status, _, evidence, note = lanyard._listing_result(profile, check.location, place)
             if status == lanyard.CHECK_PASSED:
                 return OUTCOME_SAME, evidence, None, "google_places"
@@ -159,6 +162,7 @@ def _run(check: src_models.LanyardCheck) -> tuple[str, dict | None, str | None, 
             if not value.get("phone"):
                 return OUTCOME_SKIPPED, None, None, None
             status, note, result, provider = lanyard._phone_result(value["phone"])
+            lanyard_facts.write_phone_line_type(profile, value["phone"], result)
             if status == lanyard.CHECK_PENDING:
                 return OUTCOME_ERROR, None, None, provider
             return (OUTCOME_SAME if status == lanyard.CHECK_PASSED else OUTCOME_CHANGED), result, note, provider

@@ -514,6 +514,7 @@ def _location_payload(
         "address_type": location.address_type,
         "is_mailbox": location.is_mailbox,
         "address_checked_at": _iso(location.address_checked_at) if location.address_checked_at else None,
+        "facts": _location_facts(profile, location.id),
         "photos": photos,
         "checks": {
             check.check_key: _check_payload(check, submitted_at, profile)
@@ -523,6 +524,15 @@ def _location_payload(
     }
     payload["status"], payload["missing"] = _location_status(payload)
     return payload
+
+
+def _location_facts(profile: src_models.LanyardProfile | None, location_id: int) -> dict:
+    """The location's facts from providers (its Google hours and type); none before there's a profile."""
+    if profile is None:
+        return {}
+    from src.api.services import lanyard_facts  # imports this module
+
+    return lanyard_facts.location_payload(profile, location_id)
 
 
 def _part_status(filled: int, required: int) -> str:
@@ -1201,6 +1211,9 @@ def _run_listing_check(
 ) -> src_models.LanyardCheck:
     """Google listing at that address, open (Level 2), per location: open, the location's address and a name like the
     trade or legal name passes; anything else goes to our review with a note, and never blocks the shop."""
+    from src.api.services import lanyard_facts  # imports this module
+
+    lanyard_facts.write_google(profile, location, place)
     status, value, evidence, note = _listing_result(profile, location, place)
     check = _write_check(
         profile,
@@ -1530,6 +1543,9 @@ def _run_phone_check(profile: src_models.LanyardProfile, force: bool = False) ->
         if not force and existing and existing.value_checked == value and existing.evidence:
             return
         status, note, result, provider = _phone_result(number)
+        from src.api.services import lanyard_facts  # imports this module
+
+        lanyard_facts.write_phone_line_type(profile, number, result)
     _write_check(
         profile,
         None,

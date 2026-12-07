@@ -40,6 +40,12 @@ FULFILLMENT_DROPSHIP = "dropship_only"
 FULFILLMENT_BOTH = "both"
 FULFILLMENT = [FULFILLMENT_STOCKS, FULFILLMENT_DROPSHIP, FULFILLMENT_BOTH]
 
+# Facts read from a provider, not given by the shop (levels review Part 3).
+KEY_HOURS = "hours"  # per location, from its Google listing
+KEY_GOOGLE_TYPE = "google_primary_type"  # per location, from its Google listing
+KEY_PHONE_LINE_TYPE = "phone_line_type"  # the business phone, from Twilio Lookup
+SOURCE_TWILIO = "twilio"
+
 KEYS = [KEY_BUSINESS_TYPE, KEY_SEGMENTS, KEY_SERVICES, KEY_SALES_CHANNELS, KEY_FULFILLMENT]
 # Needed to submit a new profile; an online store also needs a channel and, with a stock answer, fulfillment.
 REQUIRED = [KEY_BUSINESS_TYPE, KEY_SEGMENTS, KEY_SALES_CHANNELS]
@@ -182,6 +188,43 @@ def write(
         verified_by=verified_by,
     )
     return True
+
+
+def write_google(
+    profile: src_models.LanyardProfile, location: src_models.CompanyLocation, place: dict | None
+) -> list[str]:
+    """The listing's hours and Google type as facts of that location. Returns the keys that changed."""
+    if not place:
+        return []
+    changed = []
+    if place.get("hours") and write(profile, KEY_HOURS, place["hours"], src_models.LanyardFact.SOURCE_GOOGLE, location):
+        changed.append(KEY_HOURS)
+    if place.get("primary_type_code"):
+        value = {"code": place["primary_type_code"], "label": place.get("primary_type")}
+        if write(profile, KEY_GOOGLE_TYPE, value, src_models.LanyardFact.SOURCE_GOOGLE, location):
+            changed.append(KEY_GOOGLE_TYPE)
+    return changed
+
+
+def write_phone_line_type(profile: src_models.LanyardProfile, number: str, result: dict | None) -> bool:
+    """Twilio's answer for the business phone (line type and carrier) as a fact."""
+    if not result or not result.get("valid"):
+        return False
+    value = {"phone": number, "line_type": result.get("line_type"), "carrier": result.get("carrier")}
+    return write(profile, KEY_PHONE_LINE_TYPE, value, SOURCE_TWILIO)
+
+
+def location_payload(profile: src_models.LanyardProfile, location_id: int) -> dict:
+    """A location's current facts, {key: {value, source, observed_at}}."""
+    rows = profile.facts.filter(location_id=location_id, is_current=True).order_by("observed_at", "id")
+    return {
+        row.key: {
+            "value": row.value,
+            "source": row.source,
+            "observed_at": row.observed_at.isoformat() if row.observed_at else None,
+        }
+        for row in rows
+    }
 
 
 def set_facts(company_id: int, user: auth_models.User, data: dict) -> dict:
