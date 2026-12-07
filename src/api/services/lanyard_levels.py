@@ -95,10 +95,33 @@ def public_levels() -> dict:
         if item["level"] == LEVEL_FULLY_VERIFIED:
             labels.append(EXTRA_LABELS[KEY_DAYS_AT_LEVEL3])
         levels.append({**item, "checks": labels})
-    return {"levels": levels, "drops": drops()}
+    return {"levels": levels, "drops": drops(), "what_we_check": what_we_check()}
 
 
-def _row(check: src_models.LanyardCheck | None, key: str, where: str | None, submitted_at) -> dict:
+def what_we_check() -> list[dict]:
+    """The "What we check" page (levels review CR-3): each level's checks, where the answer comes from, and how often
+    we look again on our own (a change by the shop always sends a check back)."""
+    from src.api.services import lanyard_alerts, lanyard_sources  # both import lanyard
+
+    out = []
+    for item in LEVELS:
+        checks = [
+            {
+                "key": key,
+                "label": lanyard.CHECK_LABELS.get(key, key),
+                "source": lanyard_sources.public_source(key),
+                # The trade proof is read again every day (refresh_lanyard_levels).
+                "recheck_days": 1 if key == lanyard.CHECK_TRADE else lanyard_alerts.RECHECK_DAYS.get(key),
+            }
+            for key in level_keys(item["level"])
+        ]
+        out.append({"level": item["level"], "name": item["name"], "checks": checks})
+    return out
+
+
+def _row(check: src_models.LanyardCheck | None, key: str, where: str | None, submitted_at, profile=None) -> dict:
+    from src.api.services import lanyard_sources  # imports lanyard
+
     status = check.status if check else None
     return {
         "key": key,
@@ -109,6 +132,10 @@ def _row(check: src_models.LanyardCheck | None, key: str, where: str | None, sub
         "checked_at": lanyard._iso(check.checked_at) if check and check.checked_at else None,
         "note": check.note_to_shop if check else None,
         "changed": bool(check and check.changed_at and submitted_at and check.changed_at >= submitted_at),
+        # Where the answer came from and what it found (levels review CR-3); never the evidence.
+        "source_label": lanyard_sources.source_label(profile, check) if check and profile else None,
+        "result_summary": lanyard_sources.result_summary(check) if check else None,
+        "verified_by_team": lanyard_sources.verified_by_team(check) if check else False,
     }
 
 
@@ -141,14 +168,17 @@ def ladder(profile: src_models.LanyardProfile, checks: list) -> list[dict]:
                     "checked_at": lanyard._iso(profile.submitted_at) if profile.submitted_at else None,
                     "note": None,
                     "changed": False,
+                    "source_label": None,
+                    "result_summary": None,
+                    "verified_by_team": False,
                 }
             )
         for key in level_keys(number):
             if key in location_keys:
                 check = by_key.get((primary.id, key)) if primary else None
-                rows.append(_row(check, key, where, profile.submitted_at))
+                rows.append(_row(check, key, where, profile.submitted_at, profile))
             else:
-                rows.append(_row(by_key.get((None, key)), key, None, profile.submitted_at))
+                rows.append(_row(by_key.get((None, key)), key, None, profile.submitted_at, profile))
         entry = {**item, "state": _state(number, current), "hold_until": None}
         if number == LEVEL_VERIFIED_BUSINESS and profile.level_hold_until:
             entry["hold_until"] = lanyard._iso(profile.level_hold_until)
@@ -158,6 +188,7 @@ def ladder(profile: src_models.LanyardProfile, checks: list) -> list[dict]:
             entry["trade"] = {
                 "proof": proof.get("proof"),
                 "last_order_on": proof.get("last_order_on"),
+                "current_until": proof.get("current_until"),
                 "current_days": lanyard_trade.CURRENT_DAYS,
             }
         if number == LEVEL_FULLY_VERIFIED:
@@ -172,6 +203,9 @@ def ladder(profile: src_models.LanyardProfile, checks: list) -> list[dict]:
                     "checked_at": None,
                     "note": None,
                     "changed": False,
+                    "source_label": None,
+                    "result_summary": None,
+                    "verified_by_team": False,
                     "days": days,
                     "days_needed": lanyard.LEVEL4_DAYS,
                 }

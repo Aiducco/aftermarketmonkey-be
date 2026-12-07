@@ -7,12 +7,14 @@ Orders come from three places and each counts once:
 
 Level 3 needs Level 2 plus any one proof (build plan "The checks for Levels 3 and 4"): a distributor account
 connected 3 months or more, a direct brand's dealer approval, or orders in each of the last 3 months (6 or more). It
-holds while there is an order in the last 60 days. Brands only ever see the kind of proof, never suppliers or spend.
+holds while there is an order in the last 90 days (LANYARD_TRADE_CURRENT_DAYS), or for 90 days after a dealer approval
+(levels review CR-4). Brands only ever see the kind of proof, never suppliers or spend.
 """
 
 import datetime
 from decimal import Decimal
 
+from django.conf import settings
 from django.contrib.auth import models as auth_models
 from django.utils import timezone
 
@@ -23,7 +25,8 @@ from src.integrations.orders import history_registry
 ACCOUNT_DAYS = 90  # "a distributor account, active for 3 months or more"
 ORDER_MONTHS = 3  # "orders in each of the last 3 months"
 ORDER_MIN = 6  # "at least 6 in total"
-CURRENT_DAYS = 60  # "at least one order in the last 60 days"
+CURRENT_DAYS = settings.LANYARD_TRADE_CURRENT_DAYS  # "at least one order in the last 90 days"
+DEALER_CURRENT_DAYS = 90  # a dealer approval keeps trade current this long on its own
 HISTORY_MONTHS = 12
 
 PROOF_DEALER = "dealer"
@@ -231,8 +234,9 @@ def connections(company_id: int) -> dict:
 
 def level3_proof(company_id: int, today: datetime.date | None = None) -> dict:
     """What proves regular trade, if anything, and whether it is current:
-    {proof, label, since, current, last_order_on, months_with_orders, orders_90d, missing}.
-    proof is None when nothing qualifies; current is the 60-day rule (needed to hold Level 3)."""
+    {proof, label, since, current, current_until, last_order_on, months_with_orders, orders_90d, missing}.
+    proof is None when nothing qualifies. current (needed to hold Level 3): an order in the last CURRENT_DAYS, or a
+    dealer approval less than DEALER_CURRENT_DAYS old; current_until is the last day it holds without a new order."""
     today = today or _today()
     recent = orders(company_id, since=today - datetime.timedelta(days=CURRENT_DAYS * 2))
     last_order_on = max((row["on"] for row in recent), default=None)
@@ -272,9 +276,27 @@ def level3_proof(company_id: int, today: datetime.date | None = None) -> dict:
         .order_by("created_at")
         .first()
     )
+    current_until = last_order_on + datetime.timedelta(days=CURRENT_DAYS) if last_order_on else None
     if dealer:
         proof, label = PROOF_DEALER, "Authorized {} dealer".format(dealer.provider.name)
         since = dealer.decided_at
+        # The newest approval counts here: a brand approving the shop is itself recent trade.
+        newest = (
+            src_models.IntegrationRequest.objects.filter(
+                company_id=company_id,
+                provider_id__in=direct_ids,
+                status=src_models.IntegrationRequest.STATUS_APPROVED,
+                decided_at__isnull=False,
+            )
+            .order_by("-decided_at")
+            .values_list("decided_at", flat=True)
+            .first()
+        )
+        if newest:
+            approval_until = newest.date() + datetime.timedelta(days=DEALER_CURRENT_DAYS)
+            if approval_until >= today:
+                current = True
+            current_until = max(current_until, approval_until) if current_until else approval_until
     elif account:
         proof = PROOF_ACCOUNT
         label = "Distributor account since {}".format(account.created_at.strftime("%b %Y"))
@@ -300,6 +322,7 @@ def level3_proof(company_id: int, today: datetime.date | None = None) -> dict:
         "label": label,
         "since": since.isoformat() + "Z" if since else None,
         "current": current,
+        "current_until": _iso_date(current_until),
         "last_order_on": _iso_date(last_order_on),
         "months_with_orders": months_with_orders,
         "orders_90d": orders_90d,
