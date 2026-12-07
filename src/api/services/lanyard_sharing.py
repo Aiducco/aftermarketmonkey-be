@@ -14,7 +14,14 @@ from django.db import transaction
 from django.utils import timezone
 
 from src import models as src_models
-from src.api.services import lanyard, lanyard_certificates, lanyard_trade
+from src.api.services import (
+    lanyard,
+    lanyard_certificates,
+    lanyard_channels,
+    lanyard_facts,
+    lanyard_links,
+    lanyard_trade,
+)
 from src.api.services.lanyard import LanyardError
 
 logger = logging.getLogger(__name__)
@@ -27,6 +34,7 @@ SCOPE_DETAILS = {
         "label": "Business profile",
         "items": [
             "Legal and trade name, shop type, city and state",
+            "What you do, where you sell online and related businesses you've confirmed",
             "Your Lanyard level and what we checked, and when",
             "At Level 3, the kind of trade proof (never your suppliers, orders or spend)",
             "Location photos",
@@ -81,13 +89,16 @@ _CHECK_STATES = {
     lanyard.CHECK_VERIFIED: "verified",
     lanyard.CHECK_PASSED: "checked",
     lanyard.CHECK_FAILED: "not_passed",
+    # A dropship-only store's photos, which our team said don't apply (CR-11): "Dropship only".
+    lanyard.CHECK_NOT_NEEDED: "not_needed",
 }
 
 # Where an unfinished part is fixed (the Lanyard section keys the app links to).
 _PART_SECTIONS = {
     lanyard.PART_BUSINESS: ("business", "Business details"),
+    lanyard.PART_WHAT_YOU_DO: ("what-you-do", "What you do"),
     lanyard.PART_LOCATION: ("location", "Primary location: address and shop type"),
-    lanyard.PART_PHOTOS: ("location", "Primary location: three photos"),
+    lanyard.PART_PHOTOS: ("location", "Primary location: photos"),
     lanyard.PART_CERTIFICATE: ("certificate", "Resale certificate or permit"),
 }
 _CHECK_SECTIONS = {
@@ -152,9 +163,10 @@ def brand_view(profile: src_models.LanyardProfile) -> dict:
         for index, location in enumerate(lanyard.company_locations(profile.company_id))
     ]
     by_key = {(check.location_id, check.check_key): check for check in checks}
-    summary = [_check_entry(by_key.get((None, key)), key, "Business") for key in lanyard.LEVEL2_BUSINESS_CHECKS]
+    lists = lanyard.level_lists(profile)
+    summary = [_check_entry(by_key.get((None, key)), key, "Business") for key in lists[2][0]]
     for location in locations:
-        for key in lanyard.LEVEL2_LOCATION_CHECKS:
+        for key in lists[2][1]:
             check = by_key.get((location["id"], key))
             # Other locations never block Level 2; show their checks only once they exist.
             if location["is_primary"] or check is not None:
@@ -163,14 +175,14 @@ def brand_view(profile: src_models.LanyardProfile) -> dict:
                 summary.append(_check_entry(check, key, where, 2 if location["is_primary"] else 0))
     # Level 4 (6.5): each check's state once it exists, never what's behind it (who the people are, the report, the
     # Street View image, the address the code went to). Risk flags are never shown.
-    for key in lanyard.LEVEL4_BUSINESS_CHECKS:
+    for key in lists[4][0]:
         if key == lanyard.CHECK_PEOPLE_SANCTIONS:
             continue  # brands see the company's sanctions line; the people's stays with us
         check = by_key.get((None, key))
         if check is not None:
             summary.append(_check_entry(check, key, "Business", 4))
     primary = locations[0] if locations else None
-    for key in lanyard.LEVEL4_LOCATION_CHECKS:
+    for key in lists[4][1]:
         check = by_key.get((primary["id"], key)) if primary else None
         if check is not None:
             summary.append(_check_entry(check, key, primary["label"] or primary["city"] or "Location", 4))
@@ -213,6 +225,8 @@ def brand_view(profile: src_models.LanyardProfile) -> dict:
             "website": company.website or None,
         },
         "checks": summary,
+        # CR-11: what the business is, where it sells online (checked channels only) and confirmed related businesses.
+        "what_you_do": _what_you_do(profile),
         "locations": [
             {
                 "id": location["id"],
@@ -228,6 +242,27 @@ def brand_view(profile: src_models.LanyardProfile) -> dict:
             }
             for location in locations
         ],
+    }
+
+
+def _what_you_do(profile: src_models.LanyardProfile) -> dict:
+    """Type, stock, the channels a check has passed (badges) and confirmed related businesses. Never the evidence."""
+    facts = lanyard_facts.payload(profile)
+    return {
+        "business_type": (facts.get(lanyard_facts.KEY_BUSINESS_TYPE) or {}).get("value"),
+        "fulfillment": (facts.get(lanyard_facts.KEY_FULFILLMENT) or {}).get("value"),
+        "segments": (facts.get(lanyard_facts.KEY_SEGMENTS) or {}).get("value") or [],
+        "channels": [
+            {
+                "kind": channel["kind"],
+                "host": channel["host"],
+                "is_primary": channel["is_primary"],
+                "checked_at": channel["checked_at"],
+            }
+            for channel in lanyard_channels.payload(profile)
+            if channel["status"] in lanyard.CHECK_OK
+        ],
+        "related": lanyard_links.confirmed_names(profile),
     }
 
 

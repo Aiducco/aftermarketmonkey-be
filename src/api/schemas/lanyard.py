@@ -86,9 +86,10 @@ class ReplyBrandQuestionSchema(Schema):
 
 
 class SettleCheckSchema(Schema):
-    """A reviewer settles one check: Verified, Failed (note_to_shop required, the shop sees it) or reopen."""
+    """A reviewer settles one check: Verified, Failed (note_to_shop required, the shop sees it), reopen, or not_needed
+    (a dropship store's photos, with a reason the shop sees)."""
 
-    action = fields.String(required=True, validate=validate.OneOf(["verify", "fail", "reopen"]))
+    action = fields.String(required=True, validate=validate.OneOf(["verify", "fail", "reopen", "not_needed"]))
     note_to_shop = fields.String(required=False, allow_none=True, validate=validate.Length(max=2000))
     note_internal = fields.String(required=False, allow_none=True, validate=validate.Length(max=4000))
 
@@ -152,6 +153,70 @@ class PersonSchema(Schema):
     is_officer = fields.Boolean(required=False)
     ownership_percent = fields.Integer(required=False, allow_none=True, strict=True)
     email = fields.String(required=False, allow_none=True, validate=validate.Length(max=254))
+
+
+class SegmentSchema(Schema):
+    segment = fields.String(required=True, validate=validate.Length(max=32))
+    share_pct = fields.Integer(required=True, strict=True)
+
+
+class FactsSchema(Schema):
+    """What you do (CR-2 / CR-11): the keys given are saved; the service checks the values and that shares add to 100."""
+
+    business_type = fields.String(required=False, validate=validate.Length(max=32))
+    segments = fields.List(fields.Nested(SegmentSchema), required=False, validate=validate.Length(max=10))
+    services = fields.List(fields.String(validate=validate.Length(max=32)), required=False)
+    sales_channels = fields.List(fields.String(validate=validate.Length(max=32)), required=False)
+    fulfillment = fields.String(required=False, allow_none=True, validate=validate.Length(max=32))
+
+
+class ChannelSchema(Schema):
+    id = fields.Integer(required=False, allow_none=True, strict=True)
+    kind = fields.String(required=True, validate=validate.Length(max=16))
+    url = fields.String(required=True, validate=validate.Length(max=500))
+    seller_name = fields.String(required=False, allow_none=True, validate=validate.Length(max=200))
+    seller_id = fields.String(required=False, allow_none=True, validate=validate.Length(max=100))
+    is_primary = fields.Boolean(required=False, load_default=False)
+
+
+class ChannelsSchema(Schema):
+    """Where the business sells online: the whole list (CR-11)."""
+
+    channels = fields.List(fields.Nested(ChannelSchema), required=True)
+
+
+class RelatedSchema(Schema):
+    """A related business, declared by legal name and EIN (CR-11)."""
+
+    legal_name = fields.String(required=True, validate=validate.Length(max=200))
+    ein = fields.String(required=True, validate=validate.Length(max=16))
+    relation = fields.String(required=True, validate=validate.Length(max=24))
+
+
+class ControlStartSchema(Schema):
+    """Confirm you run this business: the part before the @ at the business's own domain."""
+
+    method = fields.String(required=True, validate=validate.OneOf(["domain_email"]))
+    local_part = fields.String(required=True, validate=validate.Length(min=1, max=64))
+
+
+class ControlVerifySchema(Schema):
+    code = fields.String(required=True, validate=validate.Length(max=12))
+
+
+class ControlHelpSchema(Schema):
+    """Ask our team to call instead."""
+
+    phone = fields.String(required=False, allow_none=True, validate=validate.Length(max=40))
+    note = fields.String(required=False, allow_none=True, validate=validate.Length(max=500))
+
+
+class DecideChannelSchema(Schema):
+    """A reviewer verifies, fails (note_to_shop required, the shop sees it) or reopens an online channel."""
+
+    action = fields.String(required=True, validate=validate.OneOf(["verify", "fail", "reopen"]))
+    note_to_shop = fields.String(required=False, allow_none=True, validate=validate.Length(max=200))
+    note_internal = fields.String(required=False, allow_none=True, validate=validate.Length(max=4000))
 
 
 class WebsiteCodeSchema(Schema):

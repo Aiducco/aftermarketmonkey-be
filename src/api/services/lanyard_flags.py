@@ -39,7 +39,9 @@ KIND_PHONE = "duplicate_phone"
 KIND_PLACE = "duplicate_place"
 KIND_ADDRESS = "duplicate_address"
 KIND_SANCTIONS = "sanctions_possible"
-KINDS = [KIND_EIN, KIND_DOCUMENT, KIND_PHOTO, KIND_PHONE, KIND_PLACE, KIND_ADDRESS, KIND_SANCTIONS]
+# CR-11: a website the shop gave as its own doesn't show the business's name (lanyard_channels).
+KIND_CHANNEL = "channel_mismatch"
+KINDS = [KIND_EIN, KIND_DOCUMENT, KIND_PHOTO, KIND_PHONE, KIND_PLACE, KIND_ADDRESS, KIND_SANCTIONS, KIND_CHANNEL]
 
 KIND_LABELS = {
     KIND_EIN: "Same EIN as another account",
@@ -49,6 +51,7 @@ KIND_LABELS = {
     KIND_PLACE: "Same Google listing as another account",
     KIND_ADDRESS: "Same address as another account",
     KIND_SANCTIONS: "Possible sanctions match",
+    KIND_CHANNEL: "Website doesn't show the business's name",
 }
 
 ACTION_CLEAR = "clear"
@@ -205,6 +208,17 @@ def _matches(profile: src_models.LanyardProfile) -> list[dict]:
                     "details": {"check_key": check.check_key, "hits": len(hits)},
                 }
             )
+    # Stays open until our team clears it, or a new read finds the name (or the channel goes).
+    for channel in profile.channels.all():
+        if (channel.evidence or {}).get("name_mismatch"):
+            found.append(
+                {
+                    "kind": KIND_CHANNEL,
+                    "related_id": None,
+                    "value": channel.url.lower().rstrip("/"),
+                    "details": {"channel_id": channel.id, "url": channel.url},
+                }
+            )
     return found
 
 
@@ -315,6 +329,7 @@ _RELATED_CHECK = {
     KIND_PLACE: (lanyard.CHECK_GOOGLE_LISTING, True),
     KIND_ADDRESS: (lanyard.CHECK_ADDRESS, True),
     KIND_SANCTIONS: (lanyard.CHECK_SANCTIONS, False),
+    KIND_CHANNEL: (lanyard.CHECK_ONLINE_CHANNEL, False),
 }
 
 

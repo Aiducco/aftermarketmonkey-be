@@ -75,13 +75,20 @@ def drops() -> list[dict]:
     ]
 
 
-def level_keys(level: int) -> list[str]:
-    """The check keys each level adds (location checks are on the main location)."""
+def level_keys(level: int, lists: dict | None = None) -> list[str]:
+    """The check keys each level adds (location checks are on the main location). `lists` is lanyard.level_lists for
+    one business; without it, the fixed lists (plus control while it is on)."""
+    if lists is None:
+        business2 = lanyard.LEVEL2_BUSINESS_CHECKS + ([lanyard.CHECK_CONTROL] if lanyard.control_on() else [])
+        lists = {
+            2: (business2, lanyard.LEVEL2_LOCATION_CHECKS),
+            4: (lanyard.LEVEL4_BUSINESS_CHECKS, lanyard.LEVEL4_LOCATION_CHECKS),
+        }
     return {
         LEVEL_REGISTERED: lanyard.LEVEL1_BUSINESS_CHECKS,
-        LEVEL_VERIFIED_BUSINESS: lanyard.LEVEL2_BUSINESS_CHECKS + lanyard.LEVEL2_LOCATION_CHECKS,
+        LEVEL_VERIFIED_BUSINESS: lists[2][0] + lists[2][1],
         LEVEL_VERIFIED_TRADE: [lanyard.CHECK_TRADE],
-        LEVEL_FULLY_VERIFIED: lanyard.LEVEL4_BUSINESS_CHECKS + lanyard.LEVEL4_LOCATION_CHECKS,
+        LEVEL_FULLY_VERIFIED: lists[4][0] + lists[4][1],
     }[level]
 
 
@@ -128,7 +135,7 @@ def _row(check: src_models.LanyardCheck | None, key: str, where: str | None, sub
         "label": lanyard.CHECK_LABELS.get(key, EXTRA_LABELS.get(key, key)),
         "where": where,
         "status": status,
-        "ok": status in lanyard.CHECK_OK,
+        "ok": lanyard.satisfied(key, status),
         "checked_at": lanyard._iso(check.checked_at) if check and check.checked_at else None,
         "note": check.note_to_shop if check else None,
         "changed": bool(check and check.changed_at and submitted_at and check.changed_at >= submitted_at),
@@ -153,6 +160,7 @@ def ladder(profile: src_models.LanyardProfile, checks: list) -> list[dict]:
     where = (primary.label or primary.city or "Main location") if primary else None
     by_key = {(check.location_id, check.check_key): check for check in checks}
     location_keys = set(lanyard.LEVEL2_LOCATION_CHECKS + lanyard.LEVEL4_LOCATION_CHECKS)
+    lists = lanyard.level_lists(profile, primary)
     out = []
     for item in LEVELS:
         number = item["level"]
@@ -173,7 +181,7 @@ def ladder(profile: src_models.LanyardProfile, checks: list) -> list[dict]:
                     "verified_by_team": False,
                 }
             )
-        for key in level_keys(number):
+        for key in level_keys(number, lists):
             if key in location_keys:
                 check = by_key.get((primary.id, key)) if primary else None
                 rows.append(_row(check, key, where, profile.submitted_at, profile))

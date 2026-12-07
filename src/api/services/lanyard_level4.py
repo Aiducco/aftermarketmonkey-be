@@ -42,31 +42,8 @@ PROVIDER_STREETVIEW = "google_streetview"
 EVENT_WEBSITE_CODE_SENT = "website_code_sent"
 EVENT_WEBSITE_CONFIRMED = "website_confirmed"
 
-# Mail anyone can sign up for proves nothing about owning a website.
-FREE_MAIL_DOMAINS = {
-    "gmail.com",
-    "googlemail.com",
-    "yahoo.com",
-    "ymail.com",
-    "outlook.com",
-    "hotmail.com",
-    "live.com",
-    "msn.com",
-    "aol.com",
-    "icloud.com",
-    "me.com",
-    "mac.com",
-    "proton.me",
-    "protonmail.com",
-    "gmx.com",
-    "mail.com",
-    "zoho.com",
-    "yandex.com",
-    "comcast.net",
-    "att.net",
-    "sbcglobal.net",
-    "verizon.net",
-}
+# Mail anyone can sign up for proves nothing about owning a website (the list is in settings, shared with control).
+FREE_MAIL_DOMAINS = set(getattr(settings, "LANYARD_FREE_MAIL_DOMAINS", []))
 _EMAIL = re.compile(r"^[^@\s]+@([^@\s]+\.[^@\s]+)$")
 
 

@@ -13,6 +13,9 @@ from src import models as src_models
 from src.api.services import (
     lanyard,
     lanyard_certificates,
+    lanyard_channels,
+    lanyard_control,
+    lanyard_facts,
     lanyard_flags,
     lanyard_level4,
 )
@@ -38,6 +41,8 @@ TABS = [TAB_FLAGS, TAB_IN_REVIEW, TAB_NEEDS_INFO, TAB_CHANGED, TAB_LEVEL4, TAB_V
 ACTION_VERIFY = "verify"
 ACTION_FAIL = "fail"
 ACTION_REOPEN = "reopen"
+# Photos of a dropship-only store (CR-11): our team says they don't apply, with a reason the shop and brands see.
+ACTION_NOT_NEEDED = "not_needed"
 
 EVENT_CHECK_SETTLED = "check_settled"
 EVENT_REQUEST_ASKED = "request_asked"
@@ -46,6 +51,8 @@ EVENT_NOT_VERIFIED = "marked_not_verified"
 
 NOT_VERIFIED_AFTER_DAYS = 14
 _OPEN_CHECK = (lanyard.CHECK_PENDING, lanyard.CHECK_NEEDS_REVIEW)
+# The queue counts Level 4 checks by the fixed lists (one query less per row); the case page uses the shop's own.
+_FIXED_LISTS = {4: (lanyard.LEVEL4_BUSINESS_CHECKS, lanyard.LEVEL4_LOCATION_CHECKS)}
 
 
 def _iso(value: datetime.datetime | None) -> str | None:
@@ -122,7 +129,7 @@ def _queue_row(profile: src_models.LanyardProfile) -> dict:
         "failed_checks": sum(1 for check in checks if check.status == lanyard.CHECK_FAILED),
         "changed_checks": sum(1 for check in checks if check.changed_at),
         "level4_open": (
-            sum(1 for check in checks if check.status == lanyard.CHECK_NEEDS_REVIEW and _is_level4(check))
+            sum(1 for check in checks if check.status == lanyard.CHECK_NEEDS_REVIEW and _is_level4(check, _FIXED_LISTS))
             if profile.level >= 3
             else 0
         ),
@@ -149,10 +156,18 @@ def _lookup(check: src_models.LanyardCheck, profile: src_models.LanyardProfile) 
     return None
 
 
-def _is_level4(check: src_models.LanyardCheck) -> bool:
+def _is_level4(check: src_models.LanyardCheck, lists: dict) -> bool:
+    business, location = lists[4]
     if check.location_id is None:
-        return check.check_key in lanyard.LEVEL4_BUSINESS_CHECKS
-    return check.check_key in lanyard.LEVEL4_LOCATION_CHECKS
+        return check.check_key in business
+    return check.check_key in location
+
+
+def _required2(check: src_models.LanyardCheck, primary_id: int | None, lists: dict) -> bool:
+    business, location = lists[2]
+    if check.location_id is None:
+        return check.check_key in business
+    return check.location_id == primary_id and check.check_key in location
 
 
 def _images(check: src_models.LanyardCheck) -> list[dict]:
@@ -176,13 +191,13 @@ def _images(check: src_models.LanyardCheck) -> list[dict]:
 
 
 def _staff_check(
-    check: src_models.LanyardCheck, profile: src_models.LanyardProfile, primary_id: int | None, labels: dict
+    check: src_models.LanyardCheck,
+    profile: src_models.LanyardProfile,
+    primary_id: int | None,
+    labels: dict,
+    lists: dict,
 ) -> dict:
-    required = (check.location_id is None and check.check_key in lanyard.LEVEL2_BUSINESS_CHECKS) or (
-        check.location_id is not None
-        and check.location_id == primary_id
-        and check.check_key in lanyard.LEVEL2_LOCATION_CHECKS
-    )
+    required = _required2(check, primary_id, lists)
     return {
         "id": check.id,
         "check_key": check.check_key,
@@ -200,11 +215,22 @@ def _staff_check(
         "changed_at": _iso(check.changed_at),
         "note_to_shop": check.note_to_shop,
         "note_internal": check.note_internal,
-        "required_for_level4": _is_level4(check) and (check.location_id is None or check.location_id == primary_id),
+        "required_for_level4": _is_level4(check, lists)
+        and (check.location_id is None or check.location_id == primary_id),
+        "can_mark_not_needed": _can_mark_not_needed(check, profile),
         "images": _images(check),
         "lookup": _lookup(check, profile),
         "can_rerun": _can_rerun(check),
     }
+
+
+def _can_mark_not_needed(check: src_models.LanyardCheck, profile: src_models.LanyardProfile) -> bool:
+    """Photos of a store that ships everything from its suppliers (fulfillment: dropship only), while the type-based
+    Level 2 rules are on."""
+    if check.check_key != lanyard.CHECK_PHOTOS or not lanyard.type_levels_on():
+        return False
+    fulfillment = lanyard_facts.current(profile).get(lanyard_facts.KEY_FULFILLMENT) or None
+    return bool(fulfillment and fulfillment.value == lanyard_facts.FULFILLMENT_DROPSHIP)
 
 
 def _can_rerun(check: src_models.LanyardCheck) -> bool:
@@ -227,14 +253,16 @@ def _staff_request(request: src_models.LanyardRequest) -> dict:
     return payload
 
 
-def _can_mark_not_verified(checks: list[src_models.LanyardCheck], primary_id: int | None) -> bool:
+def _can_mark_not_verified(checks: list[src_models.LanyardCheck], primary_id: int | None, lists: dict) -> bool:
     """A Level 2 check Failed at least 14 days ago and still failed."""
     cutoff = timezone.now() - datetime.timedelta(days=NOT_VERIFIED_AFTER_DAYS)
     for check in checks:
-        required = (check.location_id is None and check.check_key in lanyard.LEVEL2_BUSINESS_CHECKS) or (
-            check.location_id == primary_id and check.check_key in lanyard.LEVEL2_LOCATION_CHECKS
-        )
-        if required and check.status == lanyard.CHECK_FAILED and check.checked_at and check.checked_at <= cutoff:
+        if (
+            _required2(check, primary_id, lists)
+            and check.status == lanyard.CHECK_FAILED
+            and check.checked_at
+            and check.checked_at <= cutoff
+        ):
             return True
     return False
 
@@ -250,10 +278,11 @@ def get_case(profile_id: int, staff: auth_models.User) -> dict:
         location.id: location.label or location.address1 or "Location {}".format(location.id) for location in locations
     }
     checks = list(profile.checks.select_related("checked_by").order_by("location_id", "check_key"))
+    lists = lanyard.level_lists(profile, locations[0] if locations else None)
     events = profile.events.select_related("actor").order_by("-at", "-id")[:200]
     payload["review"] = {
         "checks": sorted(
-            (_staff_check(check, profile, primary_id, labels) for check in checks),
+            (_staff_check(check, profile, primary_id, labels, lists) for check in checks),
             key=lambda item: (not item["required_for_level2"], item["location_id"] or 0, item["check_key"]),
         ),
         "requests": [
@@ -273,9 +302,12 @@ def get_case(profile_id: int, staff: auth_models.User) -> dict:
         ],
         "level_hold_until": _iso(profile.level_hold_until),
         "can_mark_not_verified": profile.status != Profile.STATUS_NOT_VERIFIED
-        and _can_mark_not_verified(checks, primary_id),
+        and _can_mark_not_verified(checks, primary_id, lists),
         "registry": lanyard_lookups.registry_search(profile.registration_state),
         "flags": lanyard_flags.staff_flags(profile),
+        # CR-11: every online channel with what the read found (staff only), and how control stands.
+        "channels": lanyard_channels.staff_payload(profile),
+        "control": lanyard_control.staff_payload(profile),
     }
     payload["issued_certificates"] = lanyard_certificates.admin_certificates(profile)
     return payload
@@ -293,6 +325,10 @@ def settle_check(profile_id: int, check_id: int, staff: auth_models.User, data: 
     note_internal = (data.get("note_internal") or "").strip() or None
     if action == ACTION_FAIL and not note_to_shop:
         raise LanyardError("Say why it failed: the shop sees this", lanyard.ERROR_INVALID_FIELD, 400, "note_to_shop")
+    if action == ACTION_NOT_NEEDED and not note_to_shop:
+        raise LanyardError(
+            "Say why it isn't needed: the shop sees this", lanyard.ERROR_INVALID_FIELD, 400, "note_to_shop"
+        )
     with transaction.atomic():
         profile = Profile.objects.select_for_update().get(id=_profile(profile_id).id)
         check = profile.checks.filter(id=check_id).first()
@@ -301,12 +337,27 @@ def settle_check(profile_id: int, check_id: int, staff: auth_models.User, data: 
         if check.check_key == lanyard.CHECK_TRADE:
             # Worked out from connections and orders every day (lanyard.refresh_trade); a person never settles it.
             raise LanyardError("The trade check is automatic", lanyard.ERROR_INVALID_FIELD, 400, "check_id")
+        if action == ACTION_NOT_NEEDED and not _can_mark_not_needed(check, profile):
+            raise LanyardError(
+                "Only a dropship-only store's photos can be marked not needed",
+                lanyard.ERROR_INVALID_FIELD,
+                400,
+                "action",
+            )
+        if check.check_key == lanyard.CHECK_CONTROL and action == ACTION_VERIFY and not note_internal:
+            raise LanyardError("Say how you confirmed they run it", lanyard.ERROR_INVALID_FIELD, 400, "note_internal")
         now = timezone.now()
         old_status = check.status
         if action == ACTION_REOPEN:
             check.status = lanyard.CHECK_NEEDS_REVIEW
             check.checked_by = None
             check.checked_at = None
+            check.note_to_shop = note_to_shop
+        elif action == ACTION_NOT_NEEDED:
+            check.status = lanyard.CHECK_NOT_NEEDED
+            check.checked_by = staff
+            check.checked_at = now
+            check.changed_at = None
             check.note_to_shop = note_to_shop
         else:
             check.status = lanyard.CHECK_VERIFIED if action == ACTION_VERIFY else lanyard.CHECK_FAILED
@@ -317,8 +368,12 @@ def settle_check(profile_id: int, check_id: int, staff: auth_models.User, data: 
         if note_internal is not None:
             check.note_internal = note_internal
         check.save()
-        if action == ACTION_VERIFY:
+        if action in (ACTION_VERIFY, ACTION_NOT_NEEDED):
             profile.requests.filter(check_item=check, closed_at__isnull=True).update(closed_at=now)
+        if check.check_key == lanyard.CHECK_CONTROL and action != ACTION_REOPEN:
+            lanyard_control.on_settled(check, staff, action == ACTION_VERIFY)
+        if check.check_key == lanyard.CHECK_ONLINE_CHANNEL:
+            lanyard_channels.mirror_from_check(check, staff)
         lanyard.log_event(
             profile,
             staff,
@@ -429,7 +484,8 @@ def mark_not_verified(profile_id: int, staff: auth_models.User, data: dict) -> d
         profile = Profile.objects.select_for_update().get(id=_profile(profile_id).id)
         locations = lanyard.company_locations(profile.company_id)
         primary_id = locations[0].id if locations else None
-        if not _can_mark_not_verified(list(profile.checks.all()), primary_id):
+        lists = lanyard.level_lists(profile, locations[0] if locations else None)
+        if not _can_mark_not_verified(list(profile.checks.all()), primary_id, lists):
             raise LanyardError(
                 "Only after a Level 2 check has been failed for 14 days", ERROR_NOT_ALLOWED, 409, "status"
             )

@@ -223,6 +223,26 @@ DIRECT_BRANDS_STAGING_ORDER_EMAIL = os.environ.get("DIRECT_BRANDS_STAGING_ORDER_
 LANYARD_FERNET_KEY = os.environ.get("LANYARD_FERNET_KEY", "")
 # Level 3 holds while there is an order in this many days (levels review CR-4).
 LANYARD_TRADE_CURRENT_DAYS = int(os.environ.get("LANYARD_TRADE_CURRENT_DAYS", "90"))
+# CR-11: Level 2 follows the business type (an online store needs no Google listing but a checked main channel; a
+# dropship store's photos can be marked not needed). Off until Step 5 (new shops); on for staging to review.
+LANYARD_TYPE_LEVELS = os.environ.get("LANYARD_TYPE_LEVELS", "").lower() in ("1", "true", "yes")
+# CR-1 / CR-11: "Confirm you run this business" (control) joins Level 2 for every type. Run lanyard_control_backfill
+# first (existing Level 2 shops keep their level for 30 days while they confirm), then turn it on.
+LANYARD_CONTROL_CHECK = os.environ.get("LANYARD_CONTROL_CHECK", "").lower() in ("1", "true", "yes")
+# Mail anyone can sign up for, and site builders a shop can't get mail at: neither proves it runs a website.
+LANYARD_FREE_MAIL_DOMAINS = [
+    "gmail.com", "googlemail.com", "yahoo.com", "ymail.com", "outlook.com", "hotmail.com", "live.com", "msn.com",
+    "aol.com", "icloud.com", "me.com", "mac.com", "proton.me", "protonmail.com", "gmx.com", "mail.com", "zoho.com",
+    "yandex.com", "comcast.net", "att.net", "sbcglobal.net", "verizon.net",
+]  # fmt: skip
+LANYARD_SITE_BUILDER_DOMAINS = [
+    "wixsite.com", "wix.com", "business.site", "square.site", "squarespace.com", "weebly.com", "godaddysites.com",
+    "myshopify.com", "shopify.com", "wordpress.com", "blogspot.com", "sites.google.com", "google.com", "facebook.com",
+    "instagram.com", "linktr.ee", "carrd.co", "webflow.io", "ebay.com", "amazon.com", "walmart.com", "etsy.com",
+]  # fmt: skip
+# CR-11 website read: domain age from RDAP. Only public addresses are read; the local stack allows private ones.
+LANYARD_RDAP_URL = os.environ.get("LANYARD_RDAP_URL", "https://rdap.org/domain/")
+LANYARD_WEBSITE_ALLOW_PRIVATE = os.environ.get("LANYARD_WEBSITE_ALLOW_PRIVATE", "").lower() in ("1", "true", "yes")
 # Google Places API (New), server-side key: business search, listing details and the listing check.
 GOOGLE_PLACES_API_KEY = os.environ.get("GOOGLE_PLACES_API_KEY", "")
 GOOGLE_PLACES_BASE_URL = os.environ.get("GOOGLE_PLACES_BASE_URL", "https://places.googleapis.com/v1")

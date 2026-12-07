@@ -8,6 +8,9 @@ drops, brand alerts).
 
 --limit caps the provider calls in one run (default 100; Cobalt and Twilio are billed per call). --key re-checks one
 kind only. --dry-run lists what is due and calls nothing. Providers that aren't set up are skipped.
+
+While LANYARD_TYPE_LEVELS is on (CR-11), online channels are re-checked too (not with --key): a website read every 30
+days, a marketplace store back to our team every 90. They share --limit with the checks.
 """
 
 import collections
@@ -16,7 +19,7 @@ import datetime
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
-from src.api.services import lanyard, lanyard_alerts
+from src.api.services import lanyard, lanyard_alerts, lanyard_channels
 
 
 class Command(BaseCommand):
@@ -36,8 +39,13 @@ class Command(BaseCommand):
         for key in sorted(set(keys) - set(ready)):
             self.stdout.write("{}: provider not set up, skipped".format(key))
         due = lanyard_alerts.due_checks(now, ready)
-        self.stdout.write("{} due".format(len(due)))
+        channels = lanyard_channels.due(now) if lanyard.type_levels_on() and not options["key"] else []
+        self.stdout.write("{} due, {} online channels due".format(len(due), len(channels)))
         if options["dry_run"]:
+            for channel in channels[: options["limit"]]:
+                self.stdout.write(
+                    "company {} channel {} ({})".format(channel.profile.company_id, channel.id, channel.kind)
+                )
             for check in due[: options["limit"]]:
                 self.stdout.write(
                     "company {} {}{}".format(
@@ -57,6 +65,12 @@ class Command(BaseCommand):
                 check.refresh_from_db()
                 changed[check.profile_id].append(check)
                 profiles[check.profile_id] = check.profile
+        for channel in channels[: max(0, options["limit"] - len(due))]:
+            try:
+                counts["channel " + lanyard_channels.recheck(channel)] += 1
+            except Exception as e:
+                counts["channel error"] += 1
+                self.stderr.write("channel {}: {}".format(channel.id, e))
         for profile_id, checks in changed.items():
             profile = profiles[profile_id]
             profile.refresh_from_db()
