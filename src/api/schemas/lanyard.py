@@ -194,10 +194,12 @@ class RelatedSchema(Schema):
 
 
 class ControlStartSchema(Schema):
-    """Confirm you run this business: the part before the @ at the business's own domain."""
+    """Confirm you run this business: the part before the @ at the business's own domain (domain_email), or a text or
+    call to the number on the Google listing (listed_phone)."""
 
-    method = fields.String(required=True, validate=validate.OneOf(["domain_email"]))
-    local_part = fields.String(required=True, validate=validate.Length(min=1, max=64))
+    method = fields.String(required=True, validate=validate.OneOf(["domain_email", "listed_phone"]))
+    local_part = fields.String(required=False, allow_none=True, validate=validate.Length(max=64))
+    channel = fields.String(required=False, allow_none=True, validate=validate.OneOf(["sms", "call"]))
 
 
 class ControlVerifySchema(Schema):

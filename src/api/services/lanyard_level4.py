@@ -302,7 +302,8 @@ def ensure_checks(profile: src_models.LanyardProfile) -> None:
     """Writes the Level 4 checks a Level 3 shop doesn't have yet (website, Street View). Safe to run again."""
     if profile.level < 3:
         return
-    sync_website_check(profile)
+    if not lanyard.control_on():  # with control on, control proves the website (CR-7)
+        sync_website_check(profile)
     primary = lanyard.primary_location(profile.company_id)
     if primary is not None and not profile.checks.filter(location=primary, check_key=lanyard.CHECK_STREETVIEW).exists():
         run_streetview(profile, primary)

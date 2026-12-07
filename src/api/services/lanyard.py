@@ -197,7 +197,9 @@ PROVIDER_AUTO = "auto"
 CHECK_WEBSITE_CONTROL = "website_control"
 CHECK_STREETVIEW = "streetview_match"
 CHECK_REPUTATION = "reputation"
-LEVEL4_BUSINESS_CHECKS = [CHECK_PEOPLE_MATCH, CHECK_PEOPLE_SANCTIONS, CHECK_WEBSITE_CONTROL, CHECK_REPUTATION]
+# People sanctions isn't a Level 4 check (levels review CR-7): a possible hit opens a sanctions_possible risk flag, which
+# holds every level (lanyard_flags). Website control leaves too while control is on (fixed_lists).
+LEVEL4_BUSINESS_CHECKS = [CHECK_PEOPLE_MATCH, CHECK_WEBSITE_CONTROL, CHECK_REPUTATION]
 LEVEL4_LOCATION_CHECKS = [CHECK_STREETVIEW]
 LEVEL4_DAYS = 90
 
@@ -2581,6 +2583,18 @@ def control_on() -> bool:
     return bool(getattr(settings, "LANYARD_CONTROL_CHECK", False))
 
 
+def fixed_lists() -> dict[int, tuple[list[str], list[str]]]:
+    """{2: (business checks, main-location checks), 4: (...)} before the business type picks. While control is on
+    (CR-1, CR-7) control joins Level 2 and the phone line leaves it (its line type stays as a fact), and Level 4 drops
+    website control, which control proves."""
+    business2, location2 = list(LEVEL2_BUSINESS_CHECKS), list(LEVEL2_LOCATION_CHECKS)
+    business4, location4 = list(LEVEL4_BUSINESS_CHECKS), list(LEVEL4_LOCATION_CHECKS)
+    if control_on():
+        business2 = [key for key in business2 if key != CHECK_PHONE_LINE] + [CHECK_CONTROL]
+        business4 = [key for key in business4 if key != CHECK_WEBSITE_CONTROL]
+    return {2: (business2, location2), 4: (business4, location4)}
+
+
 def level_lists(
     profile: src_models.LanyardProfile, primary: src_models.CompanyLocation | None = None
 ) -> dict[int, tuple[list[str], list[str]]]:
@@ -2588,10 +2602,9 @@ def level_lists(
     LANYARD_TYPE_LEVELS off it is the fixed lists (plus control while LANYARD_CONTROL_CHECK is on). With it on, the
     business type picks (CR-11): an online store needs its main channel checked instead of a Google listing and has no
     Street View; a business whose main location is mobile or online has no Street View either."""
-    business2, location2 = list(LEVEL2_BUSINESS_CHECKS), list(LEVEL2_LOCATION_CHECKS)
-    business4, location4 = list(LEVEL4_BUSINESS_CHECKS), list(LEVEL4_LOCATION_CHECKS)
-    if control_on():
-        business2.append(CHECK_CONTROL)
+    fixed = fixed_lists()
+    business2, location2 = list(fixed[2][0]), list(fixed[2][1])
+    business4, location4 = list(fixed[4][0]), list(fixed[4][1])
     if type_levels_on():
         from src.api.services import lanyard_facts  # imports this module
 
@@ -2743,6 +2756,10 @@ def _compute_level(profile: src_models.LanyardProfile, actor: auth_models.User |
         return old
     now = timezone.now()
     sync_can_act(profile)
+    if control_on():
+        from src.api.services import lanyard_control  # imports this module
+
+        lanyard_control.sync_holder(profile)
     checks = list(profile.checks.all())
     missing1 = level1_missing(profile, checks, now)
     missing = level2_missing(profile, checks)

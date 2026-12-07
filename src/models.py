@@ -1207,11 +1207,16 @@ class LanyardWebsiteCode(django_db_models.Model):
 
 class LanyardVerificationAttempt(django_db_models.Model):
     """One try at "Confirm you run this business" (CR-1, the control check): a code we emailed to an address at the
-    business's own domain (domain_email), or the shop asking our team to call (reviewer_call). Only the code's hash is
-    kept; the newest sent row is the live one."""
+    business's own domain (domain_email), a code Twilio Verify texted or called to the number on the main location's
+    Google listing (listed_phone: Twilio keeps that code, we keep its verification sid in provider_ref), or the shop
+    asking our team to call (reviewer_call). Only an emailed code's hash is kept; the newest sent row is the live one.
+    """
 
     METHOD_DOMAIN_EMAIL = "domain_email"
+    METHOD_LISTED_PHONE = "listed_phone"
     METHOD_REVIEWER_CALL = "reviewer_call"
+    CHANNEL_SMS = "sms"
+    CHANNEL_CALL = "call"
     STATUS_SENT = "sent"
     STATUS_VERIFIED = "verified"
     STATUS_LOCKED = "locked"
@@ -1227,6 +1232,9 @@ class LanyardVerificationAttempt(django_db_models.Model):
     target_masked = django_db_models.CharField(max_length=254, null=True, blank=True)
     domain = django_db_models.CharField(max_length=253, null=True, blank=True)
     code_hash = django_db_models.CharField(max_length=64, null=True, blank=True)
+    channel = django_db_models.CharField(max_length=8, null=True, blank=True)
+    place_id = django_db_models.CharField(max_length=255, null=True, blank=True)
+    provider_ref = django_db_models.CharField(max_length=64, null=True, blank=True)
     attempts = django_db_models.PositiveSmallIntegerField(default=0)
     expires_at = django_db_models.DateTimeField(null=True, blank=True)
     verified_at = django_db_models.DateTimeField(null=True, blank=True)

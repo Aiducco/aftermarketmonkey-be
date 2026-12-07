@@ -258,6 +258,10 @@ SMARTY_BASE_URL = os.environ.get("SMARTY_BASE_URL", "https://us-street.api.smart
 TWILIO_ACCOUNT_SID = os.environ.get("TWILIO_ACCOUNT_SID", "")
 TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN", "")
 TWILIO_LOOKUP_BASE_URL = os.environ.get("TWILIO_LOOKUP_BASE_URL", "https://lookups.twilio.com")
+# Twilio Verify, for Lanyard's "Confirm you run this business" by the number on the Google listing. Unset: that method
+# shows as unavailable and the shop uses its website or asks us to call.
+TWILIO_VERIFY_SERVICE_SID = os.environ.get("TWILIO_VERIFY_SERVICE_SID", "")
+TWILIO_VERIFY_BASE_URL = os.environ.get("TWILIO_VERIFY_BASE_URL", "https://verify.twilio.com")
 # Private storage for certificates and photos. A bucket (any S3-compatible service) in staging and production; a
 # local folder for development, served through signed links on LANYARD_FILE_BASE_URL (this API's origin).
 LANYARD_S3_BUCKET = os.environ.get("LANYARD_S3_BUCKET", "")

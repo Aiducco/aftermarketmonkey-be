@@ -49,6 +49,7 @@ _SOURCES = {
     lanyard.CHECK_REPUTATION: {None: "Public reviews and websites, read by our team"},
     lanyard.CHECK_CONTROL: {
         "domain_email": "A code we emailed to an address at your website",
+        "listed_phone": "A code we sent to the phone number on your Google listing",
         "reviewer_call": "A call with our team",
         None: "You, by a code at your website or a call with our team",
     },
@@ -132,6 +133,11 @@ def _ok_result(check: src_models.LanyardCheck, evidence: dict) -> str | None:
     if key == lanyard.CHECK_CONTROL:
         if evidence.get("method") == "domain_email":
             return "You entered the code we sent to {}".format(evidence.get("sent_to") or "your website's address")
+        if evidence.get("method") == "listed_phone":
+            return "You entered the code we {} {}".format(
+                "texted to" if evidence.get("channel") == "sms" else "read out on a call to",
+                evidence.get("sent_to") or "your listing's number",
+            )
         return "Confirmed with our team"
     if key == lanyard.CHECK_ONLINE_CHANNEL:
         found = evidence.get("found") or {}
@@ -220,7 +226,7 @@ def details(check: src_models.LanyardCheck) -> dict | None:
     if key == lanyard.CHECK_WEBSITE_CONTROL and evidence.get("email"):
         return {"email": evidence["email"]}
     if key == lanyard.CHECK_CONTROL and evidence.get("sent_to"):
-        return {"email": evidence["sent_to"]}
+        return {"phone" if evidence.get("method") == "listed_phone" else "email": evidence["sent_to"]}
     return None
 
 
