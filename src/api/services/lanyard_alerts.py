@@ -26,7 +26,14 @@ from django.utils import timezone
 
 from src import enums as src_enums
 from src import models as src_models
-from src.api.services import direct_brands, lanyard, lanyard_facts, lanyard_sharing
+from src.api.services import (
+    direct_brands,
+    lanyard,
+    lanyard_facts,
+    lanyard_registry,
+    lanyard_sharing,
+    lanyard_sources,
+)
 from src.integrations.services import (
     cobalt,
     google_places,
@@ -36,13 +43,7 @@ from src.integrations.services import (
 
 logger = logging.getLogger(__name__)
 
-RECHECK_DAYS = {
-    lanyard.CHECK_SANCTIONS: 30,
-    lanyard.CHECK_BUSINESS_REGISTRATION: 90,
-    lanyard.CHECK_GOOGLE_LISTING: 30,
-    lanyard.CHECK_PHONE_LINE: 180,
-    lanyard.CHECK_PEOPLE_SANCTIONS: 30,
-}
+RECHECK_DAYS = dict(settings.LANYARD_RECHECK_DAYS)  # by check key; certificates run daily on their own
 REGISTRATION_WAIT_SECONDS = 60  # a slow state search finishes on the next run, with its retry id
 
 OUTCOME_SAME = "same"
@@ -101,6 +102,8 @@ def _fingerprint(check_key: str, evidence: dict | None) -> str:
             (record.get("status") or "").lower(),
             evidence.get("name_matches"),
             evidence.get("state_matches"),
+            record.get("sos_id"),
+            lanyard_registry.officer_keys(record.get("officers")),
         ]
     elif check_key == lanyard.CHECK_GOOGLE_LISTING:
         facts = [evidence.get("business_status"), evidence.get("name_matches"), evidence.get("address_matches")]
@@ -111,8 +114,15 @@ def _fingerprint(check_key: str, evidence: dict | None) -> str:
 
 def _registration_note(evidence: dict) -> str:
     record = evidence.get("record") or {}
+    changes = evidence.get("registry_changes") or []
     if not evidence.get("found"):
         found = "The state registry no longer shows your business under its legal name."
+    elif changes and (record.get("status") or "").lower() == "active":
+        found = "The state registry now lists {} for your business.".format(
+            " and ".join(
+                {"entity_number": "a different entity number", "officers": "different officers"}[c] for c in changes
+            )
+        )
     elif record.get("status") and (record.get("status") or "").lower() != "active":
         found = "The state registry now shows your business as {}.".format(record.get("status"))
     else:
@@ -141,7 +151,11 @@ def _run(check: src_models.LanyardCheck) -> tuple[str, dict | None, str | None, 
             status, evidence = lanyard._cobalt_registration(profile, probe, REGISTRATION_WAIT_SECONDS)
             if status == lanyard.CHECK_PENDING:
                 return (OUTCOME_WAITING if evidence.get("retry_id") else OUTCOME_ERROR), evidence, None, "cobalt"
-            if status == lanyard.CHECK_PASSED:
+            # CR-9: keep what the registry said; a new entity number or other officers go to a person.
+            _, moved = lanyard_registry.record(profile, evidence, lanyard_sources.source_label(profile, check))
+            if moved:
+                evidence = {**evidence, "registry_changes": moved}
+            if status == lanyard.CHECK_PASSED and not moved:
                 return OUTCOME_SAME, evidence, None, "cobalt"
             return OUTCOME_CHANGED, evidence, _registration_note(evidence), "cobalt"
         if key == lanyard.CHECK_GOOGLE_LISTING:

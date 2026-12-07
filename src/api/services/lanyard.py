@@ -23,7 +23,7 @@ from django.utils import timezone
 
 from src import enums as src_enums
 from src import models as src_models
-from src.api.services import lanyard_trade
+from src.api.services import lanyard_registry, lanyard_trade
 from src.domain import lanyard_certificates as certificate_rules
 from src.domain import lanyard_lookups
 from src.integrations.services import (
@@ -230,6 +230,7 @@ NOT_VERIFIED_DAYS = 14
 
 EVENT_REQUEST_ANSWERED = "request_answered"
 EVENT_LEVEL = "level_changed"
+EVENT_MAIN_LOCATION = "main_location_changed"
 
 
 class LanyardError(Exception):
@@ -847,6 +848,8 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
         # A risk flag is open (lanyard_flags): the shop only sees that we're checking something, never what.
         "under_check": profile.risk_flags.filter(status=src_models.LanyardRiskFlag.STATUS_OPEN).exists(),
         "level_changed_at": _iso(profile.level_changed_at) if profile.level_changed_at else None,
+        # CR-9: business age from the state registry's formation date (None until a registry answer gave one).
+        "business_age": lanyard_registry.business_age(profile),
     }
 
 
@@ -1603,6 +1606,34 @@ def _run_location_checks(profile: src_models.LanyardProfile, location: src_model
     lanyard_level4.on_location_change(profile, location)
 
 
+def on_main_location_changed(company_id: int, user: auth_models.User | None, old_location_id: int | None) -> None:
+    """CR-8: after another location becomes the main one (Shop Locations, or the main one was removed). On a
+    submitted Lanyard the checks that count toward the level now come from the new main location, so each of them it
+    already has is marked changed (staff look again; the level holds 14 days while one is open) and any it lacks runs.
+    """
+    profile = src_models.LanyardProfile.objects.filter(company_id=company_id).first()
+    if profile is None or profile.submitted_at is None or profile.status == src_models.LanyardProfile.STATUS_DRAFT:
+        return
+    primary = primary_location(company_id)
+    if primary is None or primary.id == old_location_id:
+        return
+    since = timezone.now()
+    lists = level_lists(profile, primary)
+    keys = sorted(set(lists[2][1]) | set(lists[4][1]))
+    with transaction.atomic():
+        profile.checks.filter(location=primary, check_key__in=keys).update(changed_at=since)
+        if not profile.checks.filter(location=primary, check_key=CHECK_ADDRESS).exists():
+            _run_location_checks(profile, primary)
+        if not profile.checks.filter(location=primary, check_key=CHECK_PHOTOS).exists():
+            _run_photos_check(profile, primary)
+        log_event(profile, user, EVENT_MAIN_LOCATION, location_id=primary.id, previous_location_id=old_location_id)
+    _refresh_flags(profile)
+    if user is not None:
+        _report_changes(profile, since, user)
+    else:
+        compute_level(profile, None)
+
+
 def update_location(company_id: int, user: auth_models.User, location_id: int, data: dict) -> dict:
     """Saves one location (shared with Shop Locations): its address, name and shop type. A new address runs the
     address check and, with a linked listing, the listing check again."""
@@ -2213,6 +2244,10 @@ def _write_cobalt_result(
             fields.append("changed_at")
         current.save(update_fields=fields)
         log_event(profile, actor, EVENT_CHECK, check_key=check.check_key, status=status, provider=PROVIDER_COBALT)
+        if check.check_key == CHECK_BUSINESS_REGISTRATION and check.location_id is None:
+            from src.api.services import lanyard_sources  # imports this module
+
+            lanyard_registry.record(profile, evidence, lanyard_sources.source_label(profile, current))
     if check.check_key in (CHECK_SANCTIONS, CHECK_PEOPLE_SANCTIONS):
         _refresh_flags(profile)
 
