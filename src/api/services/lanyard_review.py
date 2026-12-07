@@ -51,8 +51,6 @@ EVENT_NOT_VERIFIED = "marked_not_verified"
 
 NOT_VERIFIED_AFTER_DAYS = 14
 _OPEN_CHECK = (lanyard.CHECK_PENDING, lanyard.CHECK_NEEDS_REVIEW)
-# The queue counts Level 4 checks by the fixed lists (one query less per row); the case page uses the shop's own.
-_FIXED_LISTS = {4: (lanyard.LEVEL4_BUSINESS_CHECKS, lanyard.LEVEL4_LOCATION_CHECKS)}
 
 
 def _iso(value: datetime.datetime | None) -> str | None:
@@ -114,6 +112,7 @@ def _queue_row(profile: src_models.LanyardProfile) -> dict:
     moments += [
         flag.opened_at for flag in profile.risk_flags.all() if flag.status == src_models.LanyardRiskFlag.STATUS_OPEN
     ]
+    fixed = lanyard.fixed_lists()  # the queue counts Level 4 by the fixed lists; the case page uses the shop's own
     return {
         "id": profile.id,
         "company_id": profile.company_id,
@@ -129,7 +128,7 @@ def _queue_row(profile: src_models.LanyardProfile) -> dict:
         "failed_checks": sum(1 for check in checks if check.status == lanyard.CHECK_FAILED),
         "changed_checks": sum(1 for check in checks if check.changed_at),
         "level4_open": (
-            sum(1 for check in checks if check.status == lanyard.CHECK_NEEDS_REVIEW and _is_level4(check, _FIXED_LISTS))
+            sum(1 for check in checks if check.status == lanyard.CHECK_NEEDS_REVIEW and _is_level4(check, fixed))
             if profile.level >= 3
             else 0
         ),

@@ -77,13 +77,9 @@ def drops() -> list[dict]:
 
 def level_keys(level: int, lists: dict | None = None) -> list[str]:
     """The check keys each level adds (location checks are on the main location). `lists` is lanyard.level_lists for
-    one business; without it, the fixed lists (plus control while it is on)."""
+    one business; without it, lanyard.fixed_lists()."""
     if lists is None:
-        business2 = lanyard.LEVEL2_BUSINESS_CHECKS + ([lanyard.CHECK_CONTROL] if lanyard.control_on() else [])
-        lists = {
-            2: (business2, lanyard.LEVEL2_LOCATION_CHECKS),
-            4: (lanyard.LEVEL4_BUSINESS_CHECKS, lanyard.LEVEL4_LOCATION_CHECKS),
-        }
+        lists = lanyard.fixed_lists()
     return {
         LEVEL_REGISTERED: lanyard.LEVEL1_BUSINESS_CHECKS,
         LEVEL_VERIFIED_BUSINESS: lists[2][0] + lists[2][1],

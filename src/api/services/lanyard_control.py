@@ -10,8 +10,13 @@ LANYARD_CONTROL_CHECK is on.
 - reviewer_call: the shop asks us to call ("Can't use these? We'll call you"). Control goes to our team, who settle it
   on the case page with a note saying how they confirmed it.
 
-Control is asked again (Changed, with the usual hold) when the domain it was proved on changes. listed_phone (Twilio
-Verify to the Google listing's number) comes in Part 4.
+- listed_phone: Twilio Verify texts or calls a code to the number on the main location's Google listing. The number
+  always comes from our own Places call on that listing, never from the browser; a text only goes to a mobile line.
+  The same limits as the email code.
+
+Control is asked again (Changed, with the usual hold) when the domain an emailed code was proved on changes, when the
+main location's listing changes after a proof by its phone, and when the person who proved it is no longer an Owner or
+Admin (sync_holder, run with every level update).
 """
 
 import datetime
@@ -27,13 +32,15 @@ from django.utils import timezone
 
 from src import models as src_models
 from src.api.services import lanyard
-from src.integrations.services import notifications
+from src.integrations.services import notifications, twilio_lookup, twilio_verify
 
 LanyardError = lanyard.LanyardError
 Attempt = src_models.LanyardVerificationAttempt
 
 METHOD_DOMAIN_EMAIL = Attempt.METHOD_DOMAIN_EMAIL
+METHOD_LISTED_PHONE = Attempt.METHOD_LISTED_PHONE
 METHOD_REVIEWER_CALL = Attempt.METHOD_REVIEWER_CALL
+CODE_METHODS = (METHOD_DOMAIN_EMAIL, METHOD_LISTED_PHONE)
 CODE_TTL_MINUTES = 10
 MAX_ATTEMPTS = 5
 SENDS_PER_HOUR = 3
@@ -88,6 +95,21 @@ def mask(email: str) -> str:
     return "{}•••@{}".format(local[:1], domain)
 
 
+def mask_phone(number: str | None) -> str | None:
+    """ "+16025550148" -> "(•••) •••-0148"."""
+    return "(•••) •••-{}".format(number[-4:]) if number else None
+
+
+def control_listing(profile: src_models.LanyardProfile) -> tuple[src_models.CompanyLocation | None, str | None]:
+    """The main location, and why its Google listing's phone can't be used (None when it can)."""
+    primary = lanyard.primary_location(profile.company_id)
+    if primary is None or not primary.google_place_id:
+        return primary, "Your main location has no Google listing"
+    if not twilio_lookup.e164((primary.google_place or {}).get("phone")):
+        return primary, "Your Google listing has no phone number"
+    return primary, None
+
+
 def _hash(profile_id: int, code: str) -> str:
     message = "control:{}:{}".format(profile_id, code).encode()
     return hmac.new(settings.SECRET_KEY.encode(), message, hashlib.sha256).hexdigest()
@@ -98,8 +120,9 @@ def _check(profile: src_models.LanyardProfile) -> src_models.LanyardCheck | None
 
 
 def _live(profile: src_models.LanyardProfile, now: datetime.datetime) -> Attempt | None:
+    """The code the shop can enter now: the newest sent one, emailed or texted, while it hasn't expired."""
     attempt = (
-        profile.verification_attempts.filter(method=METHOD_DOMAIN_EMAIL, status=Attempt.STATUS_SENT)
+        profile.verification_attempts.filter(method__in=CODE_METHODS, status=Attempt.STATUS_SENT)
         .order_by("-created_at", "-id")
         .first()
     )
@@ -114,20 +137,28 @@ def _open_call(profile: src_models.LanyardProfile) -> Attempt | None:
     )
 
 
+def _resend_at(profile: src_models.LanyardProfile, method: str, now: datetime.datetime) -> str | None:
+    """When another code can go by this method, while this hour's are used up."""
+    last_hour = profile.verification_attempts.filter(
+        method=method, created_at__gte=now - datetime.timedelta(hours=1)
+    ).order_by("created_at")
+    if last_hour.count() < SENDS_PER_HOUR:
+        return None
+    return lanyard._iso(last_hour.first().created_at + datetime.timedelta(hours=1))
+
+
 def payload(profile: src_models.LanyardProfile) -> dict:
-    """The "Confirm you run this business" card: the check, the domain and why it can't be used, the live code (masked
-    address, expiry, when another can go), and whether a call is asked for."""
+    """The "Confirm you run this business" card: the check, the domain and why it can't be used, the listing's phone
+    (masked) and why it can't be used, the live code (masked target, expiry, tries left, when another can go), and
+    whether a call is asked for."""
     now = timezone.now()
     check = _check(profile)
     domain, domain_source = control_domain(profile)
     live = _live(profile, now)
     call = _open_call(profile)
-    last_hour = profile.verification_attempts.filter(
-        method=METHOD_DOMAIN_EMAIL, created_at__gte=now - datetime.timedelta(hours=1)
-    ).order_by("created_at")
-    resend_at = None
-    if last_hour.count() >= SENDS_PER_HOUR:
-        resend_at = lanyard._iso(last_hour.first().created_at + datetime.timedelta(hours=1))
+    resend_at = _resend_at(profile, METHOD_DOMAIN_EMAIL, now)
+    primary, phone_refusal = control_listing(profile)
+    phone_number = None if phone_refusal else twilio_lookup.e164((primary.google_place or {}).get("phone"))
     passed = check is not None and check.status in lanyard.CHECK_OK
     return {
         "enabled": lanyard.control_on(),
@@ -137,8 +168,16 @@ def payload(profile: src_models.LanyardProfile) -> dict:
         "domain": domain,
         "domain_source": domain_source,
         "domain_refusal": domain_refusal(domain),
+        "phone": {
+            "available": twilio_verify.is_configured(),
+            "masked": mask_phone(phone_number),
+            "refusal": phone_refusal,
+            "resend_at": _resend_at(profile, METHOD_LISTED_PHONE, now),
+        },
         "code": (
             {
+                "method": live.method,
+                "channel": live.channel,
                 "sent_to": live.target_masked,
                 "expires_at": lanyard._iso(live.expires_at),
                 "tries_left": max(0, MAX_ATTEMPTS - live.attempts),
@@ -217,8 +256,11 @@ def sync_domain(profile: src_models.LanyardProfile) -> None:
 
 @transaction.atomic
 def start(company_id: int, user: auth_models.User, data: dict) -> dict:
-    """POST lanyard/control/start/: {method: "domain_email", local_part}. Emails a code to local_part@domain."""
+    """POST lanyard/control/start/: {method: "domain_email", local_part} emails a code to local_part@domain;
+    {method: "listed_phone", channel: "sms" | "call"} has Twilio send one to the Google listing's number."""
     lanyard.require_editor(user, company_id)
+    if data.get("method") == METHOD_LISTED_PHONE:
+        return _start_phone(company_id, user, data)
     if data.get("method") != METHOD_DOMAIN_EMAIL:
         raise LanyardError("Pick how to confirm", lanyard.ERROR_INVALID_FIELD, 400, field="method")
     profile = lanyard.get_or_create_profile(company_id, user)
@@ -231,17 +273,7 @@ def start(company_id: int, user: auth_models.User, data: dict) -> dict:
     if not _LOCAL_PART.match(local):
         raise LanyardError("Enter the part before the @", lanyard.ERROR_INVALID_FIELD, 400, field="local_part")
     now = timezone.now()
-    sent = profile.verification_attempts.filter(method=METHOD_DOMAIN_EMAIL)
-    if sent.filter(created_at__gte=now - datetime.timedelta(hours=1)).count() >= SENDS_PER_HOUR:
-        raise LanyardError(
-            "You've had 3 codes this hour; try again later", lanyard.ERROR_INVALID_FIELD, 429, "local_part"
-        )
-    if sent.filter(created_at__gte=now - datetime.timedelta(days=1)).count() >= SENDS_PER_DAY:
-        raise LanyardError(
-            "That's a lot of codes today; try again tomorrow", lanyard.ERROR_INVALID_FIELD, 429, "local_part"
-        )
-    # A new code replaces the one before it.
-    sent.filter(status=Attempt.STATUS_SENT).update(status=Attempt.STATUS_LOCKED)
+    _check_limits(profile, METHOD_DOMAIN_EMAIL, now, "local_part")
     email = "{}@{}".format(local, domain)
     code = "{:06d}".format(secrets.randbelow(1_000_000))
     profile.verification_attempts.create(
@@ -270,8 +302,73 @@ def start(company_id: int, user: auth_models.User, data: dict) -> dict:
     return lanyard.profile_payload(profile, user)
 
 
+def _check_limits(profile: src_models.LanyardProfile, method: str, now: datetime.datetime, field: str) -> None:
+    """3 codes an hour and 10 a day by each method; then a new code replaces any live one (email or phone)."""
+    sent = profile.verification_attempts.filter(method=method)
+    if sent.filter(created_at__gte=now - datetime.timedelta(hours=1)).count() >= SENDS_PER_HOUR:
+        raise LanyardError("You've had 3 codes this hour; try again later", lanyard.ERROR_INVALID_FIELD, 429, field)
+    if sent.filter(created_at__gte=now - datetime.timedelta(days=1)).count() >= SENDS_PER_DAY:
+        raise LanyardError("That's a lot of codes today; try again tomorrow", lanyard.ERROR_INVALID_FIELD, 429, field)
+    profile.verification_attempts.filter(method__in=CODE_METHODS, status=Attempt.STATUS_SENT).update(
+        status=Attempt.STATUS_LOCKED
+    )
+
+
+def _start_phone(company_id: int, user: auth_models.User, data: dict) -> dict:
+    if not twilio_verify.is_configured():
+        raise LanyardError(
+            "Codes by phone aren't available yet; use your website or ask us to call",
+            lanyard.ERROR_NOT_CONFIGURED,
+            503,
+            "channel",
+        )
+    channel = data.get("channel")
+    if channel not in twilio_verify.CHANNELS:
+        raise LanyardError("Pick text or call", lanyard.ERROR_INVALID_FIELD, 400, field="channel")
+    profile = lanyard.get_or_create_profile(company_id, user)
+    list(src_models.LanyardProfile.objects.select_for_update().filter(id=profile.id).values_list("id", flat=True))
+    primary, refusal = control_listing(profile)
+    if refusal:
+        raise LanyardError(refusal, lanyard.ERROR_INVALID_FIELD, 400, field="channel")
+    # Our own call on the listing: the number is Google's, never one the browser sent.
+    place = lanyard._place_details(primary.google_place_id, None)
+    number = twilio_lookup.e164(place.get("phone"))
+    if not number:
+        raise LanyardError("Your Google listing has no phone number", lanyard.ERROR_INVALID_FIELD, 400, "channel")
+    if channel == Attempt.CHANNEL_SMS and twilio_lookup.is_configured():
+        try:
+            kind = twilio_lookup.line_type(number)["line_type"]
+        except twilio_lookup.TwilioLookupError:
+            kind = None
+        if kind and kind != "mobile":
+            raise LanyardError(
+                "That number can't get texts. Choose Call me instead.", lanyard.ERROR_INVALID_FIELD, 400, "channel"
+            )
+    now = timezone.now()
+    _check_limits(profile, METHOD_LISTED_PHONE, now, "channel")
+    try:
+        sid = twilio_verify.start(number, channel)
+    except twilio_verify.TwilioVerifyError:
+        raise LanyardError("We couldn't send the code; try again in a minute", lanyard.ERROR_PROVIDER, 502, "channel")
+    profile.verification_attempts.create(
+        method=METHOD_LISTED_PHONE,
+        status=Attempt.STATUS_SENT,
+        target=number,
+        target_masked=mask_phone(number),
+        place_id=primary.google_place_id,
+        channel=channel,
+        provider_ref=sid or None,
+        expires_at=now + datetime.timedelta(minutes=CODE_TTL_MINUTES),
+        created_by=user,
+    )
+    lanyard.log_event(profile, user, EVENT_CODE_SENT, sent_to=mask_phone(number), method=METHOD_LISTED_PHONE,
+                      channel=channel)  # fmt: skip
+    return lanyard.profile_payload(profile, user)
+
+
 def verify(company_id: int, user: auth_models.User, data: dict) -> dict:
-    """POST lanyard/control/verify/: {code}. A wrong code uses up a try even though the request fails."""
+    """POST lanyard/control/verify/: {code}, for the live code whichever way it went. A wrong code uses up a try even
+    though the request fails (so no transaction around the whole call)."""
     lanyard.require_editor(user, company_id)
     profile = lanyard.get_or_create_profile(company_id, user)
     code = re.sub(r"\D", "", str(data.get("code") or ""))
@@ -279,18 +376,33 @@ def verify(company_id: int, user: auth_models.User, data: dict) -> dict:
     with transaction.atomic():
         live = (
             profile.verification_attempts.select_for_update()
-            .filter(method=METHOD_DOMAIN_EMAIL, status=Attempt.STATUS_SENT)
+            .filter(method__in=CODE_METHODS, status=Attempt.STATUS_SENT)
             .order_by("-created_at", "-id")
             .first()
         )
         if live is None or live.expires_at is None or live.expires_at <= now:
-            newest = profile.verification_attempts.filter(method=METHOD_DOMAIN_EMAIL).order_by("-created_at").first()
+            newest = profile.verification_attempts.filter(method__in=CODE_METHODS).order_by("-created_at").first()
             if newest is not None and newest.status == Attempt.STATUS_LOCKED and newest.attempts >= MAX_ATTEMPTS:
                 raise LanyardError("Too many tries; send a new code", lanyard.ERROR_INVALID_FIELD, 400, "code")
             raise LanyardError("That code has expired; send a new one", lanyard.ERROR_INVALID_FIELD, 400, "code")
-        if live.domain != control_domain(profile)[0]:
+        by_phone = live.method == METHOD_LISTED_PHONE
+        if by_phone:
+            primary = lanyard.primary_location(profile.company_id)
+            if live.place_id != (primary.google_place_id if primary else None):
+                raise LanyardError(
+                    "Your Google listing changed; send a new code", lanyard.ERROR_INVALID_FIELD, 400, "code"
+                )
+        elif live.domain != control_domain(profile)[0]:
             raise LanyardError("Your website changed; send a new code", lanyard.ERROR_INVALID_FIELD, 400, "code")
-        right = len(code) == 6 and hmac.compare_digest(live.code_hash or "", _hash(profile.id, code))
+        if len(code) != 6:
+            right = False
+        elif by_phone:
+            try:
+                right = twilio_verify.check(live.target, code)
+            except twilio_verify.TwilioVerifyError:
+                raise LanyardError("We couldn't check the code; try again", lanyard.ERROR_PROVIDER, 502, "code")
+        else:
+            right = hmac.compare_digest(live.code_hash or "", _hash(profile.id, code))
         if not right:
             live.attempts += 1
             if live.attempts >= MAX_ATTEMPTS:
@@ -305,19 +417,23 @@ def verify(company_id: int, user: auth_models.User, data: dict) -> dict:
         live.status = Attempt.STATUS_VERIFIED
         live.verified_at = now
         live.save(update_fields=["status", "verified_at"])
-        evidence = {"method": METHOD_DOMAIN_EMAIL, "sent_to": live.target_masked, "attempt_id": live.id}
+        evidence = {"method": live.method, "sent_to": live.target_masked, "attempt_id": live.id, "by_user_id": user.id}
+        if by_phone:
+            evidence["channel"] = live.channel
         check = _write(
             profile,
             lanyard.CHECK_PASSED,
-            {"domain": live.domain},
-            provider=METHOD_DOMAIN_EMAIL,
+            {"place_id": live.place_id} if by_phone else {"domain": live.domain},
+            provider=live.method,
             evidence=evidence,
             checked_at=now,
         )
         # The shop proved it itself: not a change for our team to look at again.
         src_models.LanyardCheck.objects.filter(id=check.id).update(changed_at=None)
-        _pass_website_control(profile, live, now)
-        lanyard.log_event(profile, user, EVENT_CONFIRMED, method=METHOD_DOMAIN_EMAIL, domain=live.domain)
+        if not by_phone:
+            _pass_website_control(profile, live, now)
+        lanyard.log_event(profile, user, EVENT_CONFIRMED, method=live.method, domain=live.domain,
+                          place_id=live.place_id)  # fmt: skip
         lanyard._report_changes(profile, now, user)
         lanyard.compute_level(profile, user)
     profile.refresh_from_db()
@@ -394,11 +510,43 @@ def on_settled(check: src_models.LanyardCheck, staff: auth_models.User, verified
     method = METHOD_REVIEWER_CALL
     check.provider = method
     if verified:
-        check.evidence = {"method": method, "confirmed_by": staff.get_full_name() or staff.email}
+        call = _open_call(check.profile)
+        check.evidence = {
+            "method": method,
+            "confirmed_by": staff.get_full_name() or staff.email,
+            # Who asked for the call: control is asked again once they're no longer an Owner or Admin.
+            "by_user_id": call.created_by_id if call else None,
+        }
     check.save(update_fields=["provider", "evidence"])
     check.profile.verification_attempts.filter(method=METHOD_REVIEWER_CALL, status=Attempt.STATUS_REQUESTED).update(
         status=Attempt.STATUS_SETTLED, verified_at=timezone.now() if verified else None
     )
+
+
+def sync_holder(profile: src_models.LanyardProfile) -> None:
+    """Runs with every level update while control is on. A proof by the listing's phone is asked again once the main
+    location's listing changes; any proof is asked again once the person who gave it is no longer an Owner or Admin."""
+    check = _check(profile)
+    if check is None or check.status not in lanyard.CHECK_OK:
+        return
+    evidence = check.evidence if isinstance(check.evidence, dict) else {}
+    reason = None
+    if evidence.get("method") == METHOD_LISTED_PHONE:
+        primary = lanyard.primary_location(profile.company_id)
+        if (check.value_checked or {}).get("place_id") != (primary.google_place_id if primary else None):
+            reason = "listing", "Your main location's Google listing changed: confirm you run the business again."
+    by_user_id = evidence.get("by_user_id")
+    if reason is None and by_user_id and by_user_id not in lanyard._company_admin_ids(profile.company_id):
+        reason = "left", "The person who confirmed this is no longer an Owner or Admin: confirm it again."
+    if reason is None:
+        return
+    _write(
+        profile,
+        lanyard.CHECK_PENDING,
+        {**(check.value_checked or {}), "asked_again": reason[0]},
+        note_to_shop=reason[1],
+    )
+    lanyard.log_event(profile, None, EVENT_ASKED_AGAIN, reason=reason[0])
 
 
 def staff_payload(profile: src_models.LanyardProfile) -> dict:
