@@ -20,6 +20,7 @@ from src.api.services import (
     lanyard_flags,
     lanyard_level4,
     lanyard_registry,
+    lanyard_reputation,
 )
 from src.api.services.lanyard import LanyardError
 from src.domain import lanyard_lookups
@@ -238,6 +239,8 @@ def _can_rerun(check: src_models.LanyardCheck) -> bool:
     """Cobalt's checks and the phone line can run again while open (a settled one is reopened first)."""
     if check.check_key == lanyard.CHECK_STREETVIEW:
         return check.status in _OPEN_CHECK  # a new image, e.g. after Street View was down
+    if check.check_key == lanyard.CHECK_REPUTATION:
+        return lanyard_reputation.is_configured()  # a fresh report at any time; it goes back to a person
     if check.location_id is not None or check.status not in _OPEN_CHECK:
         return False
     if check.check_key == lanyard.CHECK_PHONE_LINE:
@@ -309,6 +312,8 @@ def get_case(profile_id: int, staff: auth_models.User) -> dict:
         # CR-11: every online channel with what the read found (staff only), and how control stands.
         "channels": lanyard_channels.staff_payload(profile),
         "control": lanyard_control.staff_payload(profile),
+        # 6.5c: the latest reputation report, its sources and what each run cost.
+        "reputation": lanyard_reputation.staff_payload(profile),
         # CR-9: the latest state registry snapshot; the rubric staff check photos against.
         "registry_snapshot": lanyard_registry.staff_payload(profile),
         "photo_rubric": list(settings.LANYARD_PHOTO_RUBRIC),
@@ -417,6 +422,11 @@ def rerun_check(profile_id: int, check_id: int, staff: auth_models.User) -> dict
         if not _can_rerun(check):
             raise LanyardError("Only an open Street View check runs again", ERROR_NOT_ALLOWED, 409)
         lanyard_level4.run_streetview(profile, check.location, force=True)
+        return get_case(profile.id, staff)
+    if check.check_key == lanyard.CHECK_REPUTATION and check.location_id is None:
+        if not lanyard_reputation.is_configured():
+            raise LanyardError("The reputation report isn't set up", lanyard.ERROR_NOT_CONFIGURED, 503)
+        lanyard_reputation.run(profile, staff, "staff")
         return get_case(profile.id, staff)
     if check.check_key == lanyard.CHECK_PHONE_LINE and check.location_id is None:
         if not lanyard.twilio_lookup.is_configured():

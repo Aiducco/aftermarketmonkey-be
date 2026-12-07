@@ -19,7 +19,12 @@ import datetime
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
-from src.api.services import lanyard, lanyard_alerts, lanyard_channels
+from src.api.services import (
+    lanyard,
+    lanyard_alerts,
+    lanyard_channels,
+    lanyard_reputation,
+)
 
 
 class Command(BaseCommand):
@@ -30,6 +35,9 @@ class Command(BaseCommand):
         parser.add_argument("--key", choices=sorted(lanyard_alerts.RECHECK_DAYS), help="Only this kind of check.")
         parser.add_argument("--dry-run", action="store_true", help="List what is due; call nothing.")
         parser.add_argument("--no-digest", action="store_true", help="Don't send the staff digest.")
+        parser.add_argument(
+            "--reputation-limit", type=int, default=10, help="At most this many reputation reports (each is billed)."
+        )
 
     def handle(self, *args, **options):
         lanyard.SEND_IN_THREAD = False
@@ -40,12 +48,21 @@ class Command(BaseCommand):
             self.stdout.write("{}: provider not set up, skipped".format(key))
         due = lanyard_alerts.due_checks(now, ready)
         channels = lanyard_channels.due(now) if lanyard.type_levels_on() and not options["key"] else []
-        self.stdout.write("{} due, {} online channels due".format(len(due), len(channels)))
+        reports = (
+            lanyard_reputation.due(now)[: options["reputation_limit"]]
+            if lanyard_reputation.is_configured() and not options["key"]
+            else []
+        )
+        self.stdout.write(
+            "{} due, {} online channels due, {} reputation reports due".format(len(due), len(channels), len(reports))
+        )
         if options["dry_run"]:
             for channel in channels[: options["limit"]]:
                 self.stdout.write(
                     "company {} channel {} ({})".format(channel.profile.company_id, channel.id, channel.kind)
                 )
+            for profile in reports:
+                self.stdout.write("company {} reputation report".format(profile.company_id))
             for check in due[: options["limit"]]:
                 self.stdout.write(
                     "company {} {}{}".format(
@@ -71,6 +88,8 @@ class Command(BaseCommand):
             except Exception as e:
                 counts["channel error"] += 1
                 self.stderr.write("channel {}: {}".format(channel.id, e))
+        for profile in reports:  # 6.5c, every LANYARD_REPUTATION_DAYS once a person settled the last one
+            counts["reputation " + lanyard_reputation.run(profile, None, "scheduled")] += 1
         for profile_id, checks in changed.items():
             profile = profiles[profile_id]
             profile.refresh_from_db()

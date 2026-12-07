@@ -26,7 +26,7 @@ from django.db import close_old_connections, transaction
 from django.utils import timezone
 
 from src import models as src_models
-from src.api.services import lanyard
+from src.api.services import lanyard, lanyard_reputation
 from src.integrations.services import google_streetview, lanyard_storage, notifications
 
 logger = logging.getLogger(__name__)
@@ -307,6 +307,11 @@ def ensure_checks(profile: src_models.LanyardProfile) -> None:
     primary = lanyard.primary_location(profile.company_id)
     if primary is not None and not profile.checks.filter(location=primary, check_key=lanyard.CHECK_STREETVIEW).exists():
         run_streetview(profile, primary)
+    if (
+        lanyard_reputation.is_configured()
+        and not profile.checks.filter(location__isnull=True, check_key=lanyard.CHECK_REPUTATION).exists()
+    ):
+        lanyard_reputation.run(profile, None, "level3")  # 6.5c: the first report when a shop reaches Level 3
 
 
 def start_in_background(profile_id: int) -> None:
