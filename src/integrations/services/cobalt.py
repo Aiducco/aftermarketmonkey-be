@@ -53,7 +53,34 @@ def _record(result: dict) -> dict:
         or None,
         "confidence": result.get("confidenceLevel"),
         "url": result.get("url"),
+        "officers": _officers(result),
     }
+
+
+# Where Cobalt may put the officers it read from the state (about 28 states list them). The exact keys weren't
+# confirmed against a live answer (2026-12-07, the account was over its cap), so several spellings are read; when none
+# is found the list is empty and a person compares with the registry page (lanyard_people never passes an empty list).
+_OFFICER_LISTS = ("officers", "officerList", "people", "principals", "managers")
+_OFFICER_NAMES = ("name", "fullName", "officerName", "full_name")
+_OFFICER_TITLES = ("title", "position", "officerTitle", "role")
+
+
+def _officers(result: dict) -> list[dict]:
+    for key in _OFFICER_LISTS:
+        rows = result.get(key)
+        if not isinstance(rows, list):
+            continue
+        officers = []
+        for row in rows:
+            if isinstance(row, str):
+                officers.append({"name": row.strip(), "title": None})
+            elif isinstance(row, dict):
+                name = next((row[k] for k in _OFFICER_NAMES if isinstance(row.get(k), str) and row[k].strip()), None)
+                if name:
+                    title = next((row[k] for k in _OFFICER_TITLES if isinstance(row.get(k), str)), None)
+                    officers.append({"name": name.strip(), "title": (title or "").strip() or None})
+        return officers[:20]
+    return []
 
 
 def _search_facts(body: dict) -> dict:
@@ -110,12 +137,13 @@ def tin(ein: str, legal_name: str, retry_id: str | None = None) -> dict:
     }
 
 
-def sanctions(names: list[str]) -> dict:
-    """Screens each name (as an organization, score 95+) against the sanctions lists. {hits: [...], screened}."""
+def sanctions(names: list[str], search_type: str = "organization") -> dict:
+    """Screens each name (as an organization, or a person with search_type individual; score 95+) against the
+    sanctions lists. {hits: [...], screened}."""
     client = cobalt_client.CobaltClient()
     hits = []
     for name in names:
-        body = client.ofac(name)
+        body = client.ofac(name, search_type)
         for match in body.get("matches") or []:
             sanction = match.get("sanction") or {}
             hits.append(

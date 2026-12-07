@@ -129,3 +129,14 @@ class EmailDisconnectSchema(Schema):
 class EmailSenderSchema(Schema):
     sender = fields.String(required=True, validate=validate.Length(min=3, max=255))
     include = fields.Boolean(required=False, load_default=False)
+
+
+class PersonSchema(Schema):
+    """An owner or officer (Lanyard People). Partial on PATCH; the service checks the rules (25-100%, total 100)."""
+
+    full_name = fields.String(required=False, validate=validate.Length(max=128))
+    title = fields.String(required=False, allow_none=True, validate=validate.Length(max=64))
+    is_owner = fields.Boolean(required=False)
+    is_officer = fields.Boolean(required=False)
+    ownership_percent = fields.Integer(required=False, allow_none=True, strict=True)
+    email = fields.String(required=False, allow_none=True, validate=validate.Length(max=254))

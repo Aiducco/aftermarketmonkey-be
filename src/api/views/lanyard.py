@@ -16,6 +16,7 @@ from src.api.services import lanyard as lanyard_service
 from src.api.services import (
     lanyard_certificates,
     lanyard_email,
+    lanyard_people,
     lanyard_sharing,
     lanyard_trade,
 )
@@ -411,6 +412,38 @@ def _json_call(request: http.HttpRequest, schema, call: typing.Callable[[int, di
         return _json_response({"data": call(company_id, data)})
     except lanyard_service.LanyardError as e:
         return _error_response(e)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardPeopleView(views.View):
+    """POST /api/lanyard/people/ — Add an owner or officer (owners and admins); returns the profile"""
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(
+            request,
+            lanyard_schema.PersonSchema(),
+            lambda company_id, data: lanyard_people.add_person(company_id, request.user, data),
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardPersonView(views.View):
+    """
+    PATCH  /api/lanyard/people/<id>/ — Change an owner or officer
+    DELETE /api/lanyard/people/<id>/ — Remove them
+    """
+
+    def patch(self, request: http.HttpRequest, person_id: int, *args: typing.Any, **kwargs: typing.Any):
+        return _json_call(
+            request,
+            lanyard_schema.PersonSchema(),
+            lambda company_id, data: lanyard_people.update_person(company_id, request.user, person_id, data),
+        )
+
+    def delete(self, request: http.HttpRequest, person_id: int, *args: typing.Any, **kwargs: typing.Any):
+        return _json_call(
+            request, None, lambda company_id, data: lanyard_people.remove_person(company_id, request.user, person_id)
+        )
 
 
 class LanyardCertificatesView(views.View):
