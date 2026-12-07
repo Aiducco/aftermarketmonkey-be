@@ -774,6 +774,109 @@ class LanyardRiskFlag(django_db_models.Model):
         indexes = [django_db_models.Index(fields=["status"], name="lanyard_riskflag_status")]
 
 
+class LanyardFact(django_db_models.Model):
+    """Something about the business that isn't a check (CR-2): its type, segments, services, where it sells, whether it
+    keeps stock. One current row per key and source (and location, for a location's fact); a change writes a new
+    current row and keeps the old one as history (lanyard_facts)."""
+
+    SOURCE_SHOP = "shop"
+    SOURCE_GOOGLE = "google"
+    SOURCE_REVIEWER = "reviewer"
+    SOURCE_ONLINE_REPORT = "online_report"
+
+    profile = django_db_models.ForeignKey(LanyardProfile, on_delete=django_db_models.CASCADE, related_name="facts")
+    location = django_db_models.ForeignKey(
+        CompanyLocation, on_delete=django_db_models.CASCADE, null=True, blank=True, related_name="+"
+    )
+    key = django_db_models.CharField(max_length=48)
+    value = django_db_models.JSONField(null=True, blank=True)
+    source = django_db_models.CharField(max_length=16)
+    observed_at = django_db_models.DateTimeField()
+    verified_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    is_current = django_db_models.BooleanField(default=True)
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "lanyard_facts"
+        indexes = [
+            django_db_models.Index(fields=["profile", "key", "is_current"], name="lanyard_fact_profile_key"),
+        ]
+
+
+class LanyardChannel(django_db_models.Model):
+    """Where the business sells online (CR-11): its website or a marketplace store. One is the main one; for an
+    online store it stands in for the Google listing at Level 2 (checked in lanyard_channels). Evidence stays
+    internal; the shop and brands see the status, source and result."""
+
+    KIND_WEBSITE = "website"
+    KIND_AMAZON = "amazon"
+    KIND_EBAY = "ebay"
+    KIND_WALMART = "walmart"
+    KIND_FACEBOOK = "facebook"
+    KIND_OTHER = "other"
+
+    profile = django_db_models.ForeignKey(LanyardProfile, on_delete=django_db_models.CASCADE, related_name="channels")
+    kind = django_db_models.CharField(max_length=16)
+    url = django_db_models.CharField(max_length=500)
+    seller_name = django_db_models.CharField(max_length=200, null=True, blank=True)
+    seller_id = django_db_models.CharField(max_length=100, null=True, blank=True)
+    is_primary = django_db_models.BooleanField(default=False)
+    # not_checked until a check runs (Step 5); then a check status (passed, needs_review, verified, failed).
+    status = django_db_models.CharField(max_length=16, default="not_checked")
+    checked_at = django_db_models.DateTimeField(null=True, blank=True)
+    source_label = django_db_models.CharField(max_length=200, null=True, blank=True)
+    result_summary = django_db_models.CharField(max_length=200, null=True, blank=True)
+    evidence = django_db_models.JSONField(null=True, blank=True)
+    sort_order = django_db_models.PositiveSmallIntegerField(default=0)
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    updated_at = django_db_models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "lanyard_channels"
+
+
+class LanyardProfileLink(django_db_models.Model):
+    """A related business the shop declared (CR-11): a separate company with the same owners, or a parent or
+    subsidiary. Declared by legal name and EIN; matched on ein_hash, never told to the shop. Confirmed once an Owner
+    or Admin of the other profile says yes; only then do brands see "Related to X"."""
+
+    RELATION_SAME_OWNERS = "same_owners"
+    RELATION_PARENT_SUBSIDIARY = "parent_subsidiary"
+    SOURCE_DECLARED = "declared"
+    SOURCE_REGISTRY_OFFICERS = "registry_officers"
+    STATUS_PENDING = "pending"
+    STATUS_CONFIRMED = "confirmed"
+    STATUS_DECLINED = "declined"
+
+    profile = django_db_models.ForeignKey(LanyardProfile, on_delete=django_db_models.CASCADE, related_name="links")
+    # The other business's profile, when one has the declared EIN. Null: not on Lanyard (yet).
+    related_profile = django_db_models.ForeignKey(
+        LanyardProfile, on_delete=django_db_models.CASCADE, null=True, blank=True, related_name="incoming_links"
+    )
+    declared_name = django_db_models.CharField(max_length=200)
+    ein_hash = django_db_models.CharField(max_length=64)
+    ein_last4 = django_db_models.CharField(max_length=4)
+    relation = django_db_models.CharField(max_length=24)
+    source = django_db_models.CharField(max_length=24, default=SOURCE_DECLARED)
+    status = django_db_models.CharField(max_length=16, default=STATUS_PENDING)
+    created_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    confirmed_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    confirmed_at = django_db_models.DateTimeField(null=True, blank=True)
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "lanyard_profile_links"
+        constraints = [
+            django_db_models.UniqueConstraint(fields=["profile", "ein_hash"], name="lanyard_link_profile_ein"),
+        ]
+
+
 class LanyardDocument(django_db_models.Model):
     """A file on a Lanyard: a certificate, permit, IRS letter or shop photo. The file itself is private storage
     (lanyard_storage) under file_key; `extracted` holds the fields the AI read (each with a confidence) and what the
@@ -947,6 +1050,10 @@ class LanyardCheck(django_db_models.Model):
     note_internal = django_db_models.TextField(null=True, blank=True)
     # The last scheduled re-check (lanyard_rechecks), whatever it found. Null until the first one.
     last_rechecked_at = django_db_models.DateTimeField(null=True, blank=True)
+    # The sales channel a channel check is about (CR-11: the main channel of an online store).
+    channel = django_db_models.ForeignKey(
+        "LanyardChannel", on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
 
     class Meta:
         db_table = "lanyard_checks"
@@ -1096,6 +1203,42 @@ class LanyardWebsiteCode(django_db_models.Model):
     class Meta:
         db_table = "lanyard_website_codes"
         indexes = [django_db_models.Index(fields=["profile", "created_at"], name="lanyard_webcode_profile")]
+
+
+class LanyardVerificationAttempt(django_db_models.Model):
+    """One try at "Confirm you run this business" (CR-1, the control check): a code we emailed to an address at the
+    business's own domain (domain_email), or the shop asking our team to call (reviewer_call). Only the code's hash is
+    kept; the newest sent row is the live one."""
+
+    METHOD_DOMAIN_EMAIL = "domain_email"
+    METHOD_REVIEWER_CALL = "reviewer_call"
+    STATUS_SENT = "sent"
+    STATUS_VERIFIED = "verified"
+    STATUS_LOCKED = "locked"
+    STATUS_REQUESTED = "requested"
+    STATUS_SETTLED = "settled"
+
+    profile = django_db_models.ForeignKey(
+        LanyardProfile, on_delete=django_db_models.CASCADE, related_name="verification_attempts"
+    )
+    method = django_db_models.CharField(max_length=24)
+    status = django_db_models.CharField(max_length=16)
+    target = django_db_models.CharField(max_length=254, null=True, blank=True)
+    target_masked = django_db_models.CharField(max_length=254, null=True, blank=True)
+    domain = django_db_models.CharField(max_length=253, null=True, blank=True)
+    code_hash = django_db_models.CharField(max_length=64, null=True, blank=True)
+    attempts = django_db_models.PositiveSmallIntegerField(default=0)
+    expires_at = django_db_models.DateTimeField(null=True, blank=True)
+    verified_at = django_db_models.DateTimeField(null=True, blank=True)
+    note = django_db_models.TextField(null=True, blank=True)
+    created_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "lanyard_verification_attempts"
+        indexes = [django_db_models.Index(fields=["profile", "created_at"], name="lanyard_verif_profile")]
 
 
 class LanyardBrandAlert(django_db_models.Model):

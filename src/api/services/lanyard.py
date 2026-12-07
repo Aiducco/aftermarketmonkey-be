@@ -49,10 +49,11 @@ ERROR_RATE_LIMITED = "rate_limited"
 ERROR_OPEN_QUESTIONS = "open_questions"
 
 PART_BUSINESS = "business"
+PART_WHAT_YOU_DO = "what_you_do"
 PART_LOCATION = "location"
 PART_PHOTOS = "photos"
 PART_CERTIFICATE = "certificate"
-PARTS = [PART_BUSINESS, PART_LOCATION, PART_PHOTOS, PART_CERTIFICATE]
+PARTS = [PART_BUSINESS, PART_WHAT_YOU_DO, PART_LOCATION, PART_PHOTOS, PART_CERTIFICATE]
 
 PART_TODO = "todo"
 PART_PARTIAL = "partial"
@@ -64,9 +65,38 @@ DOC_EIN_LETTER = "ein_letter"
 DOC_PHOTO_STOREFRONT = "photo_storefront"
 DOC_PHOTO_BAYS = "photo_bays"
 DOC_PHOTO_INSIDE = "photo_inside"
+# CR-11: the photos for a store, a mobile installer and an online store.
+DOC_PHOTO_SALES_FLOOR = "photo_sales_floor"
+DOC_PHOTO_STOCK_AREA = "photo_stock_area"
+DOC_PHOTO_VEHICLE = "photo_vehicle"
+DOC_PHOTO_SETUP = "photo_setup"
+DOC_PHOTO_INSTALL = "photo_install"
+DOC_PHOTO_FULFILLMENT = "photo_fulfillment"
+DOC_PHOTO_PACKING = "photo_packing"
 # A resale certificate the state itself issues (FL, WA, LA, ME, MS): shared with suppliers as is.
 DOC_STATE_ISSUED = "state_issued_certificate"
-PHOTO_TYPES = [DOC_PHOTO_STOREFRONT, DOC_PHOTO_BAYS, DOC_PHOTO_INSIDE]
+# The photos each kind of location shows (its shop type, CompanyLocation.location_type): (required, optional). A
+# location with no type yet gets the shop-with-bays set, the one every shop had before CR-11.
+PHOTO_SETS = {
+    "shop_bays": ([DOC_PHOTO_STOREFRONT, DOC_PHOTO_BAYS, DOC_PHOTO_INSIDE], []),
+    "retail": ([DOC_PHOTO_STOREFRONT, DOC_PHOTO_SALES_FLOOR, DOC_PHOTO_STOCK_AREA], []),
+    "mobile": ([DOC_PHOTO_VEHICLE, DOC_PHOTO_SETUP, DOC_PHOTO_INSTALL], []),
+    "online": ([DOC_PHOTO_FULFILLMENT, DOC_PHOTO_STOCK_AREA], [DOC_PHOTO_PACKING]),
+}
+DEFAULT_PHOTO_SET = "shop_bays"
+# Every photo type, whatever the location (uploads, the duplicate-photo flag).
+PHOTO_TYPES = [
+    DOC_PHOTO_STOREFRONT,
+    DOC_PHOTO_BAYS,
+    DOC_PHOTO_INSIDE,
+    DOC_PHOTO_SALES_FLOOR,
+    DOC_PHOTO_STOCK_AREA,
+    DOC_PHOTO_VEHICLE,
+    DOC_PHOTO_SETUP,
+    DOC_PHOTO_INSTALL,
+    DOC_PHOTO_FULFILLMENT,
+    DOC_PHOTO_PACKING,
+]
 CERTIFICATE_TYPES = [DOC_RESALE_CERTIFICATE, DOC_SALES_TAX_PERMIT]
 # Which certificate: the state's own form or permit, the Multistate Tax Commission one, or the Streamlined one.
 CERTIFICATE_FORMS = ["state_form", "mtc", "sst"]
@@ -170,6 +200,15 @@ CHECK_REPUTATION = "reputation"
 LEVEL4_BUSINESS_CHECKS = [CHECK_PEOPLE_MATCH, CHECK_PEOPLE_SANCTIONS, CHECK_WEBSITE_CONTROL, CHECK_REPUTATION]
 LEVEL4_LOCATION_CHECKS = [CHECK_STREETVIEW]
 LEVEL4_DAYS = 90
+
+# CR-1 / CR-11. control: the shop confirmed it runs the business (a code at its own domain, or our team on a call);
+# Level 2 for every type while LANYARD_CONTROL_CHECK is on (lanyard_control). online_channel: the main online channel
+# checked (a website read, or our team on a marketplace page); Level 2 for an online store while LANYARD_TYPE_LEVELS is
+# on, in place of the Google listing (lanyard_channels). not_needed: our team says a check doesn't apply, with a
+# reason; only for a dropship-only store's photos, and it counts only while LANYARD_TYPE_LEVELS is on.
+CHECK_CONTROL = "control"
+CHECK_ONLINE_CHANNEL = "online_channel"
+CHECK_NOT_NEEDED = "not_needed"
 
 # Level 1, Registered (levels review, Part 0): submitted, plus these two. email_confirmed: the submitter opened the
 # link we emailed at submit. can_act: an Owner or Admin can act for the business; when the last one leaves it goes to
@@ -414,15 +453,29 @@ def _check_payload(
     }
 
 
+def required_photo_types(location_type: str | None) -> list[str]:
+    """The photos a location of this shop type must show."""
+    return PHOTO_SETS.get(location_type or DEFAULT_PHOTO_SET, PHOTO_SETS[DEFAULT_PHOTO_SET])[0]
+
+
+def photo_slots(location_type: str | None) -> list[dict]:
+    """The photo slots the location screen shows, in order: [{type, required}]."""
+    required, optional = PHOTO_SETS.get(location_type or DEFAULT_PHOTO_SET, PHOTO_SETS[DEFAULT_PHOTO_SET])
+    return [{"type": kind, "required": True} for kind in required] + [
+        {"type": kind, "required": False} for kind in optional
+    ]
+
+
 def _location_status(location: dict) -> tuple[str, list[str]]:
-    """Address and shop type, and for the primary location the three photos (optional elsewhere)."""
+    """Address and shop type, and for the primary location its required photos (optional elsewhere)."""
     keys = _ADDRESS_REQUIRED + ["location_type"]
     missing = [key for key in keys if not location.get(key)]
     total = len(keys)
     if location["is_primary"]:
         photo_types = {photo["type"] for photo in location["photos"]}
-        missing += [photo_type for photo_type in PHOTO_TYPES if photo_type not in photo_types]
-        total += len(PHOTO_TYPES)
+        required = required_photo_types(location.get("location_type"))
+        missing += [photo_type for photo_type in required if photo_type not in photo_types]
+        total += len(required)
     return _part_status(total - len(missing), total), missing
 
 
@@ -437,8 +490,10 @@ def _location_payload(
     # Newest photo of each kind wins; older files stay for the record.
     photos = []
     seen_photo_types = set()
+    # Only the photos its shop type takes: a bays photo stays on file but leaves the screen once it's a store.
+    slot_types = [slot["type"] for slot in photo_slots(location.location_type)]
     for document in documents:
-        if document.location_id == location.id and document.type in PHOTO_TYPES:
+        if document.location_id == location.id and document.type in slot_types:
             if document.type not in seen_photo_types:
                 seen_photo_types.add(document.type)
                 photos.append(_document_payload(document))
@@ -453,6 +508,7 @@ def _location_payload(
         "postal_code": location.postal_code or None,
         "country": location.country,
         "location_type": location.location_type,
+        "photo_slots": photo_slots(location.location_type),
         "google_place_id": location.google_place_id,
         "google_place": location.google_place,
         "address_type": location.address_type,
@@ -628,8 +684,17 @@ def _tax_details(profile: src_models.LanyardProfile, locations: list[dict], docu
     }
 
 
-def _parts(business: dict, locations: list[dict], certificate_locations: list[dict]) -> list[dict]:
-    """Business, the primary location (address and shop type), its photos, and its certificate."""
+def _parts(
+    business: dict,
+    locations: list[dict],
+    certificate_locations: list[dict],
+    profile: src_models.LanyardProfile | None = None,
+    facts: dict | None = None,
+) -> list[dict]:
+    """Business, What you do, the primary location (address and shop type), its photos, and its certificate. What you
+    do is optional for a profile submitted before it shipped (a to-do on the Overview, not a blocker)."""
+    from src.api.services import lanyard_facts  # imports this module
+
     business_missing = [key for key in _BUSINESS_REQUIRED if not business.get(key)]
     business_filled = [key for key in _BUSINESS_REQUIRED if business.get(key)]
 
@@ -637,7 +702,10 @@ def _parts(business: dict, locations: list[dict], certificate_locations: list[di
     location_keys = _ADDRESS_REQUIRED + ["location_type"]
     location_missing = [key for key in location_keys if not (primary or {}).get(key)]
     photo_types = {photo["type"] for photo in (primary or {}).get("photos", [])}
-    photos_missing = [photo_type for photo_type in PHOTO_TYPES if photo_type not in photo_types]
+    required_photos = required_photo_types((primary or {}).get("location_type"))
+    photos_missing = [photo_type for photo_type in required_photos if photo_type not in photo_types]
+    what_missing = lanyard_facts.missing(profile, facts) if profile is not None else []
+    what_total = len(lanyard_facts.REQUIRED) + sum(1 for key in what_missing if key not in lanyard_facts.REQUIRED)
 
     required = [entry for entry in certificate_locations if entry["required"]]
     certificate_done = any(entry["status"] in (DOC_CONFIRMED, DOC_VERIFIED) for entry in required)
@@ -651,13 +719,20 @@ def _parts(business: dict, locations: list[dict], certificate_locations: list[di
             "missing": business_missing,
         },
         {
+            "key": PART_WHAT_YOU_DO,
+            "status": _part_status(what_total - len(what_missing), what_total),
+            "missing": what_missing,
+            # Already submitted (before What you do shipped): a to-do, not needed to send it again.
+            "optional": bool(profile is not None and profile.submitted_at),
+        },
+        {
             "key": PART_LOCATION,
             "status": _part_status(len(location_keys) - len(location_missing), len(location_keys)),
             "missing": location_missing,
         },
         {
             "key": PART_PHOTOS,
-            "status": _part_status(len(PHOTO_TYPES) - len(photos_missing), len(PHOTO_TYPES)),
+            "status": _part_status(len(required_photos) - len(photos_missing), len(required_photos)),
             "missing": photos_missing,
         },
         {
@@ -697,7 +772,15 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
     ein_letter_row = next((document for document in documents if document.type == DOC_EIN_LETTER), None)
 
     business = _business_payload(profile, company)
-    parts = _parts(business, locations, certificate_locations)
+    from src.api.services import (  # import this module
+        lanyard_channels,
+        lanyard_control,
+        lanyard_facts,
+        lanyard_links,
+    )
+
+    facts = lanyard_facts.payload(profile)
+    parts = _parts(business, locations, certificate_locations, profile, facts)
     submitted_by = profile.submitted_by
     return {
         "id": profile.id,
@@ -723,6 +806,13 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
         "prefilled": _prefilled(business, locations, company, profile),
         "members": _members(profile.company_id),
         "people": _people_payload(profile),
+        "facts": facts,
+        "channels": lanyard_channels.payload(profile),
+        "related": lanyard_links.payload(profile),
+        # CR-1: "Confirm you run this business" (the control check), while LANYARD_CONTROL_CHECK is on.
+        "control": lanyard_control.payload(profile),
+        # The type-based Level 2 rules (CR-11) are on: an online store needs no Google listing, and so on.
+        "type_levels": bool(getattr(settings, "LANYARD_TYPE_LEVELS", False)),
         "checks": {
             check.check_key: _check_payload(check, profile.submitted_at, profile)
             for check in checks
@@ -952,6 +1042,9 @@ def update_business(company_id: int, user: auth_models.User, data: dict) -> dict
             from src.api.services import lanyard_level4  # imports this module
 
             lanyard_level4.sync_website_check(profile, only_if_exists=True)
+            from src.api.services import lanyard_control  # imports this module
+
+            lanyard_control.sync_domain(profile)
         # After submit, a new legal name, entity, state or EIN goes back to a person.
         if profile.submitted_at and {"legal_name", "entity_type", "registration_state", "ein"} & set(changed):
             _queue_business_checks(profile)
@@ -1340,7 +1433,7 @@ def _run_address_check(profile: src_models.LanyardProfile, location: src_models.
 
 
 def _newest_photos(location: src_models.CompanyLocation) -> dict[str, int]:
-    """The newest photo id of each kind at a location."""
+    """The newest photo id of each kind at a location (any kind)."""
     newest: dict[str, int] = {}
     rows = src_models.LanyardDocument.objects.filter(location=location, type__in=PHOTO_TYPES).order_by(
         "-created_at", "-id"
@@ -1351,14 +1444,36 @@ def _newest_photos(location: src_models.CompanyLocation) -> dict[str, int]:
 
 
 def _run_photos_check(profile: src_models.LanyardProfile, location: src_models.CompanyLocation) -> None:
-    """Photos show a real shop (Level 2 on the main location): once all three are there a person looks. A replaced
-    photo changes the value checked, so after submit it is looked at again (_write_check marks it changed). Nothing is
-    written until all three are there; an unchanged set keeps its state."""
+    """Photos show a real business (Level 2 on the main location): once every photo its shop type needs is there a
+    person looks. A replaced photo changes the value checked, so after submit it is looked at again (_write_check marks
+    it changed). Nothing is written until the set is complete; an unchanged set keeps its state. A new shop type with
+    photos still to add (CR-11) sends an existing check back to Not provided until they're in."""
     newest = _newest_photos(location)
-    if len(newest) < len(PHOTO_TYPES):
-        return
-    value = {photo_type: newest[photo_type] for photo_type in PHOTO_TYPES}
+    required = required_photo_types(location.location_type)
     existing = profile.checks.filter(location=location, check_key=CHECK_PHOTOS).first()
+    if any(photo_type not in newest for photo_type in required):
+        # Not needed (a dropship store, our team's call) stands until a full set comes in.
+        if existing is not None and existing.status not in (CHECK_NOT_PROVIDED, CHECK_NOT_NEEDED):
+            _write_check(
+                profile,
+                location.id,
+                CHECK_PHOTOS,
+                {
+                    "level": 2,
+                    "status": CHECK_NOT_PROVIDED,
+                    "provider": PROVIDER_MANUAL,
+                    "value_checked": {photo_type: newest.get(photo_type) for photo_type in required},
+                    "evidence": None,
+                    "checked_by": None,
+                    "checked_at": None,
+                    "note_to_shop": "Add the photos for this kind of location",
+                },
+            )
+            log_event(
+                profile, None, EVENT_CHECK, check_key=CHECK_PHOTOS, location_id=location.id, status=CHECK_NOT_PROVIDED
+            )
+        return
+    value = {photo_type: newest[photo_type] for photo_type in required}
     if existing and existing.value_checked == value:
         return
     _write_check(
@@ -1480,6 +1595,7 @@ def update_location(company_id: int, user: auth_models.User, location_id: int, d
     cleaned = _clean_address(data)
     with transaction.atomic():
         address_changed = _apply_address(location, cleaned)
+        type_changed = "location_type" in data and data["location_type"] != location.location_type
         if "location_type" in data:
             location.location_type = data["location_type"]
         if _clean(data.get("label")):
@@ -1500,6 +1616,8 @@ def update_location(company_id: int, user: auth_models.User, location_id: int, d
         has_check = profile.checks.filter(location=location, check_key=CHECK_ADDRESS).exists()
         if address_changed or not has_check:
             _run_location_checks(profile, location)
+        if type_changed:
+            _run_photos_check(profile, location)  # the photos it needs follow its shop type
     _refresh_flags(profile)
     _report_changes(profile, since, user)
     return profile_payload(profile, user)
@@ -1600,6 +1718,10 @@ def upload_document(
         if not location_id:
             raise LanyardError("Which location is this for?", ERROR_INVALID_FIELD, 400, field="location_id")
         location = _location_for(company_id, location_id)
+    if document_type in PHOTO_TYPES and document_type not in [
+        slot["type"] for slot in photo_slots(location.location_type)
+    ]:
+        raise LanyardError("This kind of location doesn't take that photo", ERROR_INVALID_FIELD, 400, field="type")
     if document_type in CERTIFICATE_TYPES:
         state = (location.state or "").upper()
         if state not in _US_STATES:
@@ -2103,7 +2225,7 @@ def submit_profile(company_id: int, user: auth_models.User, data: dict) -> dict:
                     field="fix_first",
                 )
         payload = profile_payload(profile, user)
-        missing = [part["key"] for part in payload["parts"] if part["status"] != PART_DONE]
+        missing = [part["key"] for part in payload["parts"] if part["status"] != PART_DONE and not part.get("optional")]
         if missing:
             raise LanyardError("Finish every part before you submit", ERROR_INCOMPLETE, 400, field=",".join(missing))
         _run_submit_checks(profile, payload)
@@ -2118,9 +2240,16 @@ def submit_profile(company_id: int, user: auth_models.User, data: dict) -> dict:
             profile, user, EVENT_RESUBMITTED if resubmit else EVENT_SUBMITTED, locations=len(payload["locations"])
         )
         _write_level1_checks(profile, user)
+        from src.api.services import (  # both import this module
+            lanyard_channels,
+            lanyard_control,
+        )
+
+        lanyard_control.ensure_check(profile)
         compute_level(profile, user)
         _refresh_flags(profile)
         profile_id = profile.id
+        lanyard_channels.check_in_background(profile_id)
         transaction.on_commit(lambda: _notify_staff_in_background(profile_id, resubmit))
     return profile_payload(profile, user)
 
@@ -2209,6 +2338,8 @@ CHECK_LABELS = {
     CHECK_WEBSITE_CONTROL: "Controls its website",
     CHECK_STREETVIEW: "Street View matches the shop's photos",
     CHECK_REPUTATION: "Online reputation reviewed",
+    CHECK_CONTROL: "Confirmed they run the business",
+    CHECK_ONLINE_CHANNEL: "Main online store checked",
 }
 
 
@@ -2426,18 +2557,59 @@ def confirm_email(token: str) -> dict:
     return {"company_name": profile.company.name, "email": data.get("e"), "already": already}
 
 
+def type_levels_on() -> bool:
+    return bool(getattr(settings, "LANYARD_TYPE_LEVELS", False))
+
+
+def control_on() -> bool:
+    return bool(getattr(settings, "LANYARD_CONTROL_CHECK", False))
+
+
+def level_lists(
+    profile: src_models.LanyardProfile, primary: src_models.CompanyLocation | None = None
+) -> dict[int, tuple[list[str], list[str]]]:
+    """{2: (business checks, main-location checks), 4: (...)}: what Levels 2 and 4 need for this business. With
+    LANYARD_TYPE_LEVELS off it is the fixed lists (plus control while LANYARD_CONTROL_CHECK is on). With it on, the
+    business type picks (CR-11): an online store needs its main channel checked instead of a Google listing and has no
+    Street View; a business whose main location is mobile or online has no Street View either."""
+    business2, location2 = list(LEVEL2_BUSINESS_CHECKS), list(LEVEL2_LOCATION_CHECKS)
+    business4, location4 = list(LEVEL4_BUSINESS_CHECKS), list(LEVEL4_LOCATION_CHECKS)
+    if control_on():
+        business2.append(CHECK_CONTROL)
+    if type_levels_on():
+        from src.api.services import lanyard_facts  # imports this module
+
+        kind = lanyard_facts.effective_type(profile)
+        if primary is None:
+            primary = primary_location(profile.company_id)
+        if kind == lanyard_facts.TYPE_ONLINE:
+            location2.remove(CHECK_GOOGLE_LISTING)
+            business2.append(CHECK_ONLINE_CHANNEL)
+        if kind == lanyard_facts.TYPE_ONLINE or (primary is not None and primary.location_type in ("mobile", "online")):
+            location4.remove(CHECK_STREETVIEW)
+    return {2: (business2, location2), 4: (business4, location4)}
+
+
+def satisfied(check_key: str, status: str | None) -> bool:
+    """Passed or Verified; a dropship store's photos marked not needed count while LANYARD_TYPE_LEVELS is on."""
+    if status in CHECK_OK:
+        return True
+    return status == CHECK_NOT_NEEDED and check_key == CHECK_PHOTOS and type_levels_on()
+
+
 def level2_missing(profile: src_models.LanyardProfile, checks: list | None = None) -> list[dict]:
     """The Level 2 checks not yet Passed or Verified: [{check_key, location_id, status}] (status None: not written)."""
     if checks is None:
         checks = list(profile.checks.all())
     primary = primary_location(profile.company_id)
+    business, location = level_lists(profile, primary)[2]
     by_key = {(check.location_id, check.check_key): check for check in checks}
-    wanted = [(None, key) for key in LEVEL2_BUSINESS_CHECKS]
-    wanted += [(primary.id if primary else None, key) for key in LEVEL2_LOCATION_CHECKS]
+    wanted = [(None, key) for key in business]
+    wanted += [(primary.id if primary else None, key) for key in location]
     missing = []
     for location_id, key in wanted:
-        check = by_key.get((location_id, key)) if (location_id or key in LEVEL2_BUSINESS_CHECKS) else None
-        if check is None or check.status not in CHECK_OK:
+        check = by_key.get((location_id, key)) if (location_id or key in business) else None
+        if check is None or not satisfied(key, check.status):
             missing.append({"check_key": key, "location_id": location_id, "status": check.status if check else None})
     return missing
 
@@ -2447,16 +2619,17 @@ def level4_missing(profile: src_models.LanyardProfile, checks: list | None = Non
     if checks is None:
         checks = list(profile.checks.all())
     primary = primary_location(profile.company_id)
+    business, location = level_lists(profile, primary)[4]
     by_key = {(check.location_id, check.check_key): check for check in checks}
-    wanted = [(None, key) for key in LEVEL4_BUSINESS_CHECKS]
-    wanted += [(primary.id, key) for key in LEVEL4_LOCATION_CHECKS] if primary else []
+    wanted = [(None, key) for key in business]
+    wanted += [(primary.id, key) for key in location] if primary else []
     missing = []
     for location_id, key in wanted:
         check = by_key.get((location_id, key))
-        if check is None or check.status not in CHECK_OK:
+        if check is None or not satisfied(key, check.status):
             missing.append({"check_key": key, "location_id": location_id, "status": check.status if check else None})
     if not primary:
-        missing += [{"check_key": key, "location_id": None, "status": None} for key in LEVEL4_LOCATION_CHECKS]
+        missing += [{"check_key": key, "location_id": None, "status": None} for key in location]
     return missing
 
 
@@ -2724,15 +2897,11 @@ def _level_cause(
         else:
             items = [item for item in level4_open if item["status"] in CHECK_SETTLED_BAD] or level4_open
         return sorted({item["check_key"] for item in items})
-    by_level = {
-        1: LEVEL1_BUSINESS_CHECKS,
-        2: LEVEL2_BUSINESS_CHECKS + LEVEL2_LOCATION_CHECKS,
-        3: [CHECK_TRADE],
-        4: LEVEL4_BUSINESS_CHECKS + LEVEL4_LOCATION_CHECKS,
-    }
+    lists = level_lists(profile)
+    by_level = {1: LEVEL1_BUSINESS_CHECKS, 2: lists[2][0] + lists[2][1], 3: [CHECK_TRADE], 4: lists[4][0] + lists[4][1]}
     # Every level gained counts: a shop back from 1 to 3 rose because of the Level 2 check settled last.
     keys = [key for number in range(max(old_level, 0) + 1, level + 1) for key in by_level[number]]
-    settled = [check for check in checks if check.check_key in keys and check.status in CHECK_OK]
+    settled = [check for check in checks if check.check_key in keys and satisfied(check.check_key, check.status)]
     never = now - datetime.timedelta(days=36500)  # sorts first; naive or aware like the stored times
     latest = max(settled, key=lambda check: check.checked_at or never, default=None)
     if level == 4 and profile.level3_since:
@@ -2841,6 +3010,7 @@ SHOP_EMAIL_LEVEL_DROPPED = "level_dropped"
 SHOP_EMAIL_RECHECK = "recheck"
 SHOP_EMAIL_FULLY_VERIFIED = "fully_verified"
 SHOP_EMAIL_LEVEL4_DROPPED = "level4_dropped"
+SHOP_EMAIL_CONTROL_NEEDED = "control_needed"
 
 
 # Management commands set this to False: a daemon thread dies with the process before the email goes out.
@@ -2918,6 +3088,15 @@ def _email_shop(profile_id: int, kind: str, context: dict) -> None:
                 "Open your Lanyard to see what's left; Level 4 comes back once it's settled.",
             ]
             button = "Open your Lanyard"
+        elif kind == SHOP_EMAIL_CONTROL_NEEDED:
+            subject = "Confirm you run {}".format(company.name)
+            lines = [
+                "Lanyard now asks every business to confirm it runs the business it lists.",
+                "It takes a minute: we email a code to an address at your website, or we call you.",
+                "{} keeps its level until {} while you do.".format(company.name, context.get("until", "then")),
+            ]
+            button = "Confirm in Lanyard"
+            url += "?section=business"
         elif kind == SHOP_EMAIL_TRADE_DROPPED:
             subject = "Your Lanyard is back to Verified business (Level 2)"
             lines = [

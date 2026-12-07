@@ -47,6 +47,15 @@ _SOURCES = {
     },
     lanyard.CHECK_STREETVIEW: {None: "Google Street View, compared with your storefront photo by our team"},
     lanyard.CHECK_REPUTATION: {None: "Public reviews and websites, read by our team"},
+    lanyard.CHECK_CONTROL: {
+        "domain_email": "A code we emailed to an address at your website",
+        "reviewer_call": "A call with our team",
+        None: "You, by a code at your website or a call with our team",
+    },
+    lanyard.CHECK_ONLINE_CHANNEL: {
+        "website_read": "Your website, read by AftermarketScout",
+        None: "Your seller page, looked at by our team",
+    },
 }
 
 _LINE_TYPES = {"landline": "Landline", "mobile": "Mobile", "fixedVoip": "Business phone line"}
@@ -102,7 +111,12 @@ def _ok_result(check: src_models.LanyardCheck, evidence: dict) -> str | None:
     if key == lanyard.CHECK_PHONE_LINE:
         return _LINE_TYPES.get(evidence.get("line_type"), "A landline or mobile number")
     if key == lanyard.CHECK_PHOTOS:
-        return "A real, working shop"
+        kind = check.location.location_type if check.location_id else None
+        return {
+            "online": "A real place orders ship from",
+            "mobile": "A real, working mobile setup",
+            "retail": "A real, working store",
+        }.get(kind, "A real, working shop")
     if key == lanyard.CHECK_TRADE:
         return evidence.get("label") or "Buys parts regularly"
     if key == lanyard.CHECK_PEOPLE_MATCH:
@@ -115,6 +129,15 @@ def _ok_result(check: src_models.LanyardCheck, evidence: dict) -> str | None:
         return "Street View matches your storefront"
     if key == lanyard.CHECK_REPUTATION:
         return "Nothing that needs a closer look"
+    if key == lanyard.CHECK_CONTROL:
+        if evidence.get("method") == "domain_email":
+            return "You entered the code we sent to {}".format(evidence.get("sent_to") or "your website's address")
+        return "Confirmed with our team"
+    if key == lanyard.CHECK_ONLINE_CHANNEL:
+        found = evidence.get("found") or {}
+        if check.status == lanyard.CHECK_PASSED and found:
+            return "Name, phone, address and email found"
+        return "Matched to the business by our team"
     return None
 
 
@@ -144,6 +167,10 @@ def _review_result(check: src_models.LanyardCheck, evidence: dict) -> str:
         return "The IRS didn't match the legal name and EIN"
     if key == lanyard.CHECK_PHONE_LINE and evidence.get("line_type"):
         return "Looks like an internet or toll-free number"
+    if key == lanyard.CHECK_CONTROL:
+        return "We'll call you to confirm"
+    if key == lanyard.CHECK_ONLINE_CHANNEL and check.note_to_shop:
+        return check.note_to_shop
     if key == lanyard.CHECK_PEOPLE_MATCH and evidence.get("unmatched"):
         count = len(evidence["unmatched"])
         return "{} not on the state's records".format("1 person" if count == 1 else "{} people".format(count))
@@ -159,7 +186,13 @@ def result_summary(check: src_models.LanyardCheck) -> str | None:
         if check.check_key in (lanyard.CHECK_SANCTIONS, lanyard.CHECK_PEOPLE_SANCTIONS):
             return LOOKING
         return _review_result(check, evidence)
+    if status == lanyard.CHECK_NOT_NEEDED:
+        return "Dropship only: no stock to photograph" if check.check_key == lanyard.CHECK_PHOTOS else "Not needed"
     if status == lanyard.CHECK_PENDING:
+        if check.check_key == lanyard.CHECK_CONTROL:
+            return "Waiting for you to confirm"
+        if check.check_key == lanyard.CHECK_ONLINE_CHANNEL:
+            return "Not checked yet"
         return "Waiting for the answer"
     if status == lanyard.CHECK_EXPIRED:
         return "Expired {}".format(_day(check.expires_at)) if check.expires_at else "Expired"
@@ -186,6 +219,8 @@ def details(check: src_models.LanyardCheck) -> dict | None:
         return {"unmatched": list(evidence.get("unmatched") or []), "registry_listed": bool(evidence.get("registry"))}
     if key == lanyard.CHECK_WEBSITE_CONTROL and evidence.get("email"):
         return {"email": evidence["email"]}
+    if key == lanyard.CHECK_CONTROL and evidence.get("sent_to"):
+        return {"email": evidence["sent_to"]}
     return None
 
 

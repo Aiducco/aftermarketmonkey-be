@@ -15,9 +15,13 @@ from src.api.schemas import lanyard as lanyard_schema
 from src.api.services import lanyard as lanyard_service
 from src.api.services import (
     lanyard_certificates,
+    lanyard_channels,
+    lanyard_control,
     lanyard_email,
+    lanyard_facts,
     lanyard_level4,
     lanyard_levels,
+    lanyard_links,
     lanyard_people,
     lanyard_sharing,
     lanyard_trade,
@@ -503,6 +507,122 @@ class LanyardPersonView(views.View):
     def delete(self, request: http.HttpRequest, person_id: int, *args: typing.Any, **kwargs: typing.Any):
         return _json_call(
             request, None, lambda company_id, data: lanyard_people.remove_person(company_id, request.user, person_id)
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardFactsView(views.View):
+    """PATCH /api/lanyard/facts/ — What you do: business type, segments, services, where it sells, stock; returns the
+    profile"""
+
+    def patch(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(
+            request,
+            lanyard_schema.FactsSchema(),
+            lambda company_id, data: lanyard_facts.set_facts(company_id, request.user, data),
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardChannelsView(views.View):
+    """
+    GET /api/lanyard/channels/ — Where the business sells online
+    PUT /api/lanyard/channels/ — Replace the list; returns the profile
+    """
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(
+            request,
+            None,
+            lambda company_id, data: {
+                "channels": lanyard_channels.payload(lanyard_service.get_or_create_profile(company_id, request.user))
+            },
+        )
+
+    def put(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(
+            request,
+            lanyard_schema.ChannelsSchema(),
+            lambda company_id, data: lanyard_channels.save_channels(company_id, request.user, data),
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardRelatedView(views.View):
+    """POST /api/lanyard/related/ — Declare a related business by legal name and EIN; returns the profile"""
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(
+            request,
+            lanyard_schema.RelatedSchema(),
+            lambda company_id, data: lanyard_links.declare(company_id, request.user, data),
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardRelatedItemView(views.View):
+    """DELETE /api/lanyard/related/<id>/ — Take back a business this shop declared; returns the profile"""
+
+    def delete(self, request: http.HttpRequest, link_id: int, *args: typing.Any, **kwargs: typing.Any):
+        return _json_call(
+            request, None, lambda company_id, data: lanyard_links.remove(company_id, request.user, link_id)
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardRelatedDecideView(views.View):
+    """POST /api/lanyard/related/<id>/confirm/ or /decline/ — Answer another business that says it is related"""
+
+    confirm = True
+
+    def post(self, request: http.HttpRequest, link_id: int, *args: typing.Any, **kwargs: typing.Any):
+        return _json_call(
+            request,
+            None,
+            lambda company_id, data: lanyard_links.decide(company_id, request.user, link_id, self.confirm),
+        )
+
+
+class LanyardControlOptionsView(views.View):
+    """GET /api/lanyard/control/options/ — "Confirm you run this business": the domain, the live code, a call asked"""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(request, None, lambda company_id, data: lanyard_control.get_options(company_id, request.user))
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardControlStartView(views.View):
+    """POST /api/lanyard/control/start/ {method: "domain_email", local_part} — email a code; returns the profile"""
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(
+            request,
+            lanyard_schema.ControlStartSchema(),
+            lambda company_id, data: lanyard_control.start(company_id, request.user, data),
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardControlVerifyView(views.View):
+    """POST /api/lanyard/control/verify/ {code} — enter the code; returns the profile"""
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(
+            request,
+            lanyard_schema.ControlVerifySchema(),
+            lambda company_id, data: lanyard_control.verify(company_id, request.user, data),
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardControlHelpView(views.View):
+    """POST /api/lanyard/control/help/ {phone?, note?} — ask our team to call; returns the profile"""
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(
+            request,
+            lanyard_schema.ControlHelpSchema(),
+            lambda company_id, data: lanyard_control.request_call(company_id, request.user, data),
         )
 
 

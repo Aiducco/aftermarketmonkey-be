@@ -11,7 +11,7 @@ from django.views.decorators.csrf import csrf_exempt
 from common import exceptions as common_exceptions
 from src.api.schemas import lanyard as lanyard_schema
 from src.api.services import lanyard as lanyard_service
-from src.api.services import lanyard_certificates, lanyard_review
+from src.api.services import lanyard_certificates, lanyard_channels, lanyard_review
 from src.api.views.admin import _require_staff
 from src.api.views.lanyard import (
     _error_response,
@@ -132,6 +132,20 @@ class AdminLanyardFlagView(views.View):
             lanyard_schema.DecideFlagSchema(),
             lambda data: lanyard_review.decide_flag(profile_id, flag_id, request.user, data),
         )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class AdminLanyardChannelView(views.View):
+    """POST /api/admin/lanyard/<id>/channels/<channel_id>/ — verify, fail or reopen an online channel (CR-11)"""
+
+    def post(
+        self, request: http.HttpRequest, profile_id: int, channel_id: int, *args: typing.Any, **kwargs: typing.Any
+    ) -> http.HttpResponse:
+        def run(data: dict) -> dict:
+            lanyard_channels.staff_decide(profile_id, channel_id, request.user, data)
+            return lanyard_review.get_case(profile_id, request.user)
+
+        return _run(request, lanyard_schema.DecideChannelSchema(), run)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
