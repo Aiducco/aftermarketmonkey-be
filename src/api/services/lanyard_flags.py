@@ -25,7 +25,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from src import models as src_models
-from src.api.services import lanyard
+from src.api.services import lanyard, lanyard_ofac
 from src.api.services.lanyard import LanyardError
 
 logger = logging.getLogger(__name__)
@@ -208,6 +208,16 @@ def _matches(profile: src_models.LanyardProfile) -> list[dict]:
                     "details": {"check_key": check.check_key, "hits": len(hits)},
                 }
             )
+    # CR-9, the weekly SDN list (lanyard_ofac_refresh): one flag per listed entry and shop name.
+    for hit in lanyard_ofac.screen(profile):
+        found.append(
+            {
+                "kind": KIND_SANCTIONS,
+                "related_id": None,
+                "value": "{}:{}:{}".format(lanyard_ofac.SOURCE, hit["uid"], lanyard_ofac.name_key(hit["name"])),
+                "details": {"source": lanyard_ofac.SOURCE, **hit},
+            }
+        )
     # Stays open until our team clears it, or a new read finds the name (or the channel goes).
     for channel in profile.channels.all():
         if (channel.evidence or {}).get("name_mismatch"):

@@ -243,6 +243,30 @@ LANYARD_SITE_BUILDER_DOMAINS = [
 # CR-11 website read: domain age from RDAP. Only public addresses are read; the local stack allows private ones.
 LANYARD_RDAP_URL = os.environ.get("LANYARD_RDAP_URL", "https://rdap.org/domain/")
 LANYARD_WEBSITE_ALLOW_PRIVATE = os.environ.get("LANYARD_WEBSITE_ALLOW_PRIVATE", "").lower() in ("1", "true", "yes")
+# Days between scheduled re-checks (lanyard_rechecks), by check key (CR-9). Certificates run daily on their own.
+LANYARD_RECHECK_DAYS = {
+    "sanctions": 30,
+    "business_registration": 180,
+    "google_listing": 30,
+    "phone_line": 180,
+    "people_sanctions": 30,
+}
+# The Treasury SDN list, loaded weekly by lanyard_ofac_refresh and matched locally (primary names, then aliases).
+LANYARD_OFAC_SDN_URL = os.environ.get(
+    "LANYARD_OFAC_SDN_URL", "https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.CSV"
+)
+LANYARD_OFAC_ALT_URL = os.environ.get(
+    "LANYARD_OFAC_ALT_URL", "https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/ALT.CSV"
+)
+# What staff check photos against, shown on the case page's photos card.
+LANYARD_PHOTO_RUBRIC = [
+    "The storefront shows the business name, or a sign or vehicle that matches it.",
+    "The building matches the address: compare with Street View where there is coverage.",
+    "Inside or bay photos show real work: lifts, tools, tires or parts, not a stock photo (try a reverse image search).",
+    "Photos are recent: current signage, no seasonal mismatch with the upload date.",
+    "Nothing in a photo belongs to a different business (another name, logo or phone number).",
+    "Online stores: the fulfillment photos show stock or packing, not a home with nothing in it.",
+]
 # Google Places API (New), server-side key: business search, listing details and the listing check.
 GOOGLE_PLACES_API_KEY = os.environ.get("GOOGLE_PLACES_API_KEY", "")
 GOOGLE_PLACES_BASE_URL = os.environ.get("GOOGLE_PLACES_BASE_URL", "https://places.googleapis.com/v1")

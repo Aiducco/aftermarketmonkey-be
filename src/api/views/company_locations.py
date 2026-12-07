@@ -15,6 +15,7 @@ from common import utils as common_utils
 from src.api.schemas import company_locations as company_locations_schema
 from src.api.services import company_locations as company_locations_services
 from src.api.services import feature_flags as feature_flags_services
+from src.api.services import lanyard as lanyard_services
 from src.api.services import spaces as spaces_services
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,14 @@ class CompanyLocationsView(views.View):
         return _json_response({"message": "Location created", "data": data}, status=201)
 
 
+def _lanyard_main_changed(company_id: int, user: typing.Any, old_location_id: int | None) -> None:
+    """Lanyard follows a new main location (CR-8); a failure there never fails the Shop Locations save."""
+    try:
+        lanyard_services.on_main_location_changed(company_id, user, old_location_id)
+    except Exception:
+        logger.exception("Lanyard main location change failed for company %s", company_id)
+
+
 @method_decorator(csrf_exempt, name="dispatch")
 class CompanyLocationDetailView(views.View):
     """
@@ -132,11 +141,14 @@ class CompanyLocationDetailView(views.View):
         if not validated:
             return _json_response({"message": "No fields to update"}, status=400)
 
+        old_primary = lanyard_services.primary_location(company_id) if validated.get("is_primary") else None
         result = company_locations_services.update_company_location(
             company_id=company_id, location_id=location_id, **validated
         )
         if isinstance(result, str):
             return _json_response({"message": result}, status=404)
+        if validated.get("is_primary"):
+            _lanyard_main_changed(company_id, request.user, old_primary.id if old_primary else None)
         return _json_response({"message": "Location updated", "data": result})
 
     def delete(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
@@ -149,7 +161,10 @@ class CompanyLocationDetailView(views.View):
             return removed
 
         location_id = kwargs.get("id")
+        old_primary = lanyard_services.primary_location(company_id)
         err = company_locations_services.delete_company_location(company_id=company_id, location_id=location_id)
         if err:
             return _json_response({"message": err}, status=404)
+        if old_primary is not None and old_primary.id == int(location_id):
+            _lanyard_main_changed(company_id, request.user, old_primary.id)
         return _json_response({"message": "Location removed"})

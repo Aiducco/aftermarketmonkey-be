@@ -5,6 +5,7 @@ does, from the checks. Every action records who did it and writes an event."""
 
 import datetime
 
+from django.conf import settings
 from django.contrib.auth import models as auth_models
 from django.db import transaction
 from django.utils import timezone
@@ -18,6 +19,7 @@ from src.api.services import (
     lanyard_facts,
     lanyard_flags,
     lanyard_level4,
+    lanyard_registry,
 )
 from src.api.services.lanyard import LanyardError
 from src.domain import lanyard_lookups
@@ -307,6 +309,9 @@ def get_case(profile_id: int, staff: auth_models.User) -> dict:
         # CR-11: every online channel with what the read found (staff only), and how control stands.
         "channels": lanyard_channels.staff_payload(profile),
         "control": lanyard_control.staff_payload(profile),
+        # CR-9: the latest state registry snapshot; the rubric staff check photos against.
+        "registry_snapshot": lanyard_registry.staff_payload(profile),
+        "photo_rubric": list(settings.LANYARD_PHOTO_RUBRIC),
     }
     payload["issued_certificates"] = lanyard_certificates.admin_certificates(profile)
     return payload

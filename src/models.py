@@ -774,6 +774,45 @@ class LanyardRiskFlag(django_db_models.Model):
         indexes = [django_db_models.Index(fields=["status"], name="lanyard_riskflag_status")]
 
 
+class LanyardRegistrySnapshot(django_db_models.Model):
+    """What the state registry said about the business (CR-9), from a registration check's answer. A new row when
+    something differs from the last one; otherwise the last one's fetched_at moves (lanyard_registry)."""
+
+    profile = django_db_models.ForeignKey(
+        LanyardProfile, on_delete=django_db_models.CASCADE, related_name="registry_snapshots"
+    )
+    state = django_db_models.CharField(max_length=8, null=True, blank=True)
+    entity_number = django_db_models.CharField(max_length=64, null=True, blank=True)
+    status = django_db_models.CharField(max_length=64, null=True, blank=True)
+    formation_date = django_db_models.DateField(null=True, blank=True)
+    officers = django_db_models.JSONField(default=list, blank=True)
+    registered_agent = django_db_models.CharField(max_length=255, null=True, blank=True)
+    source_label = django_db_models.CharField(max_length=128, null=True, blank=True)
+    record = django_db_models.JSONField(default=dict, blank=True)
+    fetched_at = django_db_models.DateTimeField()
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "lanyard_registry_snapshots"
+        indexes = [django_db_models.Index(fields=["profile", "fetched_at"], name="lanyard_registry_profile")]
+
+
+class LanyardSanctionsEntry(django_db_models.Model):
+    """One name on the Treasury SDN list (a primary name or an alias), loaded weekly by lanyard_ofac_refresh and
+    matched locally against every shop's names (lanyard_ofac)."""
+
+    uid = django_db_models.IntegerField()  # the SDN entry number, shared by its aliases
+    name = django_db_models.CharField(max_length=512)
+    name_key = django_db_models.CharField(max_length=512, db_index=True)
+    sdn_type = django_db_models.CharField(max_length=32, null=True, blank=True)
+    programs = django_db_models.CharField(max_length=255, null=True, blank=True)
+    is_alias = django_db_models.BooleanField(default=False)
+    loaded_at = django_db_models.DateTimeField()
+
+    class Meta:
+        db_table = "lanyard_sanctions_entries"
+
+
 class LanyardFact(django_db_models.Model):
     """Something about the business that isn't a check (CR-2): its type, segments, services, where it sells, whether it
     keeps stock. One current row per key and source (and location, for a location's fact); a change writes a new

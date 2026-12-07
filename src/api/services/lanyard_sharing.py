@@ -20,6 +20,7 @@ from src.api.services import (
     lanyard_channels,
     lanyard_facts,
     lanyard_links,
+    lanyard_registry,
     lanyard_trade,
 )
 from src.api.services.lanyard import LanyardError
@@ -213,6 +214,8 @@ def brand_view(profile: src_models.LanyardProfile) -> dict:
             "entity_type": profile.entity_type,
             "registration_state": profile.registration_state,
             "founded_year": profile.founded_year,
+            # CR-9: from the state registry's formation date, once a registry answer gave one.
+            "age": lanyard_registry.business_age(profile),
             "shop_type": primary["location_type"] if primary else None,
             "city": primary["city"] if primary else (company.city or None),
             "state": primary["state"] if primary else (company.state_province or None),
@@ -238,6 +241,9 @@ def brand_view(profile: src_models.LanyardProfile) -> dict:
                 "state": location["state"],
                 "postal_code": location["postal_code"],
                 "location_type": location["location_type"],
+                # CR-8: every location's address is checked; brands see whether it has been.
+                "address_checked": (by_key.get((location["id"], lanyard.CHECK_ADDRESS)) is not None)
+                and by_key[(location["id"], lanyard.CHECK_ADDRESS)].status in lanyard.CHECK_OK,
                 "photos": [{"type": photo["type"], "file_url": photo["file_url"]} for photo in location["photos"]],
             }
             for location in locations
