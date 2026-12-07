@@ -120,6 +120,20 @@ class AdminLanyardNotVerifiedView(views.View):
         )
 
 
+@method_decorator(csrf_exempt, name="dispatch")
+class AdminLanyardFlagView(views.View):
+    """POST /api/admin/lanyard/<id>/flags/<flag_id>/ — clear or confirm a risk flag (a note is required)"""
+
+    def post(
+        self, request: http.HttpRequest, profile_id: int, flag_id: int, *args: typing.Any, **kwargs: typing.Any
+    ) -> http.HttpResponse:
+        return _run(
+            request,
+            lanyard_schema.DecideFlagSchema(),
+            lambda data: lanyard_review.decide_flag(profile_id, flag_id, request.user, data),
+        )
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Resale certificate forms
 

@@ -30,6 +30,7 @@ from src.api.views.admin_lanyard import (
     AdminLanyardCertificatePdfView,
     AdminLanyardCheckRerunView,
     AdminLanyardCheckView,
+    AdminLanyardFlagView,
     AdminLanyardNotVerifiedView,
     AdminLanyardQueueView,
     AdminLanyardRequestCloseView,
@@ -1053,6 +1054,11 @@ urlpatterns = [
         "admin/lanyard/<int:profile_id>/not-verified/",
         AdminLanyardNotVerifiedView.as_view(),
         name="admin_lanyard_not_verified",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/flags/<int:flag_id>/",
+        AdminLanyardFlagView.as_view(),
+        name="admin_lanyard_flag",
     ),
     path(
         "admin/lanyard/certificate-templates/",

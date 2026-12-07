@@ -373,6 +373,9 @@ def share(company_id: int, user: auth_models.User, provider_id: int, message: st
                 "Your Lanyard needs Level 1 first: confirm your email (see Overview)", ERROR_NOT_SUBMITTED, 409
             )
         raise LanyardError("Submit your Lanyard before you share it", ERROR_NOT_SUBMITTED, 409)
+    from src.api.services import lanyard_flags  # imports lanyard
+
+    lanyard_flags.require_no_open_flag(profile)
     now = timezone.now()
     row, _ = src_models.LanyardShare.objects.update_or_create(
         profile=profile,

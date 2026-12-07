@@ -19,6 +19,8 @@ class UpdateBusinessSchema(Schema):
     phone = fields.String(required=False, allow_none=True, validate=validate.Length(max=32))
     main_contact_id = fields.Integer(required=False, allow_none=True)
     ap_email = fields.Email(required=False, allow_none=True)
+    # Names the business also trades as (DBA); the service keeps up to 5.
+    dba_names = fields.List(fields.String(validate=validate.Length(max=255)), required=False, allow_none=True)
 
 
 class SetListingSchema(Schema):
@@ -96,6 +98,16 @@ class AskShopSchema(Schema):
 
     message = fields.String(required=True, validate=validate.Length(min=1, max=2000))
     check_id = fields.Integer(required=False, allow_none=True)
+
+
+class DecideFlagSchema(Schema):
+    """A reviewer clears or confirms a risk flag. Confirm says what it does: fail the related check (note_to_shop
+    required, never naming the other account) or close the profile. A note for the team is always required."""
+
+    action = fields.String(required=True, validate=validate.OneOf(["clear", "confirm"]))
+    outcome = fields.String(required=False, allow_none=True, validate=validate.OneOf(["fail_check", "close"]))
+    note = fields.String(required=True, validate=validate.Length(min=1, max=4000))
+    note_to_shop = fields.String(required=False, allow_none=True, validate=validate.Length(max=2000))
 
 
 class NotVerifiedSchema(Schema):
