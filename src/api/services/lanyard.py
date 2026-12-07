@@ -365,6 +365,7 @@ def _business_payload(profile: src_models.LanyardProfile, company: src_models.Co
         "entity_type": profile.entity_type,
         "ein_last4": profile.ein_last4,
         "registration_state": profile.registration_state,
+        "dba_names": profile.dba_names or [],
         "founded_year": profile.founded_year,
         "website": company.website,
         "phone": company.phone,
@@ -485,7 +486,7 @@ def _certificate_marks(
         confidence = None if key in confirmed else read_field.get("confidence")
         mark, note = None, None
         if key == "purchaser_name" and value:
-            if _names_match(value, company.name, profile.legal_name):
+            if _names_match(value, company.name, profile.legal_name, *(profile.dba_names or [])):
                 mark, note = "ok", "Matches your legal name"
             else:
                 mark, note = "warn", "Different from your legal name"
@@ -729,6 +730,8 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
         "level4": _level4_payload(profile, checks),
         "ladder": _ladder(profile, checks),
         "submit": _submit_payload(profile, checks),
+        # A risk flag is open (lanyard_flags): the shop only sees that we're checking something, never what.
+        "under_check": profile.risk_flags.filter(status=src_models.LanyardRiskFlag.STATUS_OPEN).exists(),
         "level_changed_at": _iso(profile.level_changed_at) if profile.level_changed_at else None,
     }
 
@@ -912,14 +915,22 @@ def update_business(company_id: int, user: auth_models.User, data: dict) -> dict
         if "main_contact_id" in data and data["main_contact_id"] != profile.main_contact_id:
             profile.main_contact_id = data["main_contact_id"]
             changed.append("main_contact_id")
+        if "dba_names" in data:
+            dba_names = _clean_dba_names(data["dba_names"], profile.legal_name, company.name)
+            if dba_names != (profile.dba_names or []):
+                profile.dba_names = dba_names
+                changed.append("dba_names")
         if ein_digits and ein_digits != _decrypt_ein(profile):
+            from src.api.services import lanyard_flags  # imports this module
+
             profile.ein_encrypted = _fernet().encrypt(ein_digits.encode()).decode()
             profile.ein_last4 = ein_digits[-4:]
+            profile.ein_hash = lanyard_flags.ein_hash(ein_digits)
             changed.append("ein")
         profile.save()
 
         # Listing checks compare names; a new trade or legal name runs them again on the stored listings (no call).
-        if {"trade_name", "legal_name"} & set(changed):
+        if {"trade_name", "legal_name", "dba_names"} & set(changed):
             for location in company_locations(company_id):
                 if location.google_place:
                     _run_listing_check(profile, location, location.google_place)
@@ -936,8 +947,40 @@ def update_business(company_id: int, user: auth_models.User, data: dict) -> dict
         if "legal_name" in changed or ("trade_name" in changed and not profile.legal_name):
             _flag_certificates(profile, user, "business name")
         log_event(profile, user, EVENT_BUSINESS_SAVED, fields=changed)
+    _refresh_flags(profile)
     _report_changes(profile, since, user)
     return profile_payload(profile, user)
+
+
+def _refresh_flags(profile: src_models.LanyardProfile) -> None:
+    """Risk flags compare this profile with other accounts (lanyard_flags); never breaks the save."""
+    from src.api.services import lanyard_flags  # imports this module
+
+    lanyard_flags.refresh(profile)
+
+
+DBA_NAMES_MAX = 5
+
+
+def _clean_dba_names(raw: list | None, legal_name: str | None, trade_name: str | None) -> list[str]:
+    """Up to 5 other names the business trades as: trimmed, no duplicates, none equal to the legal or trade name."""
+    if raw is None:
+        return []
+    names: list[str] = []
+    taken = {_name_key(legal_name), _name_key(trade_name)} - {""}
+    for value in raw:
+        name = _clean(value if isinstance(value, str) else None)
+        if not name:
+            continue
+        key = _name_key(name)
+        if key and key not in taken:
+            taken.add(key)
+            names.append(name[:255])
+    if len(names) > DBA_NAMES_MAX:
+        raise LanyardError(
+            "Add up to {} other names".format(DBA_NAMES_MAX), ERROR_INVALID_FIELD, 400, field="dba_names"
+        )
+    return names
 
 
 def _decrypt_ein(profile: src_models.LanyardProfile) -> str:
@@ -1079,7 +1122,7 @@ def _listing_result(
     company = profile.company
     parts = place.get("address_parts") or {}
     is_open = place.get("business_status") == "OPERATIONAL"
-    name_ok = _names_match(place.get("name"), company.name, profile.legal_name)
+    name_ok = _names_match(place.get("name"), company.name, profile.legal_name, *(profile.dba_names or []))
     address_known = bool(location.address1)
     address_ok = (not address_known) or _street_key(location.address1, location.postal_code) == _street_key(
         parts.get("address1"), parts.get("postal_code")
@@ -1173,6 +1216,7 @@ def set_listing(
         log_event(
             profile, user, EVENT_LISTING_LINKED, location_id=location.id, place_id=place["place_id"], filled=filled
         )
+    _refresh_flags(profile)
     _report_changes(profile, since, user)
     return profile_payload(profile, user)
 
@@ -1202,6 +1246,7 @@ def clear_listing(company_id: int, user: auth_models.User, location_id: int) -> 
                 },
             )
         log_event(profile, user, EVENT_LISTING_UNLINKED, location_id=location.id, place_id=old_place_id)
+    _refresh_flags(profile)
     _report_changes(profile, since, user)
     return profile_payload(profile, user)
 
@@ -1443,6 +1488,7 @@ def update_location(company_id: int, user: auth_models.User, location_id: int, d
         has_check = profile.checks.filter(location=location, check_key=CHECK_ADDRESS).exists()
         if address_changed or not has_check:
             _run_location_checks(profile, location)
+    _refresh_flags(profile)
     _report_changes(profile, since, user)
     return profile_payload(profile, user)
 
@@ -1494,6 +1540,7 @@ def create_location(company_id: int, user: auth_models.User, data: dict) -> dict
             filled=filled,
         )
         _run_location_checks(profile, location)
+    _refresh_flags(profile)
     _report_changes(profile, since, user)
     return profile_payload(profile, user)
 
@@ -1613,6 +1660,7 @@ def upload_document(
                 from src.api.services import lanyard_level4  # imports this module
 
                 lanyard_level4.on_location_change(profile, location)
+    _refresh_flags(profile)
     return profile_payload(profile, user)
 
 
@@ -1936,7 +1984,8 @@ def _cobalt_registration(
     record = facts.get("record") or {}
     found_status = (record.get("status") or "").lower()
     is_active = found_status == "active"
-    name_ok = bool(record) and bool(_name_key(legal_name)) and _name_key(record.get("name")) == _name_key(legal_name)
+    accepted = {_name_key(name) for name in [legal_name, *(profile.dba_names or [])]} - {""}
+    name_ok = bool(record) and bool(accepted) and _name_key(record.get("name")) in accepted
     state_ok = bool(record) and (record.get("state") or "").upper() == state.upper()
     notes = []
     if not facts.get("found"):
@@ -2012,6 +2061,8 @@ def _write_cobalt_result(
             fields.append("changed_at")
         current.save(update_fields=fields)
         log_event(profile, actor, EVENT_CHECK, check_key=check.check_key, status=status, provider=PROVIDER_COBALT)
+    if check.check_key in (CHECK_SANCTIONS, CHECK_PEOPLE_SANCTIONS):
+        _refresh_flags(profile)
 
 
 def submit_profile(company_id: int, user: auth_models.User, data: dict) -> dict:
@@ -2056,6 +2107,7 @@ def submit_profile(company_id: int, user: auth_models.User, data: dict) -> dict:
         )
         _write_level1_checks(profile, user)
         compute_level(profile, user)
+        _refresh_flags(profile)
         profile_id = profile.id
         transaction.on_commit(lambda: _notify_staff_in_background(profile_id, resubmit))
     return profile_payload(profile, user)
@@ -2522,7 +2574,25 @@ def _compute_level(profile: src_models.LanyardProfile, actor: auth_models.User |
         elif long_enough and profile.level == 4 and not failed4 and (held is None or held > now):
             level, hold4 = 4, held or now + datetime.timedelta(days=LEVEL_HOLD_DAYS)
 
-    if open_requests:
+    # Risk flags (lanyard_flags): while one is open the level can't rise (it can still drop); a flag our team
+    # confirmed with "close" keeps the shop Not verified at Level 1 at most.
+    from src.api.services import lanyard_flags  # imports this module
+
+    flag_open, flag_closed = lanyard_flags.level_effect(profile)
+    if flag_open and level > old[1]:
+        level = old[1]
+    if flag_closed:
+        level = min(level, 1)
+    if level < 4:
+        hold4 = None
+    if level < 3:
+        level3_since = None
+    if level < 2:
+        hold = None
+
+    if flag_closed:
+        status = Profile.STATUS_NOT_VERIFIED
+    elif open_requests:
         status = Profile.STATUS_NEEDS_INFO
     elif level >= 2 and hold is None:
         status = Profile.STATUS_VERIFIED
@@ -2548,7 +2618,11 @@ def _compute_level(profile: src_models.LanyardProfile, actor: auth_models.User |
                 profile=profile,
                 from_level=old[1],
                 to_level=level,
-                cause_check_keys=_level_cause(profile, old[1], level, checks, missing1, missing, level4_open, now),
+                cause_check_keys=(
+                    ["risk_flag"]
+                    if flag_closed and level < old[1]
+                    else _level_cause(profile, old[1], level, checks, missing1, missing, level4_open, now)
+                ),
                 actor=actor,
                 at=now,
             )

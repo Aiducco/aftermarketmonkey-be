@@ -10,7 +10,12 @@ from django.db import transaction
 from django.utils import timezone
 
 from src import models as src_models
-from src.api.services import lanyard, lanyard_certificates, lanyard_level4
+from src.api.services import (
+    lanyard,
+    lanyard_certificates,
+    lanyard_flags,
+    lanyard_level4,
+)
 from src.api.services.lanyard import LanyardError
 from src.domain import lanyard_lookups
 from src.integrations.services import lanyard_storage
@@ -19,6 +24,7 @@ Profile = src_models.LanyardProfile
 
 ERROR_NOT_ALLOWED = "not_allowed"
 
+TAB_FLAGS = "flags"
 TAB_IN_REVIEW = "in_review"
 TAB_NEEDS_INFO = "needs_info"
 TAB_CHANGED = "changed"
@@ -27,7 +33,7 @@ TAB_NOT_VERIFIED = "not_verified"
 # Level 3 shops with a Level 4 check waiting for a person (their status stays Verified, so they'd hide there).
 TAB_LEVEL4 = "level4"
 TAB_ALL = "all"
-TABS = [TAB_IN_REVIEW, TAB_NEEDS_INFO, TAB_CHANGED, TAB_LEVEL4, TAB_VERIFIED, TAB_NOT_VERIFIED, TAB_ALL]
+TABS = [TAB_FLAGS, TAB_IN_REVIEW, TAB_NEEDS_INFO, TAB_CHANGED, TAB_LEVEL4, TAB_VERIFIED, TAB_NOT_VERIFIED, TAB_ALL]
 
 ACTION_VERIFY = "verify"
 ACTION_FAIL = "fail"
@@ -69,7 +75,7 @@ def list_queue(tab: str) -> dict:
         Profile.objects.filter(submitted_at__isnull=False)
         .exclude(status=Profile.STATUS_DRAFT)
         .select_related("company")
-        .prefetch_related("checks", "requests")
+        .prefetch_related("checks", "requests", "risk_flags")
     )
     rows = [_queue_row(profile) for profile in profiles]
     counts = {name: sum(1 for row in rows if _in_tab(row, name)) for name in TABS}
@@ -84,6 +90,8 @@ def _in_tab(row: dict, tab: str) -> bool:
         return row["changed_checks"] > 0
     if tab == TAB_LEVEL4:
         return row["level4_open"] > 0
+    if tab == TAB_FLAGS:
+        return row["open_flags"] > 0
     return row["status"] == tab
 
 
@@ -96,6 +104,9 @@ def _queue_row(profile: src_models.LanyardProfile) -> dict:
     moments = [profile.submitted_at]
     moments += [check.changed_at for check in checks if check.changed_at]
     moments += [request.answered_at for request in answered]
+    moments += [
+        flag.opened_at for flag in profile.risk_flags.all() if flag.status == src_models.LanyardRiskFlag.STATUS_OPEN
+    ]
     return {
         "id": profile.id,
         "company_id": profile.company_id,
@@ -117,6 +128,9 @@ def _queue_row(profile: src_models.LanyardProfile) -> dict:
         ),
         "open_requests": len(open_requests),
         "answered_requests": len(answered),
+        "open_flags": sum(
+            1 for flag in profile.risk_flags.all() if flag.status == src_models.LanyardRiskFlag.STATUS_OPEN
+        ),
     }
 
 
@@ -261,6 +275,7 @@ def get_case(profile_id: int, staff: auth_models.User) -> dict:
         "can_mark_not_verified": profile.status != Profile.STATUS_NOT_VERIFIED
         and _can_mark_not_verified(checks, primary_id),
         "registry": lanyard_lookups.registry_search(profile.registration_state),
+        "flags": lanyard_flags.staff_flags(profile),
     }
     payload["issued_certificates"] = lanyard_certificates.admin_certificates(profile)
     return payload
@@ -400,6 +415,12 @@ def close_request(profile_id: int, request_id: int, staff: auth_models.User) -> 
         lanyard.log_event(profile, staff, EVENT_REQUEST_CLOSED, request_id=request.id)
         lanyard.compute_level(profile, staff)
     return get_case(profile.id, staff)
+
+
+def decide_flag(profile_id: int, flag_id: int, staff: auth_models.User, data: dict) -> dict:
+    """Clear or confirm a risk flag (lanyard_flags.decide), then the case as it is now."""
+    lanyard_flags.decide(_profile(profile_id).id, flag_id, staff, data)
+    return get_case(profile_id, staff)
 
 
 def mark_not_verified(profile_id: int, staff: auth_models.User, data: dict) -> dict:

@@ -682,6 +682,10 @@ class LanyardProfile(django_db_models.Model):
     # Fernet token (LANYARD_FERNET_KEY); only ein_last4 ever leaves the server.
     ein_encrypted = django_db_models.TextField(null=True, blank=True)
     ein_last4 = django_db_models.CharField(max_length=4, null=True, blank=True)
+    # HMAC-SHA256 of the 9 digits (lanyard_flags.ein_hash), so two profiles' EINs compare without decrypting either.
+    ein_hash = django_db_models.CharField(max_length=64, null=True, blank=True, db_index=True)
+    # Names the business also trades as (DBA), up to 5: name checks accept these too.
+    dba_names = django_db_models.JSONField(default=list, blank=True)
     registration_state = django_db_models.CharField(max_length=8, null=True, blank=True)
     founded_year = django_db_models.PositiveSmallIntegerField(null=True, blank=True)
     ap_email = django_db_models.CharField(max_length=255, null=True, blank=True)
@@ -729,6 +733,45 @@ class LanyardLevelHistory(django_db_models.Model):
     class Meta:
         db_table = "lanyard_level_history"
         indexes = [django_db_models.Index(fields=["profile", "at"], name="lanyard_levelhist_profile")]
+
+
+class LanyardRiskFlag(django_db_models.Model):
+    """Something on this profile also on another account (the same EIN, document, photo, phone, Google listing or
+    address), or a possible sanctions match. Staff only: the shop sees just that we're checking something. While one
+    is open the level can't rise and new sharing is paused; a person clears or confirms it (lanyard_flags). A cleared
+    flag stays cleared while its match_key is the same."""
+
+    STATUS_OPEN = "open"
+    STATUS_CLEARED = "cleared"
+    STATUS_CONFIRMED = "confirmed"
+    OUTCOME_FAIL_CHECK = "fail_check"
+    OUTCOME_CLOSE = "close"
+
+    profile = django_db_models.ForeignKey(LanyardProfile, on_delete=django_db_models.CASCADE, related_name="risk_flags")
+    kind = django_db_models.CharField(max_length=32)
+    related_profile = django_db_models.ForeignKey(
+        LanyardProfile, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    details = django_db_models.JSONField(default=dict, blank=True)
+    match_key = django_db_models.CharField(max_length=128)
+    status = django_db_models.CharField(max_length=16, default=STATUS_OPEN)
+    # Confirmed only: fail the related check, or close the profile (Not verified, Level 1 at most).
+    outcome = django_db_models.CharField(max_length=16, null=True, blank=True)
+    opened_at = django_db_models.DateTimeField()
+    decided_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    decided_at = django_db_models.DateTimeField(null=True, blank=True)
+    note_internal = django_db_models.TextField(null=True, blank=True)
+
+    class Meta:
+        db_table = "lanyard_risk_flags"
+        constraints = [
+            django_db_models.UniqueConstraint(
+                fields=["profile", "kind", "match_key"], name="lanyard_riskflag_profile_kind_match"
+            )
+        ]
+        indexes = [django_db_models.Index(fields=["status"], name="lanyard_riskflag_status")]
 
 
 class LanyardDocument(django_db_models.Model):
