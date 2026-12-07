@@ -153,8 +153,8 @@ CHECK_OK = (CHECK_PASSED, CHECK_VERIFIED)
 LEVEL_HOLD_DAYS = 14
 
 # Level 3, Verified trade: Level 2 plus the trade check, written by refresh_trade from lanyard_trade.level3_proof.
-# Passed while a proof holds and there is an order in the last 60 days; Expired when the proof is there but the last
-# order is older; Not provided when there is no proof yet. Never set by a person.
+# Passed while a proof holds and there is an order in the last 90 days, or a dealer approval under 90 days old;
+# Expired when the proof is there but neither holds; Not provided when there is no proof yet. Never set by a person.
 CHECK_TRADE = "trade"
 # People (step 6.3), written by lanyard_people; part of Level 4.
 CHECK_PEOPLE_MATCH = "people_match"
@@ -383,16 +383,25 @@ def company_locations(company_id: int) -> list[src_models.CompanyLocation]:
     return [primary] + list(others.exclude(id=primary.id))
 
 
-def _check_payload(check: src_models.LanyardCheck, submitted_at: datetime.datetime | None = None) -> dict:
-    """What the shop sees of a check: status, when and the note meant for it (never the internal note). `changed`:
-    the checked value changed after the last submit, so we check it again."""
+def _check_payload(
+    check: src_models.LanyardCheck,
+    submitted_at: datetime.datetime | None = None,
+    profile: src_models.LanyardProfile | None = None,
+) -> dict:
+    """What the shop sees of a check: status, when, where the answer came from and what it found, and the note meant
+    for it. Never the evidence itself or the internal note (lanyard_sources). `changed`: the checked value changed
+    after the last submit, so we check it again."""
+    from src.api.services import lanyard_sources  # imports this module
+
     return {
         "status": check.status,
         "changed": bool(check.changed_at and submitted_at and check.changed_at >= submitted_at),
         "checked_at": _iso(check.checked_at) if check.checked_at else None,
+        "verified_by_team": lanyard_sources.verified_by_team(check),
+        "source_label": lanyard_sources.source_label(profile or check.profile, check),
+        "result_summary": lanyard_sources.result_summary(check),
+        "details": lanyard_sources.details(check),
         "note": check.note_to_shop,
-        # Never what a screening of a person found.
-        "evidence": None if check.check_key == CHECK_PEOPLE_SANCTIONS else check.evidence,
         # A scheduled re-check found something different (lanyard_alerts): the Overview lists it as a to-do. Never for
         # sanctions, which the shop only sees as in review.
         "found_on_recheck": bool(
@@ -423,6 +432,7 @@ def _location_payload(
     documents: list[src_models.LanyardDocument],
     checks: list[src_models.LanyardCheck],
     submitted_at: datetime.datetime | None = None,
+    profile: src_models.LanyardProfile | None = None,
 ) -> dict:
     # Newest photo of each kind wins; older files stay for the record.
     photos = []
@@ -450,7 +460,9 @@ def _location_payload(
         "address_checked_at": _iso(location.address_checked_at) if location.address_checked_at else None,
         "photos": photos,
         "checks": {
-            check.check_key: _check_payload(check, submitted_at) for check in checks if check.location_id == location.id
+            check.check_key: _check_payload(check, submitted_at, profile)
+            for check in checks
+            if check.location_id == location.id
         },
     }
     payload["status"], payload["missing"] = _location_status(payload)
@@ -677,7 +689,7 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
     documents = list(profile.documents.order_by("-created_at", "-id"))
     checks = list(profile.checks.all())
     locations = [
-        _location_payload(location, index == 0, documents, checks, profile.submitted_at)
+        _location_payload(location, index == 0, documents, checks, profile.submitted_at, profile)
         for index, location in enumerate(company_locations(profile.company_id))
     ]
     certificates = _certificates(profile, documents, locations)
@@ -712,7 +724,7 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
         "members": _members(profile.company_id),
         "people": _people_payload(profile),
         "checks": {
-            check.check_key: _check_payload(check, profile.submitted_at)
+            check.check_key: _check_payload(check, profile.submitted_at, profile)
             for check in checks
             if check.location_id is None and check.check_key != CHECK_TRADE
         },

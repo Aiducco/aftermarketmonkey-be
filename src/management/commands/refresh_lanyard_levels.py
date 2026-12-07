@@ -1,8 +1,8 @@
 """
 Lanyard Level 3 (Verified trade), once a day: re-reads every submitted Lanyard's trade proof
 (src.api.services.lanyard.refresh_trade) and recomputes its level. A shop gains Level 3 when a distributor account
-turns 3 months old or its orders reach 3 months; it drops back to Level 2 when there has been no order in 60 days or
-its proof ended. Level 3 shops get their Level 4 checks started, and a shop reaches Level 4 here on its 90th day
+turns 3 months old or its orders reach 3 months; it drops back to Level 2 when there has been no order in 90 days
+(and no dealer approval in 90 days) or its proof ended. Level 3 shops get their Level 4 checks started, and a shop reaches Level 4 here on its 90th day
 at Level 3 when the rest is settled. Both are logged on the Lanyard (level_changed) and the shop's Owners and Admins are emailed.
 
 Idempotent: an unchanged proof writes nothing new. --company <id> runs one shop.

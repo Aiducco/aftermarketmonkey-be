@@ -148,7 +148,7 @@ def brand_view(profile: src_models.LanyardProfile) -> dict:
     documents = list(profile.documents.order_by("-created_at", "-id"))
     checks = list(profile.checks.all())
     locations = [
-        lanyard._location_payload(location, index == 0, documents, checks, profile.submitted_at)
+        lanyard._location_payload(location, index == 0, documents, checks, profile.submitted_at, profile)
         for index, location in enumerate(lanyard.company_locations(profile.company_id))
     ]
     by_key = {(check.location_id, check.check_key): check for check in checks}

@@ -221,6 +221,8 @@ DIRECT_BRANDS_STAGING_ORDER_EMAIL = os.environ.get("DIRECT_BRANDS_STAGING_ORDER_
 # pending for our review and the shop is never blocked.
 # Fernet key (urlsafe base64, 32 bytes) that encrypts EINs at rest; "" refuses to store an EIN.
 LANYARD_FERNET_KEY = os.environ.get("LANYARD_FERNET_KEY", "")
+# Level 3 holds while there is an order in this many days (levels review CR-4).
+LANYARD_TRADE_CURRENT_DAYS = int(os.environ.get("LANYARD_TRADE_CURRENT_DAYS", "90"))
 # Google Places API (New), server-side key: business search, listing details and the listing check.
 GOOGLE_PLACES_API_KEY = os.environ.get("GOOGLE_PLACES_API_KEY", "")
 GOOGLE_PLACES_BASE_URL = os.environ.get("GOOGLE_PLACES_BASE_URL", "https://places.googleapis.com/v1")
