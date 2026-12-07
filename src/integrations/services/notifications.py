@@ -381,6 +381,7 @@ _DIRECT_BRAND_EMAILS = {
     ),
     src_enums.NotificationEmailType.DIRECT_BRAND_STAFF_NOTICE: ("direct_brand_staff_notice_email", "{subject}"),
     src_enums.NotificationEmailType.LANYARD_SHOP_UPDATE: ("lanyard_shop_update_email", "{subject}"),
+    src_enums.NotificationEmailType.LANYARD_BRAND_ALERT: ("lanyard_shop_update_email", "{subject}"),
 }
 
 

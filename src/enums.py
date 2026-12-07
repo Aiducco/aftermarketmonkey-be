@@ -242,6 +242,8 @@ class NotificationEmailType(enum.Enum):
     DIRECT_BRAND_STAFF_NOTICE = 11
     # Lanyard review results to the shop (src.api.services.lanyard).
     LANYARD_SHOP_UPDATE = 12
+    # A shop that shares its Lanyard with a brand dropped a level (src.api.services.lanyard_alerts).
+    LANYARD_BRAND_ALERT = 13
 
 
 class NotificationEmailStatus(enum.Enum):
