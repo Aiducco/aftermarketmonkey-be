@@ -156,13 +156,12 @@ def _staff_check(
 
 
 def _can_rerun(check: src_models.LanyardCheck) -> bool:
-    """Cobalt's checks can run again while open (a settled one is reopened first)."""
-    return (
-        lanyard.cobalt.is_configured()
-        and check.location_id is None
-        and check.check_key in lanyard.COBALT_CHECKS
-        and check.status in _OPEN_CHECK
-    )
+    """Cobalt's checks and the phone line can run again while open (a settled one is reopened first)."""
+    if check.location_id is not None or check.status not in _OPEN_CHECK:
+        return False
+    if check.check_key == lanyard.CHECK_PHONE_LINE:
+        return lanyard.twilio_lookup.is_configured()
+    return lanyard.cobalt.is_configured() and check.check_key in lanyard.COBALT_CHECKS
 
 
 def _staff_request(request: src_models.LanyardRequest) -> dict:
@@ -293,14 +292,23 @@ RERUN_WAIT_SECONDS = 20
 
 
 def rerun_check(profile_id: int, check_id: int, staff: auth_models.User) -> dict:
-    """Runs an open registry, EIN or sanctions check through Cobalt again, while the reviewer waits (a slow state
-    search stays pending with its retry id; running it again collects it at no extra cost)."""
-    if not lanyard.cobalt.is_configured():
-        raise LanyardError("Cobalt isn't set up", lanyard.ERROR_NOT_CONFIGURED, 503)
+    """Runs an open registry, EIN or sanctions check through Cobalt again, or the phone line through Twilio, while the
+    reviewer waits (a slow state search stays pending with its retry id; running it again collects it at no extra
+    cost)."""
     profile = _profile(profile_id)
     check = profile.checks.filter(id=check_id).first()
     if check is None:
         raise LanyardError("Check not found", lanyard.ERROR_NOT_FOUND, 404)
+    if check.check_key == lanyard.CHECK_PHONE_LINE and check.location_id is None:
+        if not lanyard.twilio_lookup.is_configured():
+            raise LanyardError("Twilio isn't set up", lanyard.ERROR_NOT_CONFIGURED, 503)
+        if not _can_rerun(check):
+            raise LanyardError("Only an open phone check runs again", ERROR_NOT_ALLOWED, 409)
+        lanyard._run_phone_check(profile, force=True)
+        lanyard.compute_level(profile, staff)
+        return get_case(profile.id, staff)
+    if not lanyard.cobalt.is_configured():
+        raise LanyardError("Cobalt isn't set up", lanyard.ERROR_NOT_CONFIGURED, 503)
     if not _can_rerun(check):
         raise LanyardError("Only an open registry, EIN or sanctions check runs again", ERROR_NOT_ALLOWED, 409)
     if check.status != lanyard.CHECK_PENDING:

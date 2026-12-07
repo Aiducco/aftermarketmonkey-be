@@ -32,6 +32,7 @@ from src.integrations.services import (
     lanyard_storage,
     notifications,
     smarty,
+    twilio_lookup,
 )
 
 logger = logging.getLogger(__name__)
@@ -132,12 +133,18 @@ PROVIDER_STATE_REGISTRY = "state_registry"
 CHECK_BUSINESS_REGISTRATION = "business_registration"
 CHECK_EIN = "ein"
 CHECK_SANCTIONS = "sanctions"
+# The business phone (General Info's phone) is a landline or mobile, not an internet number: Twilio line type, a person
+# for anything else (step 6).
+CHECK_PHONE_LINE = "phone_line"
+# The location's three photos show a real shop: a person looks (step 6). The value checked is the three photo ids, so
+# a replaced photo is looked at again.
+CHECK_PHOTOS = "photos"
 PROVIDER_MANUAL = "manual"
 
 # Level 2, Verified business: every one of these Passed or Verified. Business checks, plus the main location's checks;
 # other locations never block.
-LEVEL2_BUSINESS_CHECKS = [CHECK_BUSINESS_REGISTRATION, CHECK_EIN, CHECK_SANCTIONS]
-LEVEL2_LOCATION_CHECKS = [CHECK_ADDRESS, CHECK_GOOGLE_LISTING, CHECK_RESALE_PERMIT]
+LEVEL2_BUSINESS_CHECKS = [CHECK_BUSINESS_REGISTRATION, CHECK_EIN, CHECK_SANCTIONS, CHECK_PHONE_LINE]
+LEVEL2_LOCATION_CHECKS = [CHECK_ADDRESS, CHECK_GOOGLE_LISTING, CHECK_RESALE_PERMIT, CHECK_PHOTOS]
 CHECK_OK = (CHECK_PASSED, CHECK_VERIFIED)
 LEVEL_HOLD_DAYS = 14
 
@@ -791,6 +798,8 @@ def update_business(company_id: int, user: auth_models.User, data: dict) -> dict
             for location in company_locations(company_id):
                 if location.google_place:
                     _run_listing_check(profile, location, location.google_place)
+        if "phone" in changed and profile.submitted_at:
+            _run_phone_check(profile)
         # After submit, a new legal name, entity, state or EIN goes back to a person.
         if profile.submitted_at and {"legal_name", "entity_type", "registration_state", "ein"} & set(changed):
             _queue_business_checks(profile)
@@ -1134,6 +1143,92 @@ def _run_address_check(profile: src_models.LanyardProfile, location: src_models.
     log_event(profile, None, EVENT_CHECK, check_key=CHECK_ADDRESS, location_id=location.id, status=status)
 
 
+def _newest_photos(location: src_models.CompanyLocation) -> dict[str, int]:
+    """The newest photo id of each kind at a location."""
+    newest: dict[str, int] = {}
+    rows = src_models.LanyardDocument.objects.filter(location=location, type__in=PHOTO_TYPES).order_by(
+        "-created_at", "-id"
+    )
+    for document_type, document_id in rows.values_list("type", "id"):
+        newest.setdefault(document_type, document_id)
+    return newest
+
+
+def _run_photos_check(profile: src_models.LanyardProfile, location: src_models.CompanyLocation) -> None:
+    """Photos show a real shop (Level 2 on the main location): once all three are there a person looks. A replaced
+    photo changes the value checked, so after submit it is looked at again (_write_check marks it changed). Nothing is
+    written until all three are there; an unchanged set keeps its state."""
+    newest = _newest_photos(location)
+    if len(newest) < len(PHOTO_TYPES):
+        return
+    value = {photo_type: newest[photo_type] for photo_type in PHOTO_TYPES}
+    existing = profile.checks.filter(location=location, check_key=CHECK_PHOTOS).first()
+    if existing and existing.value_checked == value:
+        return
+    _write_check(
+        profile,
+        location.id,
+        CHECK_PHOTOS,
+        {
+            "level": 2,
+            "status": CHECK_NEEDS_REVIEW,
+            "provider": PROVIDER_MANUAL,
+            "value_checked": value,
+            "evidence": None,
+            "checked_by": None,
+            "checked_at": None,
+            "note_to_shop": None,
+        },
+    )
+    log_event(profile, None, EVENT_CHECK, check_key=CHECK_PHOTOS, location_id=location.id, status=CHECK_NEEDS_REVIEW)
+
+
+def _run_phone_check(profile: src_models.LanyardProfile, force: bool = False) -> None:
+    """Business phone is a landline or mobile (Level 2). Twilio answers once per number: the answer is kept on the
+    check with the number, so an unchanged number is never looked up again (force: a reviewer's rerun). Without Twilio,
+    or when it fails, the check waits for our review and never blocks the shop."""
+    company = profile.company
+    number = twilio_lookup.e164(company.phone)
+    existing = profile.checks.filter(location__isnull=True, check_key=CHECK_PHONE_LINE).first()
+    value = {"phone": number}
+    if number is None:
+        status, note, result, provider = CHECK_NOT_PROVIDED, "Add your business phone in Business.", None, None
+    else:
+        result = None
+        if not force and existing and existing.value_checked == value and existing.evidence:
+            return
+        provider = "twilio" if twilio_lookup.is_configured() else None
+        if provider:
+            try:
+                result = twilio_lookup.line_type(number)
+            except twilio_lookup.TwilioLookupError:
+                result = None
+        if result is None:
+            status, note = CHECK_PENDING, None
+        elif not result["valid"]:
+            status, note = CHECK_NEEDS_REVIEW, "We couldn't find this number. Check it in Business."
+        elif result["line_type"] in twilio_lookup.PASS_TYPES:
+            status, note = CHECK_PASSED, None
+        else:
+            status, note = CHECK_NEEDS_REVIEW, "This looks like an internet or toll-free number; we'll take a look."
+    _write_check(
+        profile,
+        None,
+        CHECK_PHONE_LINE,
+        {
+            "level": 2,
+            "status": status,
+            "provider": provider,
+            "value_checked": value,
+            "evidence": result,
+            "checked_by": None,
+            "checked_at": timezone.now() if result else None,
+            "note_to_shop": note,
+        },
+    )
+    log_event(profile, None, EVENT_CHECK, check_key=CHECK_PHONE_LINE, status=status)
+
+
 def _clean_address(data: dict) -> dict:
     """The address fields sent, trimmed and validated (US state, 5 or 9 digit ZIP, required ones not blank)."""
     cleaned = {key: _clean(data.get(key)) for key in _ADDRESS_FIELDS if key in data}
@@ -1362,6 +1457,8 @@ def upload_document(
         )
         if will_read:
             transaction.on_commit(lambda: _read_in_background(document.id))
+        if document_type in PHOTO_TYPES:
+            _run_photos_check(profile, location)
     return profile_payload(profile, user)
 
 
@@ -1559,6 +1656,10 @@ def _run_submit_checks(profile: src_models.LanyardProfile, payload: dict) -> Non
             _run_address_check(profile, location)
         if CHECK_GOOGLE_LISTING not in keys and not location.google_place_id:
             _write_check(profile, location.id, CHECK_GOOGLE_LISTING, {"level": 2, "status": CHECK_NOT_PROVIDED})
+        if CHECK_PHOTOS not in keys:
+            _run_photos_check(profile, location)
+    if not profile.checks.filter(location__isnull=True, check_key=CHECK_PHONE_LINE).exists():
+        _run_phone_check(profile)
     certificate_ids = [
         certificate["id"]
         for certificate in payload["certificates"]
@@ -1843,6 +1944,8 @@ CHECK_LABELS = {
     CHECK_ADDRESS: "Commercial address, not a mailbox store",
     CHECK_GOOGLE_LISTING: "Google listing at that address, open",
     CHECK_RESALE_PERMIT: "Valid resale certificate or permit",
+    CHECK_PHONE_LINE: "Business phone is a landline or mobile",
+    CHECK_PHOTOS: "Photos show a real shop",
     CHECK_TRADE: "Buys parts regularly",
 }
 

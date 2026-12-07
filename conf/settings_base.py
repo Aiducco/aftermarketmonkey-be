@@ -228,6 +228,10 @@ GOOGLE_PLACES_BASE_URL = os.environ.get("GOOGLE_PLACES_BASE_URL", "https://place
 SMARTY_AUTH_ID = os.environ.get("SMARTY_AUTH_ID", "")
 SMARTY_AUTH_TOKEN = os.environ.get("SMARTY_AUTH_TOKEN", "")
 SMARTY_BASE_URL = os.environ.get("SMARTY_BASE_URL", "https://us-street.api.smarty.com")
+# Twilio Lookup v2 (line type) for Lanyard's phone check. Unset: the phone check waits for our review.
+TWILIO_ACCOUNT_SID = os.environ.get("TWILIO_ACCOUNT_SID", "")
+TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN", "")
+TWILIO_LOOKUP_BASE_URL = os.environ.get("TWILIO_LOOKUP_BASE_URL", "https://lookups.twilio.com")
 # Private storage for certificates and photos. A bucket (any S3-compatible service) in staging and production; a
 # local folder for development, served through signed links on LANYARD_FILE_BASE_URL (this API's origin).
 LANYARD_S3_BUCKET = os.environ.get("LANYARD_S3_BUCKET", "")
