@@ -224,6 +224,10 @@ LANYARD_FERNET_KEY = os.environ.get("LANYARD_FERNET_KEY", "")
 # Google Places API (New), server-side key: business search, listing details and the listing check.
 GOOGLE_PLACES_API_KEY = os.environ.get("GOOGLE_PLACES_API_KEY", "")
 GOOGLE_PLACES_BASE_URL = os.environ.get("GOOGLE_PLACES_BASE_URL", "https://places.googleapis.com/v1")
+# Street View Static API on the same Google key (Level 4: the address next to the shop's storefront photo).
+GOOGLE_STREETVIEW_BASE_URL = os.environ.get(
+    "GOOGLE_STREETVIEW_BASE_URL", "https://maps.googleapis.com/maps/api/streetview"
+)
 # Smarty US Street Address API: commercial or residential, and mailbox store, for the address check.
 SMARTY_AUTH_ID = os.environ.get("SMARTY_AUTH_ID", "")
 SMARTY_AUTH_TOKEN = os.environ.get("SMARTY_AUTH_TOKEN", "")

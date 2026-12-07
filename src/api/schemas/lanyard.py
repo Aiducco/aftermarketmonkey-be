@@ -140,3 +140,15 @@ class PersonSchema(Schema):
     is_officer = fields.Boolean(required=False)
     ownership_percent = fields.Integer(required=False, allow_none=True, strict=True)
     email = fields.String(required=False, allow_none=True, validate=validate.Length(max=254))
+
+
+class WebsiteCodeSchema(Schema):
+    """Level 4: an address on the shop's website domain to send the code to."""
+
+    email = fields.String(required=True, validate=validate.Length(max=254))
+
+
+class WebsiteConfirmSchema(Schema):
+    """Level 4: the code the shop got by email."""
+
+    code = fields.String(required=True, validate=validate.Length(max=12))

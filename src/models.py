@@ -698,6 +698,10 @@ class LanyardProfile(django_db_models.Model):
     attested_at = django_db_models.DateTimeField(null=True, blank=True)
     # A Level 2 shop whose checked detail changed keeps Level 2 until then while we look again (14 days).
     level_hold_until = django_db_models.DateTimeField(null=True, blank=True)
+    # Level 4 (step 6.5): since when the shop has held Level 3 without a break (Level 4 needs 90 days), and the same
+    # 14-day hold as Level 2 for a Level 4 shop whose Level 4 check is back in review.
+    level3_since = django_db_models.DateTimeField(null=True, blank=True)
+    level4_hold_until = django_db_models.DateTimeField(null=True, blank=True)
     created_at = django_db_models.DateTimeField(auto_now_add=True)
     updated_at = django_db_models.DateTimeField(auto_now=True)
 
@@ -1004,6 +1008,29 @@ class LanyardPerson(django_db_models.Model):
     class Meta:
         db_table = "lanyard_people"
         indexes = [django_db_models.Index(fields=["profile", "id"], name="lanyard_person_profile")]
+
+
+class LanyardWebsiteCode(django_db_models.Model):
+    """A code we emailed to an address on the shop's own website domain (Level 4, "Controls its website"). Only the
+    hash is kept. The newest row for a profile is the live one; confirmed_at is set when the shop enters it."""
+
+    profile = django_db_models.ForeignKey(
+        LanyardProfile, on_delete=django_db_models.CASCADE, related_name="website_codes"
+    )
+    email = django_db_models.CharField(max_length=254)
+    domain = django_db_models.CharField(max_length=253)
+    code_hash = django_db_models.CharField(max_length=64)
+    attempts = django_db_models.PositiveSmallIntegerField(default=0)
+    expires_at = django_db_models.DateTimeField()
+    confirmed_at = django_db_models.DateTimeField(null=True, blank=True)
+    sent_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "lanyard_website_codes"
+        indexes = [django_db_models.Index(fields=["profile", "created_at"], name="lanyard_webcode_profile")]
 
 
 class LanyardBrandAlert(django_db_models.Model):
