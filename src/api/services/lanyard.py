@@ -46,6 +46,7 @@ ERROR_PROVIDER = "provider_error"
 ERROR_INCOMPLETE = "incomplete"
 ERROR_ALREADY_SUBMITTED = "already_submitted"
 ERROR_RATE_LIMITED = "rate_limited"
+ERROR_OPEN_QUESTIONS = "open_questions"
 
 PART_BUSINESS = "business"
 PART_LOCATION = "location"
@@ -114,6 +115,7 @@ EVENT_DOCUMENT_READ = "document_read"
 EVENT_DOCUMENT_CONFIRMED = "document_confirmed"
 EVENT_TAX_DETAILS_SAVED = "tax_details_saved"
 EVENT_SUBMITTED = "submitted"
+EVENT_RESUBMITTED = "resubmitted"
 
 # Check states (build plan, "Check states").
 CHECK_PENDING = "pending"
@@ -726,7 +728,48 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
         "level2_missing": level2_missing(profile, checks),
         "level4": _level4_payload(profile, checks),
         "ladder": _ladder(profile, checks),
+        "submit": _submit_payload(profile, checks),
         "level_changed_at": _iso(profile.level_changed_at) if profile.level_changed_at else None,
+    }
+
+
+def _fix_first(profile: src_models.LanyardProfile, checks: list) -> list[dict]:
+    """The Level 2 checks we failed (or that expired) and that the shop hasn't changed since: what it must fix before
+    it can send its Lanyard for review again."""
+    by_key = {(check.location_id, check.check_key): check for check in checks}
+    labels = {location.id: location.label for location in company_locations(profile.company_id)}
+    items = []
+    for item in level2_missing(profile, checks):
+        if item["status"] not in CHECK_SETTLED_BAD:
+            continue
+        check = by_key.get((item["location_id"], item["check_key"]))
+        items.append(
+            {
+                "key": item["check_key"],
+                "location_id": item["location_id"],
+                "label": CHECK_LABELS.get(item["check_key"], item["check_key"]),
+                "where": labels.get(item["location_id"], "Business") if item["location_id"] else "Business",
+                "status": item["status"],
+                "note": check.note_to_shop if check else None,
+            }
+        )
+    return items
+
+
+def _submit_payload(profile: src_models.LanyardProfile, checks: list) -> dict:
+    """What Review and submit needs beyond the parts: questions still to answer, what to fix before sending it for
+    review again (Not verified), the Level 1 checks that keep a submitted shop at Level 0, and the last resubmit."""
+    resubmitted = profile.events.filter(action=EVENT_RESUBMITTED).order_by("-at").first()
+    fix_first = _fix_first(profile, checks) if profile.submitted_at else []
+    return {
+        "open_questions": profile.requests.filter(answered_at__isnull=True, closed_at__isnull=True).count(),
+        "fix_first": fix_first,
+        "can_resubmit": profile.status == src_models.LanyardProfile.STATUS_NOT_VERIFIED and not fix_first,
+        "level1_missing": [
+            {"key": item["check_key"], "label": CHECK_LABELS.get(item["check_key"], item["check_key"])}
+            for item in (level1_missing(profile, checks) if profile.submitted_at else [])
+        ],
+        "resubmitted_at": _iso(resubmitted.at) if resubmitted else None,
     }
 
 
@@ -1973,7 +2016,9 @@ def _write_cobalt_result(
 
 def submit_profile(company_id: int, user: auth_models.User, data: dict) -> dict:
     """Owner or Admin sends the Lanyard for review: every part must be done and the shop confirms it may act for the
-    business. Sets In review and Level 1, writes the checks a person settles, logs it and tells our staff."""
+    business. Sets In review, writes the checks a person settles, logs it and tells our staff; the level follows.
+    A Not verified shop sends it again the same way once nothing we failed is left unfixed (the first submit date
+    stays). While we wait for an answer to our question, the answer is what moves it on, not a submit."""
     require_editor(user, company_id)
     if not data.get("attest"):
         raise LanyardError("Confirm that you can act for the business", ERROR_INVALID_FIELD, 400, field="attest")
@@ -1982,6 +2027,18 @@ def submit_profile(company_id: int, user: auth_models.User, data: dict) -> dict:
         profile = src_models.LanyardProfile.objects.select_for_update().get(id=profile.id)
         if profile.status in (src_models.LanyardProfile.STATUS_IN_REVIEW, src_models.LanyardProfile.STATUS_VERIFIED):
             raise LanyardError("Your Lanyard is already submitted", ERROR_ALREADY_SUBMITTED, 409)
+        if profile.requests.filter(answered_at__isnull=True, closed_at__isnull=True).exists():
+            raise LanyardError("Answer our questions first: your answer sends it back to us", ERROR_OPEN_QUESTIONS, 409)
+        resubmit = profile.submitted_at is not None
+        if resubmit:
+            fix_first = _fix_first(profile, list(profile.checks.all()))
+            if fix_first:
+                raise LanyardError(
+                    "Fix this first: {}".format("; ".join("{} ({})".format(i["label"], i["where"]) for i in fix_first)),
+                    ERROR_INCOMPLETE,
+                    400,
+                    field="fix_first",
+                )
         payload = profile_payload(profile, user)
         missing = [part["key"] for part in payload["parts"] if part["status"] != PART_DONE]
         if missing:
@@ -1989,31 +2046,36 @@ def submit_profile(company_id: int, user: auth_models.User, data: dict) -> dict:
         _run_submit_checks(profile, payload)
         now = timezone.now()
         profile.status = src_models.LanyardProfile.STATUS_IN_REVIEW
-        profile.submitted_at = now
-        profile.submitted_by = user
+        if not resubmit:
+            profile.submitted_at = now
+            profile.submitted_by = user
         profile.attested_at = now
         profile.save()
-        log_event(profile, user, EVENT_SUBMITTED, locations=len(payload["locations"]))
+        log_event(
+            profile, user, EVENT_RESUBMITTED if resubmit else EVENT_SUBMITTED, locations=len(payload["locations"])
+        )
         _write_level1_checks(profile, user)
         compute_level(profile, user)
         profile_id = profile.id
-        transaction.on_commit(lambda: _notify_staff_in_background(profile_id))
+        transaction.on_commit(lambda: _notify_staff_in_background(profile_id, resubmit))
     return profile_payload(profile, user)
 
 
-def _notify_staff_in_background(profile_id: int) -> None:
-    thread = threading.Thread(target=_notify_staff, args=(profile_id,), daemon=True)
+def _notify_staff_in_background(profile_id: int, resubmit: bool = False) -> None:
+    thread = threading.Thread(target=_notify_staff, args=(profile_id, resubmit), daemon=True)
     thread.start()
 
 
-def _notify_staff(profile_id: int) -> None:
+def _notify_staff(profile_id: int, resubmit: bool = False) -> None:
     """Emails our support list that a Lanyard waits for review, with what needs a person."""
     try:
         profile = src_models.LanyardProfile.objects.select_related("company", "submitted_by").get(id=profile_id)
         company = profile.company
         submitter = profile.submitted_by
         lines = [
-            "{} (company {}) submitted its Lanyard (profile {}).".format(company.name, company.id, profile.id),
+            "{} (company {}) {} its Lanyard (profile {}).".format(
+                company.name, company.id, "sent back for review" if resubmit else "submitted", profile.id
+            ),
             "Submitted by {} <{}>.".format(
                 (submitter.get_full_name() or submitter.email) if submitter else "?",
                 submitter.email if submitter else "?",
@@ -2028,7 +2090,8 @@ def _notify_staff(profile_id: int) -> None:
         for check in open_checks.order_by("location_id", "check_key"):
             where = labels.get(check.location_id, "Business") if check.location_id else "Business"
             lines.append("- {}: {} ({})".format(where, check.check_key, check.status))
-        notifications.send_staff_notice("Lanyard submitted: {}".format(company.name), lines)
+        subject = "Lanyard sent back for review: {}" if resubmit else "Lanyard submitted: {}"
+        notifications.send_staff_notice(subject.format(company.name), lines)
     except Exception:
         logger.exception("Lanyard staff notice failed for profile %s", profile_id)
     finally:
