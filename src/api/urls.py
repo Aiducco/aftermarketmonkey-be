@@ -120,6 +120,8 @@ from src.api.views.lanyard import (
     LanyardLocationListingView,
     LanyardLocationsView,
     LanyardLocationView,
+    LanyardPeopleView,
+    LanyardPersonView,
     LanyardPlacesAutocompleteView,
     LanyardProfileView,
     LanyardRequestReplyView,
@@ -902,6 +904,16 @@ urlpatterns = [
         "lanyard/locations/",
         LanyardLocationsView.as_view(),
         name="lanyard_locations",
+    ),
+    path(
+        "lanyard/people/",
+        LanyardPeopleView.as_view(),
+        name="lanyard_people",
+    ),
+    path(
+        "lanyard/people/<int:person_id>/",
+        LanyardPersonView.as_view(),
+        name="lanyard_person",
     ),
     path(
         "lanyard/locations/<int:location_id>/",

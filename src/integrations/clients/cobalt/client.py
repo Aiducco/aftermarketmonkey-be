@@ -79,6 +79,7 @@ class CobaltClient:
     def tin_retry(self, retry_id: str) -> dict:
         return self._get("/tinVerification", {"retryId": retry_id})
 
-    def ofac(self, name: str) -> dict:
-        """{name, matchCount, matches: [{score, sanction: {name, source, type, programs, ...}}]}."""
-        return self._get("/ofac", {"searchQuery": name, "searchType": "organization", "score": 95})
+    def ofac(self, name: str, search_type: str = "organization") -> dict:
+        """{name, matchCount, matches: [{score, sanction: {name, source, type, programs, ...}}]}. search_type:
+        organization, or individual for a person (Lanyard People; not yet confirmed against a live answer)."""
+        return self._get("/ofac", {"searchQuery": name, "searchType": search_type, "score": 95})

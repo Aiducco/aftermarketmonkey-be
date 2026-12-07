@@ -985,6 +985,27 @@ class LanyardBrandQuestion(django_db_models.Model):
         indexes = [django_db_models.Index(fields=["request", "asked_at"], name="lanyard_bq_request_at")]
 
 
+class LanyardPerson(django_db_models.Model):
+    """Someone who owns (25% or more) or runs the shop's legal entity, as the shop declares it (Lanyard People). Kept
+    apart from Members: an owner may never log in. Matched with the officers the state registry lists and screened on
+    sanctions (lanyard_people); never shown to brands."""
+
+    profile = django_db_models.ForeignKey(LanyardProfile, on_delete=django_db_models.CASCADE, related_name="people")
+    full_name = django_db_models.CharField(max_length=128)
+    title = django_db_models.CharField(max_length=64, null=True, blank=True)
+    is_owner = django_db_models.BooleanField(default=False)
+    is_officer = django_db_models.BooleanField(default=False)
+    # Whole percent, 25 to 100; owners only.
+    ownership_percent = django_db_models.PositiveSmallIntegerField(null=True, blank=True)
+    email = django_db_models.CharField(max_length=254, null=True, blank=True)
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    updated_at = django_db_models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "lanyard_people"
+        indexes = [django_db_models.Index(fields=["profile", "id"], name="lanyard_person_profile")]
+
+
 class LanyardBrandAlert(django_db_models.Model):
     """Something a brand should know about a shop that shares its Lanyard with it and is pending or approved there:
     the shop dropped a level, or is no longer verified. Shown in Brand Portal (Activity, Alerts) and emailed to the

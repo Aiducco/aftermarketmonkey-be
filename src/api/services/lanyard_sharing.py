@@ -146,6 +146,10 @@ def brand_view(profile: src_models.LanyardProfile) -> dict:
             # Other locations never block Level 2; show their checks only once they exist.
             if location["is_primary"] or check is not None:
                 summary.append(_check_entry(check, key, location["label"] or location["city"] or "Location"))
+    # People (6.3): brands see only whether the declared people match the state, never who they are.
+    people_match = by_key.get((None, lanyard.CHECK_PEOPLE_MATCH))
+    if people_match is not None:
+        summary.append(_check_entry(people_match, lanyard.CHECK_PEOPLE_MATCH, "Business"))
     contact = profile.main_contact
     primary = locations[0] if locations else None
     level = shop_level(profile)

@@ -152,6 +152,9 @@ LEVEL_HOLD_DAYS = 14
 # Passed while a proof holds and there is an order in the last 60 days; Expired when the proof is there but the last
 # order is older; Not provided when there is no proof yet. Never set by a person.
 CHECK_TRADE = "trade"
+# People (step 6.3): not in any level yet; Level 4 in step 6.5. lanyard_people writes them.
+CHECK_PEOPLE_MATCH = "people_match"
+CHECK_PEOPLE_SANCTIONS = "people_sanctions"
 PROVIDER_AUTO = "auto"
 
 EVENT_REQUEST_ANSWERED = "request_answered"
@@ -357,11 +360,12 @@ def _check_payload(check: src_models.LanyardCheck, submitted_at: datetime.dateti
         "changed": bool(check.changed_at and submitted_at and check.changed_at >= submitted_at),
         "checked_at": _iso(check.checked_at) if check.checked_at else None,
         "note": check.note_to_shop,
-        "evidence": check.evidence,
+        # Never what a screening of a person found.
+        "evidence": None if check.check_key == CHECK_PEOPLE_SANCTIONS else check.evidence,
         # A scheduled re-check found something different (lanyard_alerts): the Overview lists it as a to-do. Never for
         # sanctions, which the shop only sees as in review.
         "found_on_recheck": bool(
-            check.check_key != CHECK_SANCTIONS
+            check.check_key not in (CHECK_SANCTIONS, CHECK_PEOPLE_SANCTIONS)
             and check.status == CHECK_NEEDS_REVIEW
             and check.changed_at
             and check.last_rechecked_at
@@ -675,6 +679,7 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
         "parts_done": sum(1 for part in parts if part["status"] == PART_DONE),
         "prefilled": _prefilled(business, locations, company, profile),
         "members": _members(profile.company_id),
+        "people": _people_payload(profile),
         "checks": {
             check.check_key: _check_payload(check, profile.submitted_at)
             for check in checks
@@ -692,6 +697,22 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
         ],
         "level2_missing": level2_missing(profile, checks),
     }
+
+
+def _people_payload(profile: src_models.LanyardProfile) -> list[dict]:
+    """The owners and officers the shop declared (Lanyard People)."""
+    return [
+        {
+            "id": person.id,
+            "full_name": person.full_name,
+            "title": person.title,
+            "is_owner": person.is_owner,
+            "is_officer": person.is_officer,
+            "ownership_percent": person.ownership_percent,
+            "email": person.email,
+        }
+        for person in profile.people.order_by("id")
+    ]
 
 
 def _trade_payload(profile: src_models.LanyardProfile, checks: list) -> dict:
@@ -1695,6 +1716,9 @@ def _run_submit_checks(profile: src_models.LanyardProfile, payload: dict) -> Non
     for document in src_models.LanyardDocument.objects.filter(id__in=certificate_ids):
         _queue_permit_check(profile, document)
     _queue_business_checks(profile)
+    from src.api.services import lanyard_people  # imports this module
+
+    lanyard_people.queue_checks(profile)
 
 
 def _queue_business_checks(profile: src_models.LanyardProfile) -> None:
@@ -1740,7 +1764,7 @@ def _queue_business_checks(profile: src_models.LanyardProfile) -> None:
 # Cobalt: registry, EIN and sanctions
 
 PROVIDER_COBALT = "cobalt"
-COBALT_CHECKS = (CHECK_BUSINESS_REGISTRATION, CHECK_EIN, CHECK_SANCTIONS)
+COBALT_CHECKS = (CHECK_BUSINESS_REGISTRATION, CHECK_EIN, CHECK_SANCTIONS, CHECK_PEOPLE_SANCTIONS)
 COBALT_BACKGROUND_WAIT_SECONDS = 300  # a slow state's search; the case page can collect it later by its retry id
 
 
@@ -1776,12 +1800,18 @@ def run_cobalt_checks(
                 status, evidence = _cobalt_registration(profile, check, wait_seconds)
             elif check.check_key == CHECK_EIN:
                 status, evidence = _cobalt_ein(profile, check)
+            elif check.check_key == CHECK_PEOPLE_SANCTIONS:
+                status, evidence = _cobalt_people_sanctions(profile, check)
             else:
                 status, evidence = _cobalt_sanctions(profile, check)
         except cobalt.CobaltError as e:
             status, evidence = CHECK_PENDING, {"error": str(e)}
         _write_cobalt_result(profile, check, status, evidence, actor)
     profile.refresh_from_db()
+    if CHECK_BUSINESS_REGISTRATION in keys:
+        from src.api.services import lanyard_people  # imports this module
+
+        lanyard_people.run_match(profile)  # the registry's officers just came in
     compute_level(profile, actor)
 
 
@@ -1844,6 +1874,13 @@ def _cobalt_sanctions(profile: src_models.LanyardProfile, check: src_models.Lany
         if name and _name_key(name) not in {_name_key(n) for n in names}:
             names.append(name)
     facts = cobalt.sanctions(names)
+    return (CHECK_NEEDS_REVIEW if facts["hits"] else CHECK_PASSED), facts
+
+
+def _cobalt_people_sanctions(profile: src_models.LanyardProfile, check: src_models.LanyardCheck) -> tuple[str, dict]:
+    """Each declared owner and officer, screened as a person."""
+    names = (check.value_checked or {}).get("names") or []
+    facts = cobalt.sanctions(names, "individual")
     return (CHECK_NEEDS_REVIEW if facts["hits"] else CHECK_PASSED), facts
 
 
@@ -1974,6 +2011,8 @@ CHECK_LABELS = {
     CHECK_PHONE_LINE: "Business phone is a landline or mobile",
     CHECK_PHOTOS: "Photos show a real shop",
     CHECK_TRADE: "Buys parts regularly",
+    CHECK_PEOPLE_MATCH: "Owners and officers declared and matched with the state",
+    CHECK_PEOPLE_SANCTIONS: "Owners and officers not on sanctions lists",
 }
 
 

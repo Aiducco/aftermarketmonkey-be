@@ -41,6 +41,7 @@ RECHECK_DAYS = {
     lanyard.CHECK_BUSINESS_REGISTRATION: 90,
     lanyard.CHECK_GOOGLE_LISTING: 30,
     lanyard.CHECK_PHONE_LINE: 180,
+    lanyard.CHECK_PEOPLE_SANCTIONS: 30,
 }
 REGISTRATION_WAIT_SECONDS = 60  # a slow state search finishes on the next run, with its retry id
 
@@ -55,7 +56,7 @@ EVENT_BRAND_ALERT = "brand_alert"
 
 
 def is_configured(check_key: str) -> bool:
-    if check_key in (lanyard.CHECK_SANCTIONS, lanyard.CHECK_BUSINESS_REGISTRATION):
+    if check_key in (lanyard.CHECK_SANCTIONS, lanyard.CHECK_BUSINESS_REGISTRATION, lanyard.CHECK_PEOPLE_SANCTIONS):
         return cobalt.is_configured()
     if check_key == lanyard.CHECK_GOOGLE_LISTING:
         return google_places.is_configured()
@@ -91,7 +92,7 @@ def due_checks(now: datetime.datetime, keys: list[str] | None = None) -> list[sr
 def _fingerprint(check_key: str, evidence: dict | None) -> str:
     """The facts that decide a result, so one a person already accepted isn't flagged again."""
     evidence = evidence or {}
-    if check_key == lanyard.CHECK_SANCTIONS:
+    if check_key in (lanyard.CHECK_SANCTIONS, lanyard.CHECK_PEOPLE_SANCTIONS):
         facts = evidence.get("hits") or []
     elif check_key == lanyard.CHECK_BUSINESS_REGISTRATION:
         record = evidence.get("record") or {}
@@ -126,8 +127,9 @@ def _run(check: src_models.LanyardCheck) -> tuple[str, dict | None, str | None, 
     key = check.check_key
     value = check.value_checked or {}
     try:
-        if key == lanyard.CHECK_SANCTIONS:
-            status, evidence = lanyard._cobalt_sanctions(profile, check)
+        if key in (lanyard.CHECK_SANCTIONS, lanyard.CHECK_PEOPLE_SANCTIONS):
+            runner = lanyard._cobalt_sanctions if key == lanyard.CHECK_SANCTIONS else lanyard._cobalt_people_sanctions
+            status, evidence = runner(profile, check)
             return (OUTCOME_SAME if status == lanyard.CHECK_PASSED else OUTCOME_CHANGED), evidence, None, "cobalt"
         if key == lanyard.CHECK_BUSINESS_REGISTRATION:
             probe = src_models.LanyardCheck(
@@ -202,12 +204,20 @@ def recheck(check: src_models.LanyardCheck, now: datetime.datetime) -> str:
             location_id=current.location_id,
             outcome=outcome,
         )
+    if current.check_key == lanyard.CHECK_BUSINESS_REGISTRATION and current.location_id is None:
+        from src.api.services import (
+            lanyard_people,  # imports lanyard, which imports this module lazily
+        )
+
+        lanyard_people.run_match(current.profile)  # the registry's officers may have changed
     return outcome
 
 
 def email_shop_changes(profile: src_models.LanyardProfile, checks: list[src_models.LanyardCheck]) -> None:
     """One email to the shop's owners and admins with what the re-checks found (sanctions never)."""
-    shown = [check for check in checks if check.check_key != lanyard.CHECK_SANCTIONS]
+    shown = [
+        check for check in checks if check.check_key not in (lanyard.CHECK_SANCTIONS, lanyard.CHECK_PEOPLE_SANCTIONS)
+    ]
     if not shown:
         return
     labels = {location.id: location.label for location in lanyard.company_locations(profile.company_id)}
