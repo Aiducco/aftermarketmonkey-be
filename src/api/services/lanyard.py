@@ -17,6 +17,7 @@ import uuid
 from cryptography import fernet
 from django.conf import settings
 from django.contrib.auth import models as auth_models
+from django.core import signing
 from django.db import IntegrityError, close_old_connections, transaction
 from django.utils import timezone
 
@@ -44,6 +45,7 @@ ERROR_NOT_CONFIGURED = "not_configured"
 ERROR_PROVIDER = "provider_error"
 ERROR_INCOMPLETE = "incomplete"
 ERROR_ALREADY_SUBMITTED = "already_submitted"
+ERROR_RATE_LIMITED = "rate_limited"
 
 PART_BUSINESS = "business"
 PART_LOCATION = "location"
@@ -166,6 +168,22 @@ CHECK_REPUTATION = "reputation"
 LEVEL4_BUSINESS_CHECKS = [CHECK_PEOPLE_MATCH, CHECK_PEOPLE_SANCTIONS, CHECK_WEBSITE_CONTROL, CHECK_REPUTATION]
 LEVEL4_LOCATION_CHECKS = [CHECK_STREETVIEW]
 LEVEL4_DAYS = 90
+
+# Level 1, Registered (levels review, Part 0): submitted, plus these two. email_confirmed: the submitter opened the
+# link we emailed at submit. can_act: an Owner or Admin can act for the business; when the last one leaves it goes to
+# review and the shop keeps Level 1 for LEVEL_HOLD_DAYS, then drops to Level 0.
+CHECK_EMAIL_CONFIRMED = "email_confirmed"
+CHECK_CAN_ACT = "can_act"
+LEVEL1_BUSINESS_CHECKS = [CHECK_EMAIL_CONFIRMED, CHECK_CAN_ACT]
+EMAIL_CONFIRM_SALT = "lanyard-email-confirm"
+EMAIL_CONFIRM_DAYS = 7
+EMAIL_CONFIRM_SENDS_PER_HOUR = 3
+EVENT_EMAIL_CONFIRM_SENT = "email_confirm_sent"
+EVENT_EMAIL_CONFIRMED = "email_confirmed"
+# A failed or expired check drops the level at once (no hold). A Level 2 check failed this long without a fix turns
+# the status to Not verified.
+CHECK_SETTLED_BAD = (CHECK_FAILED, CHECK_EXPIRED)
+NOT_VERIFIED_DAYS = 14
 
 EVENT_REQUEST_ANSWERED = "request_answered"
 EVENT_LEVEL = "level_changed"
@@ -707,7 +725,15 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
         ],
         "level2_missing": level2_missing(profile, checks),
         "level4": _level4_payload(profile, checks),
+        "ladder": _ladder(profile, checks),
+        "level_changed_at": _iso(profile.level_changed_at) if profile.level_changed_at else None,
     }
+
+
+def _ladder(profile: src_models.LanyardProfile, checks: list) -> list[dict]:
+    from src.api.services import lanyard_levels  # imports this module
+
+    return lanyard_levels.ladder(profile, checks)
 
 
 def _level4_payload(profile: src_models.LanyardProfile, checks: list) -> dict:
@@ -1963,12 +1989,13 @@ def submit_profile(company_id: int, user: auth_models.User, data: dict) -> dict:
         _run_submit_checks(profile, payload)
         now = timezone.now()
         profile.status = src_models.LanyardProfile.STATUS_IN_REVIEW
-        profile.level = max(profile.level, 1)
         profile.submitted_at = now
         profile.submitted_by = user
         profile.attested_at = now
         profile.save()
         log_event(profile, user, EVENT_SUBMITTED, locations=len(payload["locations"]))
+        _write_level1_checks(profile, user)
+        compute_level(profile, user)
         profile_id = profile.id
         transaction.on_commit(lambda: _notify_staff_in_background(profile_id))
     return profile_payload(profile, user)
@@ -2039,6 +2066,8 @@ def _notify_change(profile_id: int, check_ids: list[int]) -> None:
 # Review: levels, status and what we asked the shop for (build step 2)
 
 CHECK_LABELS = {
+    CHECK_EMAIL_CONFIRMED: "Account email confirmed",
+    CHECK_CAN_ACT: "An Owner or Admin can act for the business",
     CHECK_BUSINESS_REGISTRATION: "Registration active in its state",
     CHECK_EIN: "EIN matches the legal name",
     CHECK_SANCTIONS: "Not on sanctions lists",
@@ -2074,6 +2103,200 @@ def _request_payload(request: src_models.LanyardRequest) -> dict:
         "reply": request.reply,
         "answered_at": _iso(request.answered_at) if request.answered_at else None,
     }
+
+
+def level1_missing(
+    profile: src_models.LanyardProfile, checks: list | None = None, now: datetime.datetime | None = None
+) -> list[dict]:
+    """The Level 1 checks that don't hold, like level2_missing. can_act in review holds for LEVEL_HOLD_DAYS from
+    when it changed (the last Owner or Admin left)."""
+    if checks is None:
+        checks = list(profile.checks.all())
+    now = now or timezone.now()
+    by_key = {check.check_key: check for check in checks if check.location_id is None}
+    missing = []
+    for key in LEVEL1_BUSINESS_CHECKS:
+        check = by_key.get(key)
+        if check is not None and check.status in CHECK_OK:
+            continue
+        if (
+            check is not None
+            and key == CHECK_CAN_ACT
+            and check.status == CHECK_NEEDS_REVIEW
+            and check.changed_at
+            and check.changed_at > now - datetime.timedelta(days=LEVEL_HOLD_DAYS)
+        ):
+            continue
+        missing.append({"check_key": key, "location_id": None, "status": check.status if check else None})
+    return missing
+
+
+def _company_admin_ids(company_id: int) -> list[int]:
+    return sorted(
+        src_models.UserProfile.objects.filter(
+            company_id=company_id, is_company_admin=True, suspended_at__isnull=True, user__is_active=True
+        ).values_list("user_id", flat=True)
+    )
+
+
+def sync_can_act(profile: src_models.LanyardProfile) -> None:
+    """Keeps can_act in step with the shop's Owners and Admins: passed while there is one; in review (14 days' grace)
+    when none is left. A change of who they are, with someone still there, is recorded without marking it changed."""
+    if profile.submitted_at is None:
+        return
+    admins = _company_admin_ids(profile.company_id)
+    current = profile.checks.filter(location__isnull=True, check_key=CHECK_CAN_ACT).first()
+    value = {"admins": admins}
+    if current is not None and current.value_checked == value:
+        return
+    status = CHECK_PASSED if admins else CHECK_NEEDS_REVIEW
+    if current is not None and current.status in CHECK_OK and admins:
+        src_models.LanyardCheck.objects.filter(id=current.id).update(value_checked=value)
+        return
+    _write_check(
+        profile,
+        None,
+        CHECK_CAN_ACT,
+        {
+            "level": 1,
+            "status": status,
+            "provider": PROVIDER_AUTO,
+            "value_checked": value,
+            "evidence": {"admins": len(admins)},
+            "checked_by": None,
+            "checked_at": timezone.now(),
+            "note_to_shop": None
+            if admins
+            else "Nobody at your shop can act for the business: add an Owner or Admin within {} days.".format(
+                LEVEL_HOLD_DAYS
+            ),
+        },
+    )
+    log_event(profile, None, EVENT_CHECK, check_key=CHECK_CAN_ACT, status=status, admins=len(admins))
+
+
+def on_members_changed(company_id: int) -> None:
+    """After an Owner or Admin is added, removed or changes role: can_act and the level follow at once."""
+    profile = src_models.LanyardProfile.objects.filter(company_id=company_id, submitted_at__isnull=False).first()
+    if profile is not None:
+        compute_level(profile, None)
+
+
+def _write_level1_checks(profile: src_models.LanyardProfile, user: auth_models.User) -> None:
+    """On submit: can_act passes (an Owner or Admin attested), and the submitter's email needs confirming unless it
+    already was for this Lanyard."""
+    now = timezone.now()
+    admins = _company_admin_ids(profile.company_id)
+    _write_check(
+        profile,
+        None,
+        CHECK_CAN_ACT,
+        {
+            "level": 1,
+            "status": CHECK_PASSED,
+            "provider": PROVIDER_AUTO,
+            "value_checked": {"admins": admins},
+            "evidence": {"admins": len(admins), "attested_by": user.id},
+            "checked_by": None,
+            "checked_at": now,
+            "note_to_shop": None,
+        },
+    )
+    email = (user.email or "").strip().lower()
+    current = profile.checks.filter(location__isnull=True, check_key=CHECK_EMAIL_CONFIRMED).first()
+    if current is not None and current.status in CHECK_OK and (current.value_checked or {}).get("email") == email:
+        return
+    _start_email_confirmation(profile, user, email)
+
+
+def _start_email_confirmation(profile: src_models.LanyardProfile, user: auth_models.User, email: str) -> None:
+    _write_check(
+        profile,
+        None,
+        CHECK_EMAIL_CONFIRMED,
+        {
+            "level": 1,
+            "status": CHECK_PENDING,
+            "provider": PROVIDER_AUTO,
+            "value_checked": {"email": email},
+            "evidence": None,
+            "checked_by": None,
+            "checked_at": None,
+            "note_to_shop": "We emailed a link to {}. Open it to confirm your email.".format(email),
+        },
+    )
+    token = signing.dumps({"p": profile.id, "e": email}, salt=EMAIL_CONFIRM_SALT)
+    log_event(profile, user, EVENT_EMAIL_CONFIRM_SENT, email=email)
+    company = profile.company
+    url = "{}/lanyard/confirm-email?token={}".format(settings.FRONTEND_BASE_URL.rstrip("/"), token)
+    context = {
+        "subject": "Confirm your email for your Lanyard",
+        "lines": [
+            "You submitted the Lanyard for {} on AftermarketScout.".format(company.name),
+            "Confirm this is your email to reach Level 1 (Registered). The link works for {} days.".format(
+                EMAIL_CONFIRM_DAYS
+            ),
+            "If you didn't expect this, you can ignore it.",
+        ],
+        "button": "Confirm my email",
+        "app_url": url,
+    }
+    transaction.on_commit(lambda: notifications.send_lanyard_email_confirm(email, company, context))
+
+
+def resend_email_confirmation(company_id: int, user: auth_models.User) -> dict:
+    """A new confirm link to the signed-in Owner or Admin's email (at most EMAIL_CONFIRM_SENDS_PER_HOUR an hour)."""
+    require_editor(user, company_id)
+    profile = get_or_create_profile(company_id, user)
+    if profile.submitted_at is None:
+        raise LanyardError("Submit your Lanyard first", ERROR_INVALID_FIELD, 400)
+    email = (user.email or "").strip().lower()
+    current = profile.checks.filter(location__isnull=True, check_key=CHECK_EMAIL_CONFIRMED).first()
+    if current is not None and current.status in CHECK_OK:
+        return profile_payload(profile, user)
+    sent = profile.events.filter(
+        action=EVENT_EMAIL_CONFIRM_SENT, at__gte=timezone.now() - datetime.timedelta(hours=1)
+    ).count()
+    if sent >= EMAIL_CONFIRM_SENDS_PER_HOUR:
+        raise LanyardError("We sent a few links already. Try again in an hour.", ERROR_RATE_LIMITED, 429)
+    with transaction.atomic():
+        _start_email_confirmation(profile, user, email)
+    return profile_payload(profile, user)
+
+
+def confirm_email(token: str) -> dict:
+    """The link from the confirm email (no sign-in needed: the signed token is the proof). Passes email_confirmed
+    when the address still matches, then the level follows."""
+    try:
+        data = signing.loads(token, salt=EMAIL_CONFIRM_SALT, max_age=EMAIL_CONFIRM_DAYS * 24 * 3600)
+    except signing.SignatureExpired:
+        raise LanyardError("This link has expired. Open your Lanyard to get a new one.", ERROR_INVALID_FIELD, 400)
+    except signing.BadSignature:
+        raise LanyardError("This link isn't valid. Open your Lanyard to get a new one.", ERROR_INVALID_FIELD, 400)
+    profile = src_models.LanyardProfile.objects.filter(id=data.get("p")).select_related("company").first()
+    if profile is None:
+        raise LanyardError("This link isn't valid. Open your Lanyard to get a new one.", ERROR_INVALID_FIELD, 400)
+    with transaction.atomic():
+        check = (
+            src_models.LanyardCheck.objects.select_for_update()
+            .filter(profile=profile, location__isnull=True, check_key=CHECK_EMAIL_CONFIRMED)
+            .first()
+        )
+        if check is None or (check.value_checked or {}).get("email") != data.get("e"):
+            raise LanyardError(
+                "This link is for an older request. Open your Lanyard to get a new one.", ERROR_INVALID_FIELD, 400
+            )
+        already = check.status in CHECK_OK
+        if not already:
+            now = timezone.now()
+            check.status = CHECK_PASSED
+            check.checked_at = now
+            check.evidence = {"confirmed_at": _iso(now)}
+            check.note_to_shop = None
+            check.save(update_fields=["status", "checked_at", "evidence", "note_to_shop"])
+            log_event(profile, None, EVENT_EMAIL_CONFIRMED, email=data.get("e"))
+            compute_level(profile, None)
+    return {"company_name": profile.company.name, "email": data.get("e"), "already": already}
 
 
 def level2_missing(profile: src_models.LanyardProfile, checks: list | None = None) -> list[dict]:
@@ -2165,26 +2388,54 @@ def refresh_trade_for_company(company_id: int, actor: auth_models.User | None = 
         logger.exception("Lanyard trade refresh failed for company %s", company_id)
 
 
+_LEVEL_FIELDS = [
+    "status",
+    "level",
+    "level_hold_until",
+    "level3_since",
+    "level4_hold_until",
+    "level_changed_at",
+    "submitted_at",
+]
+
+
 def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | None) -> tuple[str, int]:
-    """Sets the level and status from the checks and open requests (a reviewer never sets a level by hand):
-    - Level 1 once submitted; Level 2 when every Level 2 check is Passed or Verified; Level 3 when, on top of Level 2,
-      the trade check is Passed (refresh_trade keeps it current). Losing it drops the shop back to Level 2.
-    - A Level 2 shop whose check is back in review (a changed detail) keeps Level 2 for 14 days; a Failed Level 2
-      check, or the 14 days running out, drops it to Level 1.
-    - Needs info while any request is open; Verified at Level 2; else In review. Not verified (set by a reviewer)
-      stays until the shop reaches Level 2.
+    """Sets the level and status from the checks and open requests (a reviewer never sets a level by hand), with the
+    profile row locked so two jobs can't race. See "Lanyard level data flow":
+    - Level 1 once submitted with the email confirmed and an Owner or Admin who can act (Level 0 otherwise); Level 2
+      when every Level 2 check is Passed or Verified; Level 3 when, on top of Level 2, the trade check is Passed
+      (refresh_trade keeps it current); Level 4 after 90 days at Level 3 with every Level 4 check settled.
+    - A Level 2 shop whose check is back in review (a changed detail) keeps Level 2 for 14 days, with the status In
+      review; a Failed or Expired Level 2 check, or the 14 days running out, drops it at once.
+    - Needs info while any request is open; Verified at Level 2 with nothing held; else In review. Not verified when a
+      Level 2 check has been Failed for 14 days without a fix (or a reviewer said so); it stays until Level 2.
+    Every level change writes a LanyardLevelHistory row with the check keys that caused it.
     Returns the (old status, old level); the caller tells the shop about a change."""
+    Profile = src_models.LanyardProfile
+    if profile.status == Profile.STATUS_DRAFT or profile.submitted_at is None:
+        return (profile.status, profile.level)
+    with transaction.atomic():
+        list(Profile.objects.select_for_update().filter(id=profile.id).values_list("id", flat=True))
+        profile.refresh_from_db(fields=_LEVEL_FIELDS)
+        return _compute_level(profile, actor)
+
+
+def _compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | None) -> tuple[str, int]:
     Profile = src_models.LanyardProfile
     old = (profile.status, profile.level)
     if profile.status == Profile.STATUS_DRAFT or profile.submitted_at is None:
         return old
     now = timezone.now()
+    sync_can_act(profile)
     checks = list(profile.checks.all())
+    missing1 = level1_missing(profile, checks, now)
     missing = level2_missing(profile, checks)
-    failed = any(item["status"] == CHECK_FAILED for item in missing)
+    failed = any(item["status"] in CHECK_SETTLED_BAD for item in missing)
     open_requests = profile.requests.filter(answered_at__isnull=True, closed_at__isnull=True).exists()
 
-    if not missing:
+    if missing1:
+        level, hold = 0, None
+    elif not missing:
         level, hold = 2, None
     elif profile.level >= 2 and not failed and (profile.level_hold_until is None or profile.level_hold_until > now):
         level, hold = 2, profile.level_hold_until or now + datetime.timedelta(days=LEVEL_HOLD_DAYS)
@@ -2201,7 +2452,7 @@ def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | 
     if level == 3:
         level4_open = level4_missing(profile, checks)
         long_enough = level3_since <= now - datetime.timedelta(days=LEVEL4_DAYS)
-        failed4 = any(item["status"] == CHECK_FAILED for item in level4_open)
+        failed4 = any(item["status"] in CHECK_SETTLED_BAD for item in level4_open)
         held = profile.level4_hold_until
         if long_enough and not level4_open:
             level = 4
@@ -2210,9 +2461,11 @@ def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | 
 
     if open_requests:
         status = Profile.STATUS_NEEDS_INFO
-    elif level >= 2:
+    elif level >= 2 and hold is None:
         status = Profile.STATUS_VERIFIED
-    elif profile.status == Profile.STATUS_NOT_VERIFIED:
+    elif level >= 2:
+        status = Profile.STATUS_IN_REVIEW  # the level holds while a person looks at the changed detail again
+    elif profile.status == Profile.STATUS_NOT_VERIFIED or _failed_too_long(checks, missing, now):
         status = Profile.STATUS_NOT_VERIFIED
     else:
         status = Profile.STATUS_IN_REVIEW
@@ -2222,9 +2475,20 @@ def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | 
     if (status, level, hold, level3_since, hold4) != current:
         profile.status, profile.level, profile.level_hold_until = status, level, hold
         profile.level3_since, profile.level4_hold_until = level3_since, hold4
-        profile.save(
-            update_fields=["status", "level", "level_hold_until", "level3_since", "level4_hold_until", "updated_at"]
-        )
+        fields = ["status", "level", "level_hold_until", "level3_since", "level4_hold_until", "updated_at"]
+        if level != old[1]:
+            profile.level_changed_at = now
+            fields.append("level_changed_at")
+        profile.save(update_fields=fields)
+        if level != old[1]:
+            src_models.LanyardLevelHistory.objects.create(
+                profile=profile,
+                from_level=old[1],
+                to_level=level,
+                cause_check_keys=_level_cause(profile, old[1], level, checks, missing1, missing, level4_open, now),
+                actor=actor,
+                at=now,
+            )
         if old != (status, level):
             log_event(
                 profile,
@@ -2237,7 +2501,7 @@ def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | 
                 hold_until=hold,
             )
             profile_id = profile.id
-            if status == Profile.STATUS_VERIFIED and old[0] != Profile.STATUS_VERIFIED:
+            if status == Profile.STATUS_VERIFIED and old[0] != Profile.STATUS_VERIFIED and old[1] < 2:
                 transaction.on_commit(lambda: _email_shop_in_background(profile_id, SHOP_EMAIL_VERIFIED, {}))
             elif level == 4 and old[1] < 4:
                 transaction.on_commit(lambda: _email_shop_in_background(profile_id, SHOP_EMAIL_FULLY_VERIFIED, {}))
@@ -2256,7 +2520,14 @@ def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | 
             elif level == 1 and old[1] >= 2:
                 why = _level2_drop_reason(missing)
                 transaction.on_commit(
-                    lambda: _email_shop_in_background(profile_id, SHOP_EMAIL_LEVEL_DROPPED, {"reason": why})
+                    lambda: _email_shop_in_background(profile_id, SHOP_EMAIL_LEVEL_DROPPED, {"reason": why, "level": 1})
+                )
+            elif level == 0 and old[1] >= 1:
+                why0 = _level1_drop_reason(missing1)
+                transaction.on_commit(
+                    lambda: _email_shop_in_background(
+                        profile_id, SHOP_EMAIL_LEVEL_DROPPED, {"reason": why0, "level": 0, "level_from": old[1]}
+                    )
                 )
             dropped = level < old[1] or (status == Profile.STATUS_NOT_VERIFIED and old[0] != status)
             if dropped and old[1] >= 1:
@@ -2271,6 +2542,57 @@ def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | 
     return old
 
 
+def _failed_too_long(checks: list, missing: list[dict], now: datetime.datetime) -> bool:
+    """A Level 2 check Failed NOT_VERIFIED_DAYS ago or more and still not fixed."""
+    by_key = {(check.location_id, check.check_key): check for check in checks}
+    cutoff = now - datetime.timedelta(days=NOT_VERIFIED_DAYS)
+    for item in missing:
+        check = by_key.get((item["location_id"], item["check_key"]))
+        if check is not None and check.status == CHECK_FAILED and check.checked_at and check.checked_at <= cutoff:
+            return True
+    return False
+
+
+def _level_cause(
+    profile: src_models.LanyardProfile,
+    old_level: int,
+    level: int,
+    checks: list,
+    missing1: list[dict],
+    missing: list[dict],
+    level4_open: list[dict],
+    now: datetime.datetime,
+) -> list[str]:
+    """The check keys behind a level change: for a drop, what no longer holds at the level lost (failed ones first);
+    for a rise, the check that completed the new level (or "days_at_level3" when the 90 days did)."""
+    if level < old_level:
+        if level < 1:
+            items = missing1
+        elif level < 2:
+            items = [item for item in missing if item["status"] in CHECK_SETTLED_BAD] or missing
+        elif level < 3:
+            return [CHECK_TRADE]
+        else:
+            items = [item for item in level4_open if item["status"] in CHECK_SETTLED_BAD] or level4_open
+        return sorted({item["check_key"] for item in items})
+    by_level = {
+        1: LEVEL1_BUSINESS_CHECKS,
+        2: LEVEL2_BUSINESS_CHECKS + LEVEL2_LOCATION_CHECKS,
+        3: [CHECK_TRADE],
+        4: LEVEL4_BUSINESS_CHECKS + LEVEL4_LOCATION_CHECKS,
+    }
+    # Every level gained counts: a shop back from 1 to 3 rose because of the Level 2 check settled last.
+    keys = [key for number in range(max(old_level, 0) + 1, level + 1) for key in by_level[number]]
+    settled = [check for check in checks if check.check_key in keys and check.status in CHECK_OK]
+    never = now - datetime.timedelta(days=36500)  # sorts first; naive or aware like the stored times
+    latest = max(settled, key=lambda check: check.checked_at or never, default=None)
+    if level == 4 and profile.level3_since:
+        day90 = profile.level3_since + datetime.timedelta(days=LEVEL4_DAYS)
+        if latest is None or (latest.checked_at or never) < day90:
+            return ["days_at_level3"]
+    return [latest.check_key] if latest else []
+
+
 def _level4_drop_reason(missing: list[dict]) -> str:
     """Why Level 4 no longer holds, in the shop's words."""
     failed = [item for item in missing if item["status"] == CHECK_FAILED]
@@ -2282,12 +2604,21 @@ def _level4_drop_reason(missing: list[dict]) -> str:
     return "A risk flag on your Lanyard is open while we look."
 
 
+def _level1_drop_reason(missing: list[dict]) -> str:
+    keys = {item["check_key"] for item in missing}
+    if CHECK_CAN_ACT in keys:
+        return "Nobody at your shop can act for the business on AftermarketScout: an Owner or Admin has to be added."
+    return "Your account email isn't confirmed yet. Open the link we emailed you, or ask for a new one in Lanyard."
+
+
 def _level2_drop_reason(missing: list[dict]) -> str:
     """Why Level 2 no longer holds, in the shop's words: a failed check, or checks still open when the 14 days ran
     out."""
-    failed = [item for item in missing if item["status"] == CHECK_FAILED]
+    failed = [item for item in missing if item["status"] in CHECK_SETTLED_BAD]
     items = failed or missing
     labels = sorted({CHECK_LABELS.get(item["check_key"], item["check_key"]) for item in items})
+    if any(item["status"] == CHECK_EXPIRED for item in failed):
+        return "This has expired: {}.".format("; ".join(labels))
     if failed:
         return "This check didn't pass: {}.".format("; ".join(labels))
     return "These checks were still open after {} days: {}.".format(LEVEL_HOLD_DAYS, "; ".join(labels))
@@ -2400,6 +2731,14 @@ def _email_shop(profile_id: int, kind: str, context: dict) -> None:
                     company.name
                 ),
                 "It holds while we see at least one order every {} days.".format(lanyard_trade.CURRENT_DAYS),
+            ]
+            button = "Open your Lanyard"
+        elif kind == SHOP_EMAIL_LEVEL_DROPPED and context.get("level") == 0:
+            subject = "Your Lanyard is no longer registered"
+            lines = [
+                "{} is no longer Registered (Level 1) on its Lanyard.".format(company.name),
+                context.get("reason", ""),
+                "Open your Lanyard to see what's left; it comes back once it's done.",
             ]
             button = "Open your Lanyard"
         elif kind == SHOP_EMAIL_LEVEL_DROPPED:

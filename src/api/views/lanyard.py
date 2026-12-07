@@ -17,6 +17,7 @@ from src.api.services import (
     lanyard_certificates,
     lanyard_email,
     lanyard_level4,
+    lanyard_levels,
     lanyard_people,
     lanyard_sharing,
     lanyard_trade,
@@ -449,6 +450,40 @@ class LanyardWebsiteConfirmView(views.View):
             lanyard_schema.WebsiteConfirmSchema(),
             lambda company_id, data: lanyard_level4.confirm_code(company_id, request.user, data),
         )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardEmailResendView(views.View):
+    """POST /api/lanyard/email/resend/ — A new confirm link to the signed-in Owner or Admin; returns the profile"""
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(
+            request, None, lambda company_id, data: lanyard_service.resend_email_confirmation(company_id, request.user)
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardEmailConfirmView(views.View):
+    """POST /api/lanyard/email/confirm/ — The confirm link's token (no sign-in: the signed token is the proof)"""
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        try:
+            data = _validate_body(request, lanyard_schema.EmailConfirmSchema())
+        except common_exceptions.ValidationSchemaException as e:
+            return _invalid_payload(e)
+        except json.JSONDecodeError:
+            return _json_response({"message": "Invalid JSON body"}, status=400)
+        try:
+            return _json_response({"data": lanyard_service.confirm_email(data["token"])})
+        except lanyard_service.LanyardError as e:
+            return _error_response(e)
+
+
+class LanyardLevelsView(views.View):
+    """GET /api/lanyard/levels/ — What the levels mean: each level, its checks and what lowers it (no sign-in)"""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_response({"data": lanyard_levels.public_levels()})
 
 
 @method_decorator(csrf_exempt, name="dispatch")
