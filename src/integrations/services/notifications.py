@@ -383,6 +383,7 @@ _DIRECT_BRAND_EMAILS = {
     src_enums.NotificationEmailType.LANYARD_SHOP_UPDATE: ("lanyard_shop_update_email", "{subject}"),
     src_enums.NotificationEmailType.LANYARD_BRAND_ALERT: ("lanyard_shop_update_email", "{subject}"),
     src_enums.NotificationEmailType.LANYARD_WEBSITE_CODE: ("lanyard_shop_update_email", "{subject}"),
+    src_enums.NotificationEmailType.LANYARD_EMAIL_CONFIRM: ("lanyard_shop_update_email", "{subject}"),
 }
 
 
@@ -452,6 +453,16 @@ def send_lanyard_code_email(to_email: str, company: src_models.Company, context:
     """The Level 4 website code, to the one address the shop gave on its own domain (not its users)."""
     return _send_direct_brand_email(
         email_type=src_enums.NotificationEmailType.LANYARD_WEBSITE_CODE,
+        to_emails=[to_email],
+        context=context,
+        company=company,
+    )
+
+
+def send_lanyard_email_confirm(to_email: str, company: src_models.Company, context: dict) -> bool:
+    """The Level 1 confirm link, to the email of whoever submitted the Lanyard."""
+    return _send_direct_brand_email(
+        email_type=src_enums.NotificationEmailType.LANYARD_EMAIL_CONFIRM,
         to_emails=[to_email],
         context=context,
         company=company,

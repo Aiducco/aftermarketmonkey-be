@@ -246,11 +246,12 @@ DROP_REASONS = {
     3: "A Level 4 check didn't pass, or stayed open too long after a change.",
     2: "We no longer see the regular trade that Level 3 needs.",
     1: "A Level 2 check didn't pass, or stayed open too long after a change.",
+    0: "A Level 2 check didn't pass, or stayed open too long after a change.",
 }
 
 
 def _alert_message(company_name: str, level_from: int, level_to: int, status: str) -> tuple[str, str]:
-    labels = lanyard_sharing.LEVEL_LABELS
+    labels = lanyard_sharing.BRAND_LEVEL_LABELS
     if status == src_models.LanyardProfile.STATUS_NOT_VERIFIED and level_to >= level_from:
         return src_models.LanyardBrandAlert.KIND_NOT_VERIFIED, "{} is no longer verified by AftermarketScout.".format(
             company_name
@@ -329,7 +330,7 @@ def _email_brand(alert_id: int) -> None:
 
 
 def _alert_payload(alert: src_models.LanyardBrandAlert) -> dict:
-    labels = lanyard_sharing.LEVEL_LABELS
+    labels = lanyard_sharing.BRAND_LEVEL_LABELS
     return {
         "id": alert.id,
         "request_id": alert.request_id,

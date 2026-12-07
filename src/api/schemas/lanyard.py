@@ -152,3 +152,9 @@ class WebsiteConfirmSchema(Schema):
     """Level 4: the code the shop got by email."""
 
     code = fields.String(required=True, validate=validate.Length(max=12))
+
+
+class EmailConfirmSchema(Schema):
+    """Level 1: the token from the confirm link."""
+
+    token = fields.String(required=True, validate=validate.Length(min=1, max=512))

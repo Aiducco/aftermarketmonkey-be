@@ -246,6 +246,8 @@ class NotificationEmailType(enum.Enum):
     LANYARD_BRAND_ALERT = 13
     # A code sent to an address on the shop's website domain (src.api.services.lanyard_level4, Level 4).
     LANYARD_WEBSITE_CODE = 14
+    # The confirm link to the email of whoever submitted a Lanyard (src.api.services.lanyard, Level 1).
+    LANYARD_EMAIL_CONFIRM = 15
 
 
 class NotificationEmailStatus(enum.Enum):

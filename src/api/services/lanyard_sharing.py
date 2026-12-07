@@ -46,6 +46,16 @@ LEVEL_LABELS = {
     3: "Verified trade (Level 3)",
     4: "Fully verified (Level 4)",
 }
+# A shop's level as a brand reads it: brands never see Level 1 (levels review CR-10). LEVEL_LABELS above stays for a
+# brand's minimum, where 0 means no Lanyard is needed.
+NOT_VERIFIED_YET = "Not verified yet"
+BRAND_LEVEL_LABELS = {
+    0: NOT_VERIFIED_YET,
+    1: NOT_VERIFIED_YET,
+    2: LEVEL_LABELS[2],
+    3: LEVEL_LABELS[3],
+    4: LEVEL_LABELS[4],
+}
 # What a brand sees of the trade proof: its kind only, never the supplier, brand, orders or spend (step 4 decision;
 # supplier names wait for the legal check).
 TRADE_PROOF_LABELS = {
@@ -101,10 +111,11 @@ def _user_label(user: auth_models.User | None) -> dict | None:
 
 
 def shop_level(profile: src_models.LanyardProfile | None) -> int:
-    """0 until the Lanyard is submitted; then its level (1 to 3)."""
+    """0 until the Lanyard is submitted; then its level (0 to 4: a submitted shop is at 0 until its email is
+    confirmed, or after nobody is left who can act for it)."""
     if profile is None or profile.submitted_at is None:
         return 0
-    return max(profile.level, 1)
+    return profile.level
 
 
 def _active_share(profile: src_models.LanyardProfile | None, provider_id: int) -> src_models.LanyardShare | None:
@@ -119,10 +130,11 @@ def _active_share(profile: src_models.LanyardProfile | None, provider_id: int) -
 # What a brand sees
 
 
-def _check_entry(check: src_models.LanyardCheck | None, key: str, where: str) -> dict:
+def _check_entry(check: src_models.LanyardCheck | None, key: str, where: str, level: int = 2) -> dict:
     status = check.status if check else None
     return {
         "key": key,
+        "level": level,
         "label": lanyard.CHECK_LABELS.get(key, key),
         "where": where,
         "state": _CHECK_STATES.get(status, "pending"),
@@ -146,7 +158,9 @@ def brand_view(profile: src_models.LanyardProfile) -> dict:
             check = by_key.get((location["id"], key))
             # Other locations never block Level 2; show their checks only once they exist.
             if location["is_primary"] or check is not None:
-                summary.append(_check_entry(check, key, location["label"] or location["city"] or "Location"))
+                where = location["label"] or location["city"] or "Location"
+                # Other locations' checks show on their own; only the main location's count toward the level.
+                summary.append(_check_entry(check, key, where, 2 if location["is_primary"] else 0))
     # Level 4 (6.5): each check's state once it exists, never what's behind it (who the people are, the report, the
     # Street View image, the address the code went to). Risk flags are never shown.
     for key in lanyard.LEVEL4_BUSINESS_CHECKS:
@@ -154,18 +168,19 @@ def brand_view(profile: src_models.LanyardProfile) -> dict:
             continue  # brands see the company's sanctions line; the people's stays with us
         check = by_key.get((None, key))
         if check is not None:
-            summary.append(_check_entry(check, key, "Business"))
+            summary.append(_check_entry(check, key, "Business", 4))
     primary = locations[0] if locations else None
     for key in lanyard.LEVEL4_LOCATION_CHECKS:
         check = by_key.get((primary["id"], key)) if primary else None
         if check is not None:
-            summary.append(_check_entry(check, key, primary["label"] or primary["city"] or "Location"))
+            summary.append(_check_entry(check, key, primary["label"] or primary["city"] or "Location", 4))
     contact = profile.main_contact
     primary = locations[0] if locations else None
     level = shop_level(profile)
     trade = lanyard.trade_check(profile, checks)
     trade_proof = None
     if level >= 3 and trade is not None:
+        summary.append(_check_entry(trade, lanyard.CHECK_TRADE, "Business", 3))
         trade_proof = {
             "kind": (trade.evidence or {}).get("proof"),
             "label": TRADE_PROOF_LABELS.get((trade.evidence or {}).get("proof"), "Buys parts regularly"),
@@ -173,6 +188,10 @@ def brand_view(profile: src_models.LanyardProfile) -> dict:
         }
     return {
         "level": level,
+        "level_label": BRAND_LEVEL_LABELS.get(level, NOT_VERIFIED_YET),
+        "ladder": _brand_ladder(level, summary),
+        "level3_since": _iso(profile.level3_since) if level >= 3 else None,
+        "last_order_on": ((trade.evidence or {}).get("last_order_on") if trade else None) if level >= 3 else None,
         "trade_proof": trade_proof,
         "status": profile.status,
         "submitted_at": _iso(profile.submitted_at),
@@ -212,6 +231,31 @@ def brand_view(profile: src_models.LanyardProfile) -> dict:
     }
 
 
+def _brand_ladder(level: int, summary: list[dict]) -> list[dict]:
+    """Levels 2 to 4 as a brand reads them (Level 1 is never shown): what each means, whether this shop holds it, and
+    for the levels it holds the checks behind them with their dates."""
+    from src.api.services import (
+        lanyard_levels,  # imports lanyard_sharing's siblings only
+    )
+
+    out = []
+    for item in lanyard_levels.LEVELS:
+        number = item["level"]
+        if number < lanyard_levels.LEVEL_VERIFIED_BUSINESS:
+            continue
+        held = level >= number
+        out.append(
+            {
+                "level": number,
+                "name": item["name"],
+                "meaning": item["meaning"],
+                "held": held,
+                "checks": [entry for entry in summary if entry["level"] == number] if held else [],
+            }
+        )
+    return out
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Shop: requirements, sharing, revoking
 
@@ -221,6 +265,16 @@ def _missing(profile: src_models.LanyardProfile, user: auth_models.User, level: 
     checks not yet passed, and for a Level 3 minimum the trade proof."""
     if level >= min_level:
         return []
+    if level == 0 and profile.submitted_at is not None:
+        return [
+            {
+                "key": item["check_key"],
+                "label": lanyard.CHECK_LABELS.get(item["check_key"], item["check_key"]),
+                "section": "overview",
+                "status": item["status"] or lanyard.CHECK_PENDING,
+            }
+            for item in lanyard.level1_missing(profile)
+        ]
     if level == 0:
         payload = lanyard.profile_payload(profile, user)
         missing = []
@@ -314,6 +368,10 @@ def share(company_id: int, user: auth_models.User, provider_id: int, message: st
     lanyard.require_editor(user, company_id)
     profile = src_models.LanyardProfile.objects.filter(company_id=company_id).first()
     if shop_level(profile) < 1:
+        if profile is not None and profile.submitted_at is not None:
+            raise LanyardError(
+                "Your Lanyard needs Level 1 first: confirm your email (see Overview)", ERROR_NOT_SUBMITTED, 409
+            )
         raise LanyardError("Submit your Lanyard before you share it", ERROR_NOT_SUBMITTED, 409)
     now = timezone.now()
     row, _ = src_models.LanyardShare.objects.update_or_create(

@@ -702,11 +702,33 @@ class LanyardProfile(django_db_models.Model):
     # 14-day hold as Level 2 for a Level 4 shop whose Level 4 check is back in review.
     level3_since = django_db_models.DateTimeField(null=True, blank=True)
     level4_hold_until = django_db_models.DateTimeField(null=True, blank=True)
+    # When the level last changed (each change is a LanyardLevelHistory row).
+    level_changed_at = django_db_models.DateTimeField(null=True, blank=True)
     created_at = django_db_models.DateTimeField(auto_now_add=True)
     updated_at = django_db_models.DateTimeField(auto_now=True)
 
     class Meta:
         db_table = "lanyard_profiles"
+
+
+class LanyardLevelHistory(django_db_models.Model):
+    """One row per level change: from, to, the check keys that caused it and who did it (None: the system), so we
+    can say when a shop reached a level and why it dropped. Written only by lanyard.compute_level."""
+
+    profile = django_db_models.ForeignKey(
+        LanyardProfile, on_delete=django_db_models.CASCADE, related_name="level_history"
+    )
+    from_level = django_db_models.PositiveSmallIntegerField()
+    to_level = django_db_models.PositiveSmallIntegerField()
+    cause_check_keys = django_db_models.JSONField(default=list, blank=True)
+    actor = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    at = django_db_models.DateTimeField()
+
+    class Meta:
+        db_table = "lanyard_level_history"
+        indexes = [django_db_models.Index(fields=["profile", "at"], name="lanyard_levelhist_profile")]
 
 
 class LanyardDocument(django_db_models.Model):
