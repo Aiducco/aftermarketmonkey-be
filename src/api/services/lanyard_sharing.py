@@ -14,7 +14,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from src import models as src_models
-from src.api.services import lanyard, lanyard_certificates
+from src.api.services import lanyard, lanyard_certificates, lanyard_trade
 from src.api.services.lanyard import LanyardError
 
 logger = logging.getLogger(__name__)
@@ -28,6 +28,7 @@ SCOPE_DETAILS = {
         "items": [
             "Legal and trade name, shop type, city and state",
             "Your Lanyard level and what we checked, and when",
+            "At Level 3, the kind of trade proof (never your suppliers, orders or spend)",
             "Location photos",
         ],
     },
@@ -38,7 +39,19 @@ SCOPE_DETAILS = {
 }
 NOT_SHARED = ["Your full EIN", "The documents and evidence behind each check"]
 
-LEVEL_LABELS = {0: "No Lanyard needed", 1: "Submitted Lanyard (Level 1)", 2: "Verified business (Level 2)"}
+LEVEL_LABELS = {
+    0: "No Lanyard needed",
+    1: "Submitted Lanyard (Level 1)",
+    2: "Verified business (Level 2)",
+    3: "Verified trade (Level 3)",
+}
+# What a brand sees of the trade proof: its kind only, never the supplier, brand, orders or spend (step 4 decision;
+# supplier names wait for the legal check).
+TRADE_PROOF_LABELS = {
+    lanyard_trade.PROOF_DEALER: "Approved dealer of a brand that sells direct",
+    lanyard_trade.PROOF_ACCOUNT: "Distributor account for 3 months or more",
+    lanyard_trade.PROOF_ORDERS: "Regular parts orders, each of the last 3 months",
+}
 
 EVENT_SHARED = "lanyard_shared"
 EVENT_SHARE_REVOKED = "lanyard_share_revoked"
@@ -87,7 +100,7 @@ def _user_label(user: auth_models.User | None) -> dict | None:
 
 
 def shop_level(profile: src_models.LanyardProfile | None) -> int:
-    """0 until the Lanyard is submitted; then its level (1 or 2)."""
+    """0 until the Lanyard is submitted; then its level (1 to 3)."""
     if profile is None or profile.submitted_at is None:
         return 0
     return max(profile.level, 1)
@@ -135,8 +148,18 @@ def brand_view(profile: src_models.LanyardProfile) -> dict:
                 summary.append(_check_entry(check, key, location["label"] or location["city"] or "Location"))
     contact = profile.main_contact
     primary = locations[0] if locations else None
+    level = shop_level(profile)
+    trade = lanyard.trade_check(profile, checks)
+    trade_proof = None
+    if level >= 3 and trade is not None:
+        trade_proof = {
+            "kind": (trade.evidence or {}).get("proof"),
+            "label": TRADE_PROOF_LABELS.get((trade.evidence or {}).get("proof"), "Buys parts regularly"),
+            "checked_at": _iso(trade.checked_at),
+        }
     return {
-        "level": shop_level(profile),
+        "level": level,
+        "trade_proof": trade_proof,
         "status": profile.status,
         "submitted_at": _iso(profile.submitted_at),
         "business": {
@@ -180,8 +203,8 @@ def brand_view(profile: src_models.LanyardProfile) -> dict:
 
 
 def _missing(profile: src_models.LanyardProfile, user: auth_models.User, level: int, min_level: int) -> list[dict]:
-    """What stands between the shop and the brand's minimum: unfinished parts and the submit (Level 1), or the Level 2
-    checks not yet passed."""
+    """What stands between the shop and the brand's minimum: unfinished parts and the submit (Level 1), the Level 2
+    checks not yet passed, and for a Level 3 minimum the trade proof."""
     if level >= min_level:
         return []
     if level == 0:
@@ -193,7 +216,7 @@ def _missing(profile: src_models.LanyardProfile, user: auth_models.User, level: 
                 missing.append({"key": part["key"], "label": label, "section": section})
         missing.append({"key": "submit", "label": "Submit your Lanyard for review", "section": "submit"})
         return missing
-    return [
+    missing = [
         {
             "key": item["check_key"],
             "label": lanyard.CHECK_LABELS.get(item["check_key"], item["check_key"]),
@@ -202,6 +225,17 @@ def _missing(profile: src_models.LanyardProfile, user: auth_models.User, level: 
         }
         for item in lanyard.level2_missing(profile)
     ]
+    trade = lanyard.trade_check(profile) if min_level >= 3 else None
+    if min_level >= 3 and (trade is None or trade.status != lanyard.CHECK_PASSED):
+        missing.append(
+            {
+                "key": lanyard.CHECK_TRADE,
+                "label": "Verified trade: a distributor account, a dealer approval or 3 months of orders",
+                "section": "connections",
+                "status": trade.status if trade else lanyard.CHECK_NOT_PROVIDED,
+            }
+        )
+    return missing
 
 
 def requirements(company_id: int, user: auth_models.User, provider_id: int) -> dict:

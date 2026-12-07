@@ -106,9 +106,15 @@ from src.api.views.lanyard import (
     LanyardCertificateSignedCopyView,
     LanyardCertificateSignView,
     LanyardCertificatesView,
+    LanyardConnectionsView,
     LanyardDocumentFileView,
     LanyardDocumentsView,
     LanyardDocumentView,
+    LanyardEmailCallbackView,
+    LanyardEmailConnectView,
+    LanyardEmailDisconnectView,
+    LanyardEmailSenderExcludeView,
+    LanyardEmailSendersView,
     LanyardFileView,
     LanyardLocationListingView,
     LanyardLocationsView,
@@ -120,6 +126,7 @@ from src.api.views.lanyard import (
     LanyardSharesView,
     LanyardSubmitView,
     LanyardTaxDetailsView,
+    LanyardTradeView,
 )
 from src.api.views.onboarding import (
     CompanyDetailsView,
@@ -935,6 +942,41 @@ urlpatterns = [
         "lanyard/brand-questions/<int:question_id>/reply/",
         LanyardBrandQuestionReplyView.as_view(),
         name="lanyard_brand_question_reply",
+    ),
+    path(
+        "lanyard/connections/",
+        LanyardConnectionsView.as_view(),
+        name="lanyard_connections",
+    ),
+    path(
+        "lanyard/email/connect/",
+        LanyardEmailConnectView.as_view(),
+        name="lanyard_email_connect",
+    ),
+    path(
+        "lanyard/email/google/callback/",
+        LanyardEmailCallbackView.as_view(),
+        name="lanyard_email_google_callback",
+    ),
+    path(
+        "lanyard/email/disconnect/",
+        LanyardEmailDisconnectView.as_view(),
+        name="lanyard_email_disconnect",
+    ),
+    path(
+        "lanyard/email/senders/",
+        LanyardEmailSendersView.as_view(),
+        name="lanyard_email_senders",
+    ),
+    path(
+        "lanyard/email/senders/exclude/",
+        LanyardEmailSenderExcludeView.as_view(),
+        name="lanyard_email_sender_exclude",
+    ),
+    path(
+        "lanyard/trade/",
+        LanyardTradeView.as_view(),
+        name="lanyard_trade",
     ),
     path(
         "admin/lanyard/",

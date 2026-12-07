@@ -244,6 +244,9 @@ def settle_check(profile_id: int, check_id: int, staff: auth_models.User, data: 
         check = profile.checks.filter(id=check_id).first()
         if check is None:
             raise LanyardError("Check not found", lanyard.ERROR_NOT_FOUND, 404)
+        if check.check_key == lanyard.CHECK_TRADE:
+            # Worked out from connections and orders every day (lanyard.refresh_trade); a person never settles it.
+            raise LanyardError("The trade check is automatic", lanyard.ERROR_INVALID_FIELD, 400, "check_id")
         now = timezone.now()
         old_status = check.status
         if action == ACTION_REOPEN:

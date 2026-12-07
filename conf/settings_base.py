@@ -242,6 +242,18 @@ COBALT_API_KEY = os.environ.get("COBALT_API_KEY", "")
 COBALT_BASE_URL = os.environ.get("COBALT_BASE_URL", "https://apigateway.cobaltintelligence.com")
 # Anthropic API key for reading certificates (src.integrations.services.lanyard_ai); "" means the shop types them in.
 LANYARD_ANTHROPIC_API_KEY = os.environ.get("LANYARD_ANTHROPIC_API_KEY", "")
+# Only for verification against a local fake; unset uses Anthropic's API.
+LANYARD_ANTHROPIC_BASE_URL = os.environ.get("LANYARD_ANTHROPIC_BASE_URL") or None
+# Gmail (read-only) for Lanyard trade history: a web OAuth client in our Google Cloud project, gmail.readonly scope.
+# "" client id: Connect Gmail is offered as "not available yet". The redirect URI is this API's
+# lanyard/email/google/callback/ and must be registered on the client. Base URLs point at a local fake in verification.
+GOOGLE_OAUTH_CLIENT_ID = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")
+GOOGLE_OAUTH_CLIENT_SECRET = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "")
+GOOGLE_OAUTH_REDIRECT_URI = os.environ.get("GOOGLE_OAUTH_REDIRECT_URI", "")
+GOOGLE_OAUTH_AUTH_URL = os.environ.get("GOOGLE_OAUTH_AUTH_URL", "https://accounts.google.com/o/oauth2/v2/auth")
+GOOGLE_OAUTH_TOKEN_URL = os.environ.get("GOOGLE_OAUTH_TOKEN_URL", "https://oauth2.googleapis.com/token")
+GOOGLE_OAUTH_REVOKE_URL = os.environ.get("GOOGLE_OAUTH_REVOKE_URL", "https://oauth2.googleapis.com/revoke")
+GMAIL_API_BASE_URL = os.environ.get("GMAIL_API_BASE_URL", "https://gmail.googleapis.com/gmail/v1")
 
 # Always CC'd on every purchase-order email sent via EmailOrderAdapter, in addition to whichever
 # cc_email an order account itself configures (src/integrations/orders/email_order.py). Empty

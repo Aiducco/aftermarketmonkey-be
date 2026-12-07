@@ -983,6 +983,110 @@ class LanyardBrandQuestion(django_db_models.Model):
         indexes = [django_db_models.Index(fields=["request", "asked_at"], name="lanyard_bq_request_at")]
 
 
+class SupplierEmailDomain(django_db_models.Model):
+    """A sender domain we read supplier email from (Lanyard trade history). provider is set for suppliers we carry;
+    others still count as trade under supplier_name. Only mail from these domains (and none the shop excluded) is
+    ever downloaded from a shop's mailbox."""
+
+    domain = django_db_models.CharField(max_length=255, unique=True)
+    supplier_name = django_db_models.CharField(max_length=128)
+    provider = django_db_models.ForeignKey(
+        Providers, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="email_domains"
+    )
+    active = django_db_models.BooleanField(default=True)
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "supplier_email_domains"
+
+
+class LanyardEmailConnection(django_db_models.Model):
+    """A shop's mailbox connected read-only (Gmail) so Lanyard can find its supplier orders. One per company. The
+    refresh token is a Fernet token (LANYARD_FERNET_KEY). history_id is where the next sync starts."""
+
+    STATUS_CONNECTED = "connected"
+    STATUS_NEEDS_RECONNECT = "needs_reconnect"
+    STATUS_DISCONNECTED = "disconnected"
+
+    company = django_db_models.OneToOneField(
+        Company, on_delete=django_db_models.CASCADE, related_name="lanyard_email_connection"
+    )
+    kind = django_db_models.CharField(max_length=16, default="gmail")
+    email = django_db_models.CharField(max_length=255)
+    refresh_token_encrypted = django_db_models.TextField(null=True, blank=True)
+    status = django_db_models.CharField(max_length=24, default=STATUS_CONNECTED)
+    status_reason = django_db_models.CharField(max_length=255, null=True, blank=True)
+    connected_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    connected_at = django_db_models.DateTimeField()
+    history_id = django_db_models.CharField(max_length=32, null=True, blank=True)
+    backfill_done_at = django_db_models.DateTimeField(null=True, blank=True)
+    last_sync_at = django_db_models.DateTimeField(null=True, blank=True)
+    messages_read = django_db_models.PositiveIntegerField(default=0)
+    disconnected_at = django_db_models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "lanyard_email_connections"
+
+
+class LanyardTradeEvent(django_db_models.Model):
+    """A supplier email read into an order event (Lanyard trade history). Only these fields and the message id are
+    kept, never the email. matched: the order is one we already know (placed in the app or reported by the
+    distributor), so it is not counted again. excluded: the shop excluded the sender."""
+
+    KIND_CONFIRMATION = "confirmation"
+    KIND_SHIPPING = "shipping"
+    KIND_INVOICE = "invoice"
+    KIND_OTHER = "other"
+
+    profile = django_db_models.ForeignKey(
+        LanyardProfile, on_delete=django_db_models.CASCADE, related_name="trade_events"
+    )
+    provider = django_db_models.ForeignKey(
+        Providers, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    supplier_name = django_db_models.CharField(max_length=128)
+    sender = django_db_models.CharField(max_length=255)
+    sender_domain = django_db_models.CharField(max_length=255)
+    message_id = django_db_models.CharField(max_length=64)
+    subject = django_db_models.CharField(max_length=255, null=True, blank=True)
+    kind = django_db_models.CharField(max_length=16)
+    order_ref = django_db_models.CharField(max_length=128, null=True, blank=True)
+    occurred_on = django_db_models.DateField()
+    amount = django_db_models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    item_count = django_db_models.PositiveIntegerField(null=True, blank=True)
+    matched = django_db_models.BooleanField(default=False)
+    excluded = django_db_models.BooleanField(default=False)
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "lanyard_trade_events"
+        constraints = [
+            django_db_models.UniqueConstraint(fields=["profile", "message_id"], name="lanyard_trade_event_message")
+        ]
+        indexes = [django_db_models.Index(fields=["profile", "occurred_on"], name="lanyard_trade_event_on")]
+
+
+class LanyardExcludedSender(django_db_models.Model):
+    """A supplier sender the shop told us not to read (an address or a whole domain)."""
+
+    profile = django_db_models.ForeignKey(
+        LanyardProfile, on_delete=django_db_models.CASCADE, related_name="excluded_senders"
+    )
+    sender = django_db_models.CharField(max_length=255)
+    excluded_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    excluded_at = django_db_models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "lanyard_excluded_senders"
+        constraints = [
+            django_db_models.UniqueConstraint(fields=["profile", "sender"], name="lanyard_excluded_sender_unique")
+        ]
+
+
 class CompanyFeatureFlags(django_db_models.Model):
     """
     Per-company feature gate, independent of plan tier -- for staged rollouts where a feature

@@ -120,3 +120,12 @@ class SignCertificatesSchema(Schema):
     accept = fields.Boolean(required=True)
     name = fields.String(required=True, validate=validate.Length(min=2, max=128))
     title = fields.String(required=True, validate=validate.Length(min=2, max=128))
+
+
+class EmailDisconnectSchema(Schema):
+    delete_history = fields.Boolean(required=False, load_default=False)
+
+
+class EmailSenderSchema(Schema):
+    sender = fields.String(required=True, validate=validate.Length(min=3, max=255))
+    include = fields.Boolean(required=False, load_default=False)
