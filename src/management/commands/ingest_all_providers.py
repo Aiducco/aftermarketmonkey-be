@@ -39,9 +39,8 @@ import logging
 import typing
 
 from django.core.management import call_command, get_commands
-from django.db import connection
-
 from django.core.management.base import BaseCommand
+from django.db import connection
 
 from src.audit import scheduled_tasks as audit_scheduled_tasks
 from src.integrations import rate_limit as rate_limit_base
@@ -62,6 +61,7 @@ from src.integrations.services import (
     ntw,
     premier,
     quadratec,
+    randys,
     rough_country,
     sb,
     the_wheel_group,
@@ -69,13 +69,15 @@ from src.integrations.services import (
     tirerack,
     tristate,
     vossen,
-    randys,
     wheelpros,
     wheelpros_products,
     wps,
     xdp,
 )
-from src.search.meilisearch_client import is_configured, reindex_all_master_parts_zero_downtime
+from src.search.meilisearch_client import (
+    is_configured,
+    reindex_all_master_parts_zero_downtime,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -158,59 +160,61 @@ class Command(BaseCommand):
         self._ingest_log("subtask completed | task_name={}".format(task_name))
 
     def handle(self, *args, **options):
-        audit_scheduled_tasks.cleanup_stale_started_executions([
-            _TASK_NAME,
-            "ingest_all_providers_keystone",
-            "ingest_all_providers_meyer",
-            "ingest_all_providers_atech",
-            "ingest_all_providers_rough_country",
-            "ingest_all_providers_dlg",
-            "ingest_all_providers_wheelpros",
-            "ingest_all_providers_premier",
-            "ingest_all_providers_vossen",
-            "ingest_all_providers_tirerack",
-            "ingest_all_providers_quadratec",
-            "ingest_all_providers_elite_wheel",
-            "ingest_all_providers_the_wheel_group",
-            "ingest_all_providers_helmet_house",
-            "ingest_all_providers_tristate",
-            "ingest_all_providers_allpro",
-            "ingest_all_providers_thoroughbred",
-            "ingest_all_providers_xdp",
-            "ingest_all_providers_randys",
-            "ingest_all_providers_sb",
-            "ingest_all_providers_demon",
-            "ingest_all_providers_sync_all_master_parts",
-            "ingest_all_providers_enqueue_pricing_jobs",
-            "ingest_all_providers_meilisearch_reindex",
-            # One per-provider row each, now that sync_all_master_parts_global's Phase 2 audits
-            # each provider's propagation into MasterPart/ProviderPart/inventory individually
-            # instead of bundling all 24 into the single "sync_all_master_parts" row above.
-            "sync_all_master_parts_turn14",
-            "sync_all_master_parts_keystone",
-            "sync_all_master_parts_meyer",
-            "sync_all_master_parts_atech",
-            "sync_all_master_parts_rough_country",
-            "sync_all_master_parts_dlg",
-            "sync_all_master_parts_wheelpros",
-            "sync_all_master_parts_premier",
-            "sync_all_master_parts_vossen",
-            "sync_all_master_parts_tirerack",
-            "sync_all_master_parts_quadratec",
-            "sync_all_master_parts_elite_wheel",
-            "sync_all_master_parts_motorstate",
-            "sync_all_master_parts_wps",
-            "sync_all_master_parts_helmet_house",
-            "sync_all_master_parts_the_wheel_group",
-            "sync_all_master_parts_tristate",
-            "sync_all_master_parts_allpro",
-            "sync_all_master_parts_sb",
-            "sync_all_master_parts_atd",
-            "sync_all_master_parts_thoroughbred",
-            "sync_all_master_parts_xdp",
-            "sync_all_master_parts_randys",
-            "sync_all_master_parts_ntw",
-        ])
+        audit_scheduled_tasks.cleanup_stale_started_executions(
+            [
+                _TASK_NAME,
+                "ingest_all_providers_keystone",
+                "ingest_all_providers_meyer",
+                "ingest_all_providers_atech",
+                "ingest_all_providers_rough_country",
+                "ingest_all_providers_dlg",
+                "ingest_all_providers_wheelpros",
+                "ingest_all_providers_premier",
+                "ingest_all_providers_vossen",
+                "ingest_all_providers_tirerack",
+                "ingest_all_providers_quadratec",
+                "ingest_all_providers_elite_wheel",
+                "ingest_all_providers_the_wheel_group",
+                "ingest_all_providers_helmet_house",
+                "ingest_all_providers_tristate",
+                "ingest_all_providers_allpro",
+                "ingest_all_providers_thoroughbred",
+                "ingest_all_providers_xdp",
+                "ingest_all_providers_randys",
+                "ingest_all_providers_sb",
+                "ingest_all_providers_demon",
+                "ingest_all_providers_sync_all_master_parts",
+                "ingest_all_providers_enqueue_pricing_jobs",
+                "ingest_all_providers_meilisearch_reindex",
+                # One per-provider row each, now that sync_all_master_parts_global's Phase 2 audits
+                # each provider's propagation into MasterPart/ProviderPart/inventory individually
+                # instead of bundling all 24 into the single "sync_all_master_parts" row above.
+                "sync_all_master_parts_turn14",
+                "sync_all_master_parts_keystone",
+                "sync_all_master_parts_meyer",
+                "sync_all_master_parts_atech",
+                "sync_all_master_parts_rough_country",
+                "sync_all_master_parts_dlg",
+                "sync_all_master_parts_wheelpros",
+                "sync_all_master_parts_premier",
+                "sync_all_master_parts_vossen",
+                "sync_all_master_parts_tirerack",
+                "sync_all_master_parts_quadratec",
+                "sync_all_master_parts_elite_wheel",
+                "sync_all_master_parts_motorstate",
+                "sync_all_master_parts_wps",
+                "sync_all_master_parts_helmet_house",
+                "sync_all_master_parts_the_wheel_group",
+                "sync_all_master_parts_tristate",
+                "sync_all_master_parts_allpro",
+                "sync_all_master_parts_sb",
+                "sync_all_master_parts_atd",
+                "sync_all_master_parts_thoroughbred",
+                "sync_all_master_parts_xdp",
+                "sync_all_master_parts_randys",
+                "sync_all_master_parts_ntw",
+            ]
+        )
         self._ingest_log("start")
         execution = audit_scheduled_tasks.start_scheduled_task_execution(_TASK_NAME)
         try:
@@ -233,30 +237,30 @@ class Command(BaseCommand):
             # shared with every other distributor). Running any of this here too would duplicate
             # those fetches against the same rate budget.
             phase1_providers: typing.List[typing.Tuple[str, typing.Callable[[], None]]] = [
-                ("keystone",      self._run_keystone),
-                ("meyer",         self._run_meyer),
-                ("atech",         self._run_atech),
+                ("keystone", self._run_keystone),
+                ("meyer", self._run_meyer),
+                ("atech", self._run_atech),
                 ("rough_country", self._run_rough_country),
-                ("dlg",           self._run_dlg),
-                ("wheelpros",     self._run_wheelpros),
-                ("premier",       self._run_premier),
-                ("vossen",        self._run_vossen),
-                ("tirerack",      self._run_tirerack),
-                ("quadratec",     self._run_quadratec),
-                ("elite_wheel",   self._run_elite_wheel),
-                ("motorstate",    self._run_motorstate),
-                ("wps",           self._run_wps),
+                ("dlg", self._run_dlg),
+                ("wheelpros", self._run_wheelpros),
+                ("premier", self._run_premier),
+                ("vossen", self._run_vossen),
+                ("tirerack", self._run_tirerack),
+                ("quadratec", self._run_quadratec),
+                ("elite_wheel", self._run_elite_wheel),
+                ("motorstate", self._run_motorstate),
+                ("wps", self._run_wps),
                 ("the_wheel_group", self._run_the_wheel_group),
-                ("helmet_house",  self._run_helmet_house),
-                ("tristate",      self._run_tristate),
-                ("allpro",        self._run_allpro),
-                ("sb",           self._run_sb),
-                ("demon",        self._run_demon),
-                ("atd",          self._run_atd),
+                ("helmet_house", self._run_helmet_house),
+                ("tristate", self._run_tristate),
+                ("allpro", self._run_allpro),
+                ("sb", self._run_sb),
+                ("demon", self._run_demon),
+                ("atd", self._run_atd),
                 ("thoroughbred", self._run_thoroughbred),
-                ("xdp",          self._run_xdp),
-                ("randys",       self._run_randys),
-                ("ntw",          self._run_ntw),
+                ("xdp", self._run_xdp),
+                ("randys", self._run_randys),
+                ("ntw", self._run_ntw),
             ]
             for name, run_fn in phase1_providers:
                 self._ingest_log("phase 1 | starting {} fetch".format(name))
@@ -279,8 +283,7 @@ class Command(BaseCommand):
                 "Global catalog + inventory sync (all providers, no pricing) complete.",
             ):
                 self._ingest_log(
-                    "phase 2 | running sync_all_master_parts_global() "
-                    "(Turn14 first, then others; no pricing)"
+                    "phase 2 | running sync_all_master_parts_global() " "(Turn14 first, then others; no pricing)"
                 )
                 master_parts.sync_all_master_parts_global()
             self.stdout.write(self.style.SUCCESS("Master parts global sync completed."))
@@ -302,11 +305,10 @@ class Command(BaseCommand):
             # Intentionally disabled here — run ``index_parts_meilisearch`` from its
             # own nightly cron to avoid OOM during the 4-hour ingest window.
             # ----------------------------------------------------------------
-            ex = audit_scheduled_tasks.start_scheduled_task_execution(
-                "ingest_all_providers_meilisearch_reindex"
-            )
+            ex = audit_scheduled_tasks.start_scheduled_task_execution("ingest_all_providers_meilisearch_reindex")
             audit_scheduled_tasks.mark_scheduled_task_skipped(
-                ex, message="Meilisearch reindex disabled in ingest_all_providers; run index_parts_meilisearch separately."
+                ex,
+                message="Meilisearch reindex disabled in ingest_all_providers; run index_parts_meilisearch separately.",
             )
             self._ingest_log("phase 4 | Meilisearch reindex skipped (run index_parts_meilisearch nightly)")
 
@@ -654,8 +656,10 @@ class Command(BaseCommand):
                 )
                 self._ingest_log(
                     "WheelPros: Product API done -- {} enriched, {} inserted, {} slices ({} failed)".format(
-                        api_stats.parts_updated, api_stats.parts_inserted,
-                        api_stats.slices_done, api_stats.slices_skipped,
+                        api_stats.parts_updated,
+                        api_stats.parts_inserted,
+                        api_stats.slices_done,
+                        api_stats.slices_skipped,
                     )
                 )
             except Exception as exc:  # noqa: BLE001
