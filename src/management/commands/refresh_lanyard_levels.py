@@ -2,7 +2,8 @@
 Lanyard Level 3 (Verified trade), once a day: re-reads every submitted Lanyard's trade proof
 (src.api.services.lanyard.refresh_trade) and recomputes its level. A shop gains Level 3 when a distributor account
 turns 3 months old or its orders reach 3 months; it drops back to Level 2 when there has been no order in 60 days or
-its proof ended. Both are logged on the Lanyard (level_changed) and the shop's Owners and Admins are emailed.
+its proof ended. Level 3 shops get their Level 4 checks started, and a shop reaches Level 4 here on its 90th day
+at Level 3 when the rest is settled. Both are logged on the Lanyard (level_changed) and the shop's Owners and Admins are emailed.
 
 Idempotent: an unchanged proof writes nothing new. --company <id> runs one shop.
 """
@@ -12,7 +13,7 @@ import logging
 from django.core.management.base import BaseCommand
 
 from src import models as src_models
-from src.api.services import lanyard
+from src.api.services import lanyard, lanyard_level4
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,11 @@ class Command(BaseCommand):
                 self.stdout.write("company {}: failed".format(profile.company_id))
                 continue
             profile.refresh_from_db(fields=["level"])
+            if profile.level >= 3:
+                try:
+                    lanyard_level4.ensure_checks(profile)  # Level 4 starts at Level 3 (and on day 90 it can land)
+                except Exception:
+                    logger.exception("Lanyard Level 4 checks failed for company %s", profile.company_id)
             if profile.level != before:
                 changed += 1
                 self.stdout.write(

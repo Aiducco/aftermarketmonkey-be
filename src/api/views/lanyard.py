@@ -16,6 +16,7 @@ from src.api.services import lanyard as lanyard_service
 from src.api.services import (
     lanyard_certificates,
     lanyard_email,
+    lanyard_level4,
     lanyard_people,
     lanyard_sharing,
     lanyard_trade,
@@ -423,6 +424,30 @@ class LanyardPeopleView(views.View):
             request,
             lanyard_schema.PersonSchema(),
             lambda company_id, data: lanyard_people.add_person(company_id, request.user, data),
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardWebsiteCodeView(views.View):
+    """POST /api/lanyard/website/code/ — Email a code to an address on the shop's website (Level 4); returns the profile"""
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(
+            request,
+            lanyard_schema.WebsiteCodeSchema(),
+            lambda company_id, data: lanyard_level4.send_code(company_id, request.user, data),
+        )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class LanyardWebsiteConfirmView(views.View):
+    """POST /api/lanyard/website/confirm/ — Enter the emailed code; returns the profile"""
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(
+            request,
+            lanyard_schema.WebsiteConfirmSchema(),
+            lambda company_id, data: lanyard_level4.confirm_code(company_id, request.user, data),
         )
 
 

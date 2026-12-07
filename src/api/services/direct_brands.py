@@ -562,8 +562,8 @@ def update_settings(user: auth_models.User, body: dict) -> dict:
     if "accepts_multistate" in body and not isinstance(multistate, bool):
         raise _invalid_field("accepts_multistate", "Expected true or false")
     min_level = body.get("lanyard_min_level")
-    if "lanyard_min_level" in body and (isinstance(min_level, bool) or min_level not in (0, 1, 2, 3)):
-        raise _invalid_field("lanyard_min_level", "Pick none, Level 1, Level 2 or Level 3")
+    if "lanyard_min_level" in body and (isinstance(min_level, bool) or min_level not in (0, 1, 2, 3, 4)):
+        raise _invalid_field("lanyard_min_level", "Pick none, Level 1, Level 2, Level 3 or Level 4")
 
     update_fields = []
     if needed_states is not None:

@@ -130,6 +130,8 @@ from src.api.views.lanyard import (
     LanyardSubmitView,
     LanyardTaxDetailsView,
     LanyardTradeView,
+    LanyardWebsiteCodeView,
+    LanyardWebsiteConfirmView,
 )
 from src.api.views.onboarding import (
     CompanyDetailsView,
@@ -914,6 +916,16 @@ urlpatterns = [
         "lanyard/people/<int:person_id>/",
         LanyardPersonView.as_view(),
         name="lanyard_person",
+    ),
+    path(
+        "lanyard/website/code/",
+        LanyardWebsiteCodeView.as_view(),
+        name="lanyard_website_code",
+    ),
+    path(
+        "lanyard/website/confirm/",
+        LanyardWebsiteConfirmView.as_view(),
+        name="lanyard_website_confirm",
     ),
     path(
         "lanyard/locations/<int:location_id>/",

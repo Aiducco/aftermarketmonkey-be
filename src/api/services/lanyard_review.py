@@ -10,9 +10,10 @@ from django.db import transaction
 from django.utils import timezone
 
 from src import models as src_models
-from src.api.services import lanyard, lanyard_certificates
+from src.api.services import lanyard, lanyard_certificates, lanyard_level4
 from src.api.services.lanyard import LanyardError
 from src.domain import lanyard_lookups
+from src.integrations.services import lanyard_storage
 
 Profile = src_models.LanyardProfile
 
@@ -23,8 +24,10 @@ TAB_NEEDS_INFO = "needs_info"
 TAB_CHANGED = "changed"
 TAB_VERIFIED = "verified"
 TAB_NOT_VERIFIED = "not_verified"
+# Level 3 shops with a Level 4 check waiting for a person (their status stays Verified, so they'd hide there).
+TAB_LEVEL4 = "level4"
 TAB_ALL = "all"
-TABS = [TAB_IN_REVIEW, TAB_NEEDS_INFO, TAB_CHANGED, TAB_VERIFIED, TAB_NOT_VERIFIED, TAB_ALL]
+TABS = [TAB_IN_REVIEW, TAB_NEEDS_INFO, TAB_CHANGED, TAB_LEVEL4, TAB_VERIFIED, TAB_NOT_VERIFIED, TAB_ALL]
 
 ACTION_VERIFY = "verify"
 ACTION_FAIL = "fail"
@@ -79,6 +82,8 @@ def _in_tab(row: dict, tab: str) -> bool:
         return True
     if tab == TAB_CHANGED:
         return row["changed_checks"] > 0
+    if tab == TAB_LEVEL4:
+        return row["level4_open"] > 0
     return row["status"] == tab
 
 
@@ -105,6 +110,11 @@ def _queue_row(profile: src_models.LanyardProfile) -> dict:
         "open_checks": sum(1 for check in checks if check.status in _OPEN_CHECK),
         "failed_checks": sum(1 for check in checks if check.status == lanyard.CHECK_FAILED),
         "changed_checks": sum(1 for check in checks if check.changed_at),
+        "level4_open": (
+            sum(1 for check in checks if check.status == lanyard.CHECK_NEEDS_REVIEW and _is_level4(check))
+            if profile.level >= 3
+            else 0
+        ),
         "open_requests": len(open_requests),
         "answered_requests": len(answered),
     }
@@ -123,6 +133,32 @@ def _lookup(check: src_models.LanyardCheck, profile: src_models.LanyardProfile) 
     if check.check_key == lanyard.CHECK_SANCTIONS:
         return lanyard_lookups.sanctions_search()
     return None
+
+
+def _is_level4(check: src_models.LanyardCheck) -> bool:
+    if check.location_id is None:
+        return check.check_key in lanyard.LEVEL4_BUSINESS_CHECKS
+    return check.check_key in lanyard.LEVEL4_LOCATION_CHECKS
+
+
+def _images(check: src_models.LanyardCheck) -> list[dict]:
+    """streetview_match: the Street View image next to the shop's newest storefront photo (signed, short-lived)."""
+    if check.check_key != lanyard.CHECK_STREETVIEW or check.location_id is None:
+        return []
+    images = []
+    key = (check.evidence or {}).get("file_key")
+    if key:
+        images.append({"label": "Street View", "url": lanyard_storage.link(key, "street-view.jpg")})
+    storefront_id = (check.value_checked or {}).get("storefront_id")
+    storefront = src_models.LanyardDocument.objects.filter(id=storefront_id).first() if storefront_id else None
+    if storefront:
+        images.append(
+            {
+                "label": "Storefront (shop's photo)",
+                "url": lanyard_storage.link(storefront.file_key, storefront.file_name),
+            }
+        )
+    return images
 
 
 def _staff_check(
@@ -150,6 +186,8 @@ def _staff_check(
         "changed_at": _iso(check.changed_at),
         "note_to_shop": check.note_to_shop,
         "note_internal": check.note_internal,
+        "required_for_level4": _is_level4(check) and (check.location_id is None or check.location_id == primary_id),
+        "images": _images(check),
         "lookup": _lookup(check, profile),
         "can_rerun": _can_rerun(check),
     }
@@ -157,6 +195,8 @@ def _staff_check(
 
 def _can_rerun(check: src_models.LanyardCheck) -> bool:
     """Cobalt's checks and the phone line can run again while open (a settled one is reopened first)."""
+    if check.check_key == lanyard.CHECK_STREETVIEW:
+        return check.status in _OPEN_CHECK  # a new image, e.g. after Street View was down
     if check.location_id is not None or check.status not in _OPEN_CHECK:
         return False
     if check.check_key == lanyard.CHECK_PHONE_LINE:
@@ -299,6 +339,11 @@ def rerun_check(profile_id: int, check_id: int, staff: auth_models.User) -> dict
     check = profile.checks.filter(id=check_id).first()
     if check is None:
         raise LanyardError("Check not found", lanyard.ERROR_NOT_FOUND, 404)
+    if check.check_key == lanyard.CHECK_STREETVIEW and check.location is not None:
+        if not _can_rerun(check):
+            raise LanyardError("Only an open Street View check runs again", ERROR_NOT_ALLOWED, 409)
+        lanyard_level4.run_streetview(profile, check.location, force=True)
+        return get_case(profile.id, staff)
     if check.check_key == lanyard.CHECK_PHONE_LINE and check.location_id is None:
         if not lanyard.twilio_lookup.is_configured():
             raise LanyardError("Twilio isn't set up", lanyard.ERROR_NOT_CONFIGURED, 503)

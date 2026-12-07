@@ -44,6 +44,7 @@ LEVEL_LABELS = {
     1: "Submitted Lanyard (Level 1)",
     2: "Verified business (Level 2)",
     3: "Verified trade (Level 3)",
+    4: "Fully verified (Level 4)",
 }
 # What a brand sees of the trade proof: its kind only, never the supplier, brand, orders or spend (step 4 decision;
 # supplier names wait for the legal check).
@@ -146,10 +147,19 @@ def brand_view(profile: src_models.LanyardProfile) -> dict:
             # Other locations never block Level 2; show their checks only once they exist.
             if location["is_primary"] or check is not None:
                 summary.append(_check_entry(check, key, location["label"] or location["city"] or "Location"))
-    # People (6.3): brands see only whether the declared people match the state, never who they are.
-    people_match = by_key.get((None, lanyard.CHECK_PEOPLE_MATCH))
-    if people_match is not None:
-        summary.append(_check_entry(people_match, lanyard.CHECK_PEOPLE_MATCH, "Business"))
+    # Level 4 (6.5): each check's state once it exists, never what's behind it (who the people are, the report, the
+    # Street View image, the address the code went to). Risk flags are never shown.
+    for key in lanyard.LEVEL4_BUSINESS_CHECKS:
+        if key == lanyard.CHECK_PEOPLE_SANCTIONS:
+            continue  # brands see the company's sanctions line; the people's stays with us
+        check = by_key.get((None, key))
+        if check is not None:
+            summary.append(_check_entry(check, key, "Business"))
+    primary = locations[0] if locations else None
+    for key in lanyard.LEVEL4_LOCATION_CHECKS:
+        check = by_key.get((primary["id"], key)) if primary else None
+        if check is not None:
+            summary.append(_check_entry(check, key, primary["label"] or primary["city"] or "Location"))
     contact = profile.main_contact
     primary = locations[0] if locations else None
     level = shop_level(profile)

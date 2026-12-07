@@ -152,10 +152,20 @@ LEVEL_HOLD_DAYS = 14
 # Passed while a proof holds and there is an order in the last 60 days; Expired when the proof is there but the last
 # order is older; Not provided when there is no proof yet. Never set by a person.
 CHECK_TRADE = "trade"
-# People (step 6.3): not in any level yet; Level 4 in step 6.5. lanyard_people writes them.
+# People (step 6.3), written by lanyard_people; part of Level 4.
 CHECK_PEOPLE_MATCH = "people_match"
 CHECK_PEOPLE_SANCTIONS = "people_sanctions"
 PROVIDER_AUTO = "auto"
+
+# Level 4, Fully verified (step 6.5): Level 3 for LEVEL4_DAYS in a row, plus every one of these Passed or Verified
+# (lanyard_level4 writes the website and Street View checks, lanyard_reputation the report). Like Level 2, a Level 4
+# shop whose Level 4 check is back in review keeps Level 4 for LEVEL_HOLD_DAYS; a Failed one drops it to Level 3.
+CHECK_WEBSITE_CONTROL = "website_control"
+CHECK_STREETVIEW = "streetview_match"
+CHECK_REPUTATION = "reputation"
+LEVEL4_BUSINESS_CHECKS = [CHECK_PEOPLE_MATCH, CHECK_PEOPLE_SANCTIONS, CHECK_WEBSITE_CONTROL, CHECK_REPUTATION]
+LEVEL4_LOCATION_CHECKS = [CHECK_STREETVIEW]
+LEVEL4_DAYS = 90
 
 EVENT_REQUEST_ANSWERED = "request_answered"
 EVENT_LEVEL = "level_changed"
@@ -696,6 +706,22 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
             for request in profile.requests.filter(closed_at__isnull=True).select_related("check_item")
         ],
         "level2_missing": level2_missing(profile, checks),
+        "level4": _level4_payload(profile, checks),
+    }
+
+
+def _level4_payload(profile: src_models.LanyardProfile, checks: list) -> dict:
+    """Where the shop stands on Level 4: days at Level 3 and what's still open. Risk flags and the report's content
+    are never shown to the shop."""
+    from src.api.services import lanyard_level4  # imports this module
+
+    return {
+        "days_at_level3": level4_days(profile),
+        "days_needed": LEVEL4_DAYS,
+        "level3_since": _iso(profile.level3_since) if profile.level3_since else None,
+        "hold_until": _iso(profile.level4_hold_until) if profile.level4_hold_until else None,
+        "missing": level4_missing(profile, checks) if profile.level >= 3 else [],
+        "website": lanyard_level4.website_payload(profile),
     }
 
 
@@ -830,6 +856,10 @@ def update_business(company_id: int, user: auth_models.User, data: dict) -> dict
                     _run_listing_check(profile, location, location.google_place)
         if "phone" in changed and profile.submitted_at:
             _run_phone_check(profile)
+        if "website" in changed:
+            from src.api.services import lanyard_level4  # imports this module
+
+            lanyard_level4.sync_website_check(profile, only_if_exists=True)
         # After submit, a new legal name, entity, state or EIN goes back to a person.
         if profile.submitted_at and {"legal_name", "entity_type", "registration_state", "ein"} & set(changed):
             _queue_business_checks(profile)
@@ -1309,6 +1339,9 @@ def _run_location_checks(profile: src_models.LanyardProfile, location: src_model
     _run_address_check(profile, location)
     if location.google_place:
         _run_listing_check(profile, location, location.google_place)
+    from src.api.services import lanyard_level4  # imports this module
+
+    lanyard_level4.on_location_change(profile, location)
 
 
 def update_location(company_id: int, user: auth_models.User, location_id: int, data: dict) -> dict:
@@ -1507,6 +1540,10 @@ def upload_document(
             transaction.on_commit(lambda: _read_in_background(document.id))
         if document_type in PHOTO_TYPES:
             _run_photos_check(profile, location)
+            if document_type == DOC_PHOTO_STOREFRONT:
+                from src.api.services import lanyard_level4  # imports this module
+
+                lanyard_level4.on_location_change(profile, location)
     return profile_payload(profile, user)
 
 
@@ -2013,6 +2050,9 @@ CHECK_LABELS = {
     CHECK_TRADE: "Buys parts regularly",
     CHECK_PEOPLE_MATCH: "Owners and officers declared and matched with the state",
     CHECK_PEOPLE_SANCTIONS: "Owners and officers not on sanctions lists",
+    CHECK_WEBSITE_CONTROL: "Controls its website",
+    CHECK_STREETVIEW: "Street View matches the shop's photos",
+    CHECK_REPUTATION: "Online reputation reviewed",
 }
 
 
@@ -2050,6 +2090,31 @@ def level2_missing(profile: src_models.LanyardProfile, checks: list | None = Non
         if check is None or check.status not in CHECK_OK:
             missing.append({"check_key": key, "location_id": location_id, "status": check.status if check else None})
     return missing
+
+
+def level4_missing(profile: src_models.LanyardProfile, checks: list | None = None) -> list[dict]:
+    """The Level 4 checks not yet Passed or Verified, like level2_missing."""
+    if checks is None:
+        checks = list(profile.checks.all())
+    primary = primary_location(profile.company_id)
+    by_key = {(check.location_id, check.check_key): check for check in checks}
+    wanted = [(None, key) for key in LEVEL4_BUSINESS_CHECKS]
+    wanted += [(primary.id, key) for key in LEVEL4_LOCATION_CHECKS] if primary else []
+    missing = []
+    for location_id, key in wanted:
+        check = by_key.get((location_id, key))
+        if check is None or check.status not in CHECK_OK:
+            missing.append({"check_key": key, "location_id": location_id, "status": check.status if check else None})
+    if not primary:
+        missing += [{"check_key": key, "location_id": None, "status": None} for key in LEVEL4_LOCATION_CHECKS]
+    return missing
+
+
+def level4_days(profile: src_models.LanyardProfile, now: datetime.datetime | None = None) -> int:
+    """Whole days the shop has held Level 3 without a break (0 below Level 3)."""
+    if profile.level3_since is None:
+        return 0
+    return max(0, ((now or timezone.now()) - profile.level3_since).days)
 
 
 def trade_check(profile: src_models.LanyardProfile, checks: list | None = None) -> src_models.LanyardCheck | None:
@@ -2129,6 +2194,20 @@ def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | 
     if level == 2 and trade is not None and trade.status == CHECK_PASSED:
         level = 3
 
+    # Level 4: Level 3 for LEVEL4_DAYS in a row and every Level 4 check settled, with the same 14-day hold as Level 2.
+    level3_since = (profile.level3_since or now) if level >= 3 else None
+    hold4 = None
+    level4_open: list[dict] = []
+    if level == 3:
+        level4_open = level4_missing(profile, checks)
+        long_enough = level3_since <= now - datetime.timedelta(days=LEVEL4_DAYS)
+        failed4 = any(item["status"] == CHECK_FAILED for item in level4_open)
+        held = profile.level4_hold_until
+        if long_enough and not level4_open:
+            level = 4
+        elif long_enough and profile.level == 4 and not failed4 and (held is None or held > now):
+            level, hold4 = 4, held or now + datetime.timedelta(days=LEVEL_HOLD_DAYS)
+
     if open_requests:
         status = Profile.STATUS_NEEDS_INFO
     elif level >= 2:
@@ -2138,9 +2217,14 @@ def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | 
     else:
         status = Profile.STATUS_IN_REVIEW
 
-    if (status, level, hold) != (profile.status, profile.level, profile.level_hold_until):
+    reached3 = level >= 3 and old[1] < 3
+    current = (profile.status, profile.level, profile.level_hold_until, profile.level3_since, profile.level4_hold_until)
+    if (status, level, hold, level3_since, hold4) != current:
         profile.status, profile.level, profile.level_hold_until = status, level, hold
-        profile.save(update_fields=["status", "level", "level_hold_until", "updated_at"])
+        profile.level3_since, profile.level4_hold_until = level3_since, hold4
+        profile.save(
+            update_fields=["status", "level", "level_hold_until", "level3_since", "level4_hold_until", "updated_at"]
+        )
         if old != (status, level):
             log_event(
                 profile,
@@ -2155,9 +2239,16 @@ def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | 
             profile_id = profile.id
             if status == Profile.STATUS_VERIFIED and old[0] != Profile.STATUS_VERIFIED:
                 transaction.on_commit(lambda: _email_shop_in_background(profile_id, SHOP_EMAIL_VERIFIED, {}))
+            elif level == 4 and old[1] < 4:
+                transaction.on_commit(lambda: _email_shop_in_background(profile_id, SHOP_EMAIL_FULLY_VERIFIED, {}))
+            elif level == 3 and old[1] == 4:
+                why4 = _level4_drop_reason(level4_open)
+                transaction.on_commit(
+                    lambda: _email_shop_in_background(profile_id, SHOP_EMAIL_LEVEL4_DROPPED, {"reason": why4})
+                )
             elif level == 3 and old[1] < 3:
                 transaction.on_commit(lambda: _email_shop_in_background(profile_id, SHOP_EMAIL_TRADE_VERIFIED, {}))
-            elif level == 2 and old[1] == 3:
+            elif level == 2 and old[1] >= 3:
                 reason = trade_drop_reason(trade)
                 transaction.on_commit(
                     lambda: _email_shop_in_background(profile_id, SHOP_EMAIL_TRADE_DROPPED, {"reason": reason})
@@ -2172,7 +2263,23 @@ def compute_level(profile: src_models.LanyardProfile, actor: auth_models.User | 
                 from src.api.services import lanyard_alerts  # imports this module
 
                 lanyard_alerts.tell_brands(profile, old[1], level, status)
+    if reached3:
+        # The Level 4 checks start once a shop has Level 3 (nothing is spent on shops below it).
+        from src.api.services import lanyard_level4  # imports this module
+
+        lanyard_level4.start_in_background(profile.id)
     return old
+
+
+def _level4_drop_reason(missing: list[dict]) -> str:
+    """Why Level 4 no longer holds, in the shop's words."""
+    failed = [item for item in missing if item["status"] == CHECK_FAILED]
+    labels = sorted({CHECK_LABELS.get(item["check_key"], item["check_key"]) for item in (failed or missing)})
+    if failed:
+        return "This check didn't pass: {}.".format("; ".join(labels))
+    if missing:
+        return "These checks were still open after {} days: {}.".format(LEVEL_HOLD_DAYS, "; ".join(labels))
+    return "A risk flag on your Lanyard is open while we look."
 
 
 def _level2_drop_reason(missing: list[dict]) -> str:
@@ -2252,6 +2359,8 @@ SHOP_EMAIL_TRADE_VERIFIED = "trade_verified"
 SHOP_EMAIL_TRADE_DROPPED = "trade_dropped"
 SHOP_EMAIL_LEVEL_DROPPED = "level_dropped"
 SHOP_EMAIL_RECHECK = "recheck"
+SHOP_EMAIL_FULLY_VERIFIED = "fully_verified"
+SHOP_EMAIL_LEVEL4_DROPPED = "level4_dropped"
 
 
 # Management commands set this to False: a daemon thread dies with the process before the email goes out.
@@ -2305,6 +2414,21 @@ def _email_shop(profile_id: int, kind: str, context: dict) -> None:
             subject = context.get("subject") or "Something changed on your Lanyard"
             lines = list(context.get("lines") or [])
             lines.append("You keep your level for {} days while we look.".format(LEVEL_HOLD_DAYS))
+            button = "Open your Lanyard"
+        elif kind == SHOP_EMAIL_FULLY_VERIFIED:
+            subject = "{} is Fully verified on AftermarketScout".format(company.name)
+            lines = [
+                "{} is now Fully verified (Level 4), the highest level on Lanyard.".format(company.name),
+                "Brands you share your Lanyard with can see it, and brands that ask for Level 4 can approve you.",
+            ]
+            button = "Open your Lanyard"
+        elif kind == SHOP_EMAIL_LEVEL4_DROPPED:
+            subject = "Your Lanyard is back to Verified trade (Level 3)"
+            lines = [
+                "{} is no longer Fully verified (Level 4).".format(company.name),
+                context.get("reason", ""),
+                "Open your Lanyard to see what's left; Level 4 comes back once it's settled.",
+            ]
             button = "Open your Lanyard"
         elif kind == SHOP_EMAIL_TRADE_DROPPED:
             subject = "Your Lanyard is back to Verified business (Level 2)"

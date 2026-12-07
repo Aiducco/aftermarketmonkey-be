@@ -243,6 +243,7 @@ def email_shop_changes(profile: src_models.LanyardProfile, checks: list[src_mode
 
 # Why, by the level the shop dropped to.
 DROP_REASONS = {
+    3: "A Level 4 check didn't pass, or stayed open too long after a change.",
     2: "We no longer see the regular trade that Level 3 needs.",
     1: "A Level 2 check didn't pass, or stayed open too long after a change.",
 }
