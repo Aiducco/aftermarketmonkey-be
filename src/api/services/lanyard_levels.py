@@ -7,6 +7,8 @@ describes them. Never holds evidence or internal notes.
 
 import datetime
 
+from django.conf import settings
+
 from src import models as src_models
 from src.api.services import lanyard, lanyard_trade
 
@@ -115,13 +117,23 @@ def what_we_check() -> list[dict]:
                 "key": key,
                 "label": lanyard.CHECK_LABELS.get(key, key),
                 "source": lanyard_sources.public_source(key),
-                # The trade proof is read again every day (refresh_lanyard_levels).
-                "recheck_days": 1 if key == lanyard.CHECK_TRADE else lanyard_alerts.RECHECK_DAYS.get(key),
+                "recheck_days": _recheck_days(key, lanyard_alerts.RECHECK_DAYS),
             }
             for key in level_keys(item["level"])
         ]
         out.append({"level": item["level"], "name": item["name"], "checks": checks})
     return out
+
+
+def _recheck_days(key: str, recheck_days: dict) -> int | None:
+    """How often we look again on our own, for the public page."""
+    if key == lanyard.CHECK_TRADE:
+        return 1  # refresh_lanyard_levels reads the trade proof every day
+    if key == lanyard.CHECK_SANCTIONS:
+        return 7  # the weekly SDN screening (lanyard_ofac_refresh); Cobalt's own search runs less often
+    if key == lanyard.CHECK_REPUTATION:
+        return settings.LANYARD_REPUTATION_DAYS
+    return recheck_days.get(key)
 
 
 def _row(check: src_models.LanyardCheck | None, key: str, where: str | None, submitted_at, profile=None) -> dict:

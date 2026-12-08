@@ -237,8 +237,20 @@ def verified_by_team(check: src_models.LanyardCheck) -> bool:
     return check.status == lanyard.CHECK_VERIFIED or bool(check.checked_by_id and check.status in lanyard.CHECK_OK)
 
 
+# The public page names every way a check can be settled, where one source alone would mislead.
+_PUBLIC_SOURCES = {
+    lanyard.CHECK_SANCTIONS: "US Treasury (OFAC) and other sanctions lists, via "
+    + COBALT
+    + "; and every week, the Treasury's SDN list for the business, its other names and its people",
+    lanyard.CHECK_CONTROL: "A code sent to an email at your website or to the phone on your Google listing, or a call "
+    "with our team",
+}
+
+
 def public_source(key: str) -> str | None:
     """The usual source of a check, for the public "What we check" page (a state reads as "Your state's")."""
+    if key in _PUBLIC_SOURCES:
+        return _PUBLIC_SOURCES[key]
     sources = _SOURCES.get(key)
     if not sources:
         return None
