@@ -33,7 +33,7 @@ LEVELS = [
         "level": LEVEL_VERIFIED_TRADE,
         "name": "Verified trade",
         "meaning": "A verified business that buys parts regularly.",
-        "unlocks": "Brands can approve you automatically on Verified trade.",
+        "unlocks": "Brands see that you buy parts regularly, and how we know.",
     },
     {
         "level": LEVEL_FULLY_VERIFIED,
