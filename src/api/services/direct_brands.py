@@ -464,6 +464,8 @@ def _settings_payload(direct_brand: src_models.DirectBrand) -> dict:
             if updater
             else None
         ),
+        # When any setting was last saved (the row's own timestamp); null until someone saves.
+        "updated_at": direct_brand.updated_at.isoformat() if updater and direct_brand.updated_at else None,
         "needed_states": list(direct_brand.needed_states or []),
         "accepts_multistate": direct_brand.accepts_multistate,
         "lanyard_min_level": direct_brand.lanyard_min_level,
@@ -576,12 +578,12 @@ def update_settings(user: auth_models.User, body: dict) -> dict:
     if min_level is not None:
         direct_brand.lanyard_min_level = min_level
         update_fields.append("lanyard_min_level")
-    if update_fields:
-        direct_brand.settings_updated_by = user
-        update_fields.append("settings_updated_by")
     if order_email is not None:
         direct_brand.order_email = order_email
         update_fields.append("order_email")
+    if update_fields:
+        direct_brand.settings_updated_by = user
+        update_fields.append("settings_updated_by")
     if patch is not None:
         policy = shipping_policy_payload(direct_brand)
         policy.update(patch)

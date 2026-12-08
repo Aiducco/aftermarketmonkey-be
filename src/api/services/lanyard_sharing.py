@@ -109,7 +109,20 @@ _CHECK_SECTIONS = {
     lanyard.CHECK_ADDRESS: "location",
     lanyard.CHECK_GOOGLE_LISTING: "location",
     lanyard.CHECK_RESALE_PERMIT: "certificate",
+    lanyard.CHECK_PHOTOS: "location",
+    lanyard.CHECK_CONTROL: "business",
+    lanyard.CHECK_PHONE_LINE: "business",
+    lanyard.CHECK_ONLINE_CHANNEL: "what-you-do",
 }
+# Checks that wait on the shop while pending (it sends and enters the code); other pending checks are with our team.
+_SHOP_MOVES = {lanyard.CHECK_CONTROL}
+
+
+def _with_us(check_key: str, status: str | None) -> bool:
+    """True when the check needs nothing from the shop: our team (or a provider) has it."""
+    if status == lanyard.CHECK_NEEDS_REVIEW:
+        return True
+    return status in (None, lanyard.CHECK_PENDING) and check_key not in _SHOP_MOVES
 
 
 def _iso(value: datetime.datetime | None) -> str | None:
@@ -331,6 +344,7 @@ def _missing(profile: src_models.LanyardProfile, user: auth_models.User, level: 
             "label": lanyard.CHECK_LABELS.get(item["check_key"], item["check_key"]),
             "section": _CHECK_SECTIONS.get(item["check_key"], "overview"),
             "status": item["status"] or lanyard.CHECK_PENDING,
+            "with_us": _with_us(item["check_key"], item["status"]),
         }
         for item in lanyard.level2_missing(profile)
     ]
@@ -350,6 +364,8 @@ def _missing(profile: src_models.LanyardProfile, user: auth_models.User, level: 
 def requirements(company_id: int, user: auth_models.User, provider_id: int) -> dict:
     """What asking this brand for access takes: its minimum level, where the shop stands, what is missing, what would
     be shared, and the preview of what the brand would see."""
+    from src.api.services import lanyard_flags  # imports lanyard
+
     provider, direct_brand = lanyard_certificates._direct_brand_provider(provider_id)
     profile = lanyard.get_or_create_profile(company_id, user)
     min_level = direct_brand.lanyard_min_level if direct_brand else 0
@@ -367,6 +383,8 @@ def requirements(company_id: int, user: auth_models.User, provider_id: int) -> d
         # A brand with a minimum reviews requests by the Lanyard, so a request to it always shares it.
         "share_required": min_level > 0,
         "can_edit": lanyard.can_edit(user, company_id),
+        # New sharing waits while we check something (an open risk flag); the shop isn't told what.
+        "sharing_paused": level >= 1 and lanyard_flags.has_open(profile),
         "missing": _missing(profile, user, level, min_level),
         "shared": share is not None,
         "shared_at": _iso(share.consented_at) if share else None,
