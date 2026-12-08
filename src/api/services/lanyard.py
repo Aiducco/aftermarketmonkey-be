@@ -316,13 +316,13 @@ def get_or_create_profile(company_id: int, user: auth_models.User) -> src_models
     company = src_models.Company.objects.get(id=company_id)
     location = primary_location(company_id)
     main_contact = _default_main_contact(company_id, user)
-    registration_state = (location.state if location else None) or company.state_province
+    registration_state = state_code(location.state if location else None) or state_code(company.state_province)
     try:
         with transaction.atomic():
             profile = src_models.LanyardProfile.objects.create(
                 company_id=company_id,
                 main_contact=main_contact,
-                registration_state=(registration_state or "").strip().upper()[:8] or None,
+                registration_state=registration_state,
             )
             prefilled = []
             # Phone is shared with General Info; a shop that only ever gave one on its location starts with that.
@@ -806,7 +806,7 @@ def profile_payload(profile: src_models.LanyardProfile, user: auth_models.User) 
         # What sign-up gave us, to start the first location when the shop has none.
         "signup_address": {
             "city": company.city or None,
-            "state": company.state_province or None,
+            "state": state_code(company.state_province),
             "postal_code": company.postal_code or None,
         },
         # Newest certificate per location, and each location's certificate status (the primary's is required).
@@ -1157,15 +1157,20 @@ def _street_key(address1: str | None, postal_code: str | None) -> str:
 
 
 def _write_check(
-    profile: src_models.LanyardProfile, location_id: int | None, check_key: str, defaults: dict
+    profile: src_models.LanyardProfile,
+    location_id: int | None,
+    check_key: str,
+    defaults: dict,
+    mark_changed: bool = True,
 ) -> src_models.LanyardCheck:
     """Writes one check. After submit, a check whose checked value changes, or that is new, is marked changed: the
-    shop sees "Changed, we'll check it again" and our staff hear about it (see _report_changes)."""
+    shop sees "Changed, we'll check it again" and our staff hear about it (see _report_changes). `mark_changed=False`
+    is for checks that settle themselves and that no person looks at (the Level 1 email and can-act on submit)."""
     existing = src_models.LanyardCheck.objects.filter(
         profile=profile, location_id=location_id, check_key=check_key
     ).first()
     submitted = profile.status != src_models.LanyardProfile.STATUS_DRAFT and profile.submitted_at is not None
-    if submitted and (existing is None or existing.value_checked != defaults.get("value_checked")):
+    if mark_changed and submitted and (existing is None or existing.value_checked != defaults.get("value_checked")):
         defaults = {**defaults, "changed_at": timezone.now()}
     check, _ = src_models.LanyardCheck.objects.update_or_create(
         profile=profile, location_id=location_id, check_key=check_key, defaults=defaults
@@ -1382,7 +1387,17 @@ _US_STATES = {
     "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK", "OR",
     "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY", "PR",
 }  # fmt: skip
+_STATE_CODES_BY_NAME = {name.upper(): code for code, name in lanyard_lookups.STATE_NAMES.items()}
 _ADDRESS_FIELDS = ["address1", "address2", "city", "state", "postal_code"]
+
+
+def state_code(value: str | None) -> str | None:
+    """A US state as its 2-letter code, from a code or a full name in any case ("az", "Arizona"); None otherwise.
+    Sign-up keeps the state as typed, so it can be either."""
+    text = " ".join((value or "").split()).upper()
+    if text in _US_STATES:
+        return text
+    return _STATE_CODES_BY_NAME.get(text)
 
 
 def _address_note(result: dict) -> str | None:
@@ -2541,6 +2556,7 @@ def _write_level1_checks(profile: src_models.LanyardProfile, user: auth_models.U
             "checked_at": now,
             "note_to_shop": None,
         },
+        mark_changed=False,
     )
     email = (user.email or "").strip().lower()
     current = profile.checks.filter(location__isnull=True, check_key=CHECK_EMAIL_CONFIRMED).first()
@@ -2564,6 +2580,7 @@ def _start_email_confirmation(profile: src_models.LanyardProfile, user: auth_mod
             "checked_at": None,
             "note_to_shop": "We emailed a link to {}. Open it to confirm your email.".format(email),
         },
+        mark_changed=False,
     )
     token = signing.dumps({"p": profile.id, "e": email}, salt=EMAIL_CONFIRM_SALT)
     log_event(profile, user, EVENT_EMAIL_CONFIRM_SENT, email=email)
