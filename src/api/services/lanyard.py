@@ -2005,6 +2005,7 @@ def _queue_permit_check(profile: src_models.LanyardProfile, document: src_models
         "state": document.state,
         "permit_number": document.number,
         "purchaser_name": (document.extracted or {}).get("confirmed", {}).get("purchaser_name"),
+        "expires_on": document.expires_on.isoformat() if document.expires_on else None,
         "document_id": document.id,
     }
     _queue_check(
@@ -2012,9 +2013,37 @@ def _queue_permit_check(profile: src_models.LanyardProfile, document: src_models
         document.location_id,
         CHECK_RESALE_PERMIT,
         value,
-        ("state", "permit_number", "purchaser_name"),
+        ("state", "permit_number", "purchaser_name", "expires_on"),  # a renewed permit is looked at again
         PROVIDER_STATE_REGISTRY,
     )
+    # The permit's own end date (read from it and confirmed by the shop): the check expires on that day.
+    src_models.LanyardCheck.objects.filter(
+        profile=profile, location_id=document.location_id, check_key=CHECK_RESALE_PERMIT
+    ).update(expires_at=permit_expires_at(document.expires_on))
+
+
+def permit_expires_at(expires_on: datetime.date | None) -> datetime.datetime | None:
+    """A permit valid until a date stops counting at the start of that date (UTC); None: it doesn't expire."""
+    if expires_on is None:
+        return None
+    return datetime.datetime.combine(expires_on, datetime.time.min, tzinfo=datetime.timezone.utc)
+
+
+def _expire_checks(profile: src_models.LanyardProfile, now: datetime.datetime) -> None:
+    """A resale permit past its end date: expired, which drops the level at once (no hold). Uploading the renewed
+    permit queues the check again."""
+    due = profile.checks.filter(check_key=CHECK_RESALE_PERMIT, expires_at__lte=now).exclude(
+        status__in=CHECK_SETTLED_BAD
+    )
+    for check in due:
+        check.status = CHECK_EXPIRED
+        check.note_to_shop = "Your resale permit expired on {}. Upload the renewed permit in Tax details.".format(
+            "{:%b} {}, {:%Y}".format(check.expires_at, check.expires_at.day, check.expires_at)
+        )
+        check.save(update_fields=["status", "note_to_shop"])
+        log_event(
+            profile, None, EVENT_CHECK, check_key=check.check_key, location_id=check.location_id, status=CHECK_EXPIRED
+        )
 
 
 def document_link(company_id: int, user: auth_models.User, document_id: int) -> dict:
@@ -2795,6 +2824,7 @@ def _compute_level(profile: src_models.LanyardProfile, actor: auth_models.User |
         from src.api.services import lanyard_control  # imports this module
 
         lanyard_control.sync_holder(profile)
+    _expire_checks(profile, now)
     checks = list(profile.checks.all())
     missing1 = level1_missing(profile, checks, now)
     missing = level2_missing(profile, checks)
@@ -2919,8 +2949,10 @@ def _compute_level(profile: src_models.LanyardProfile, actor: auth_models.User |
                         profile_id, SHOP_EMAIL_LEVEL_DROPPED, {"reason": why0, "level": 0, "level_from": old[1]}
                     )
                 )
-            dropped = level < old[1] or (status == Profile.STATUS_NOT_VERIFIED and old[0] != status)
-            if dropped and old[1] >= 1:
+            # Brands see Levels 2 to 4 and the status: a drop from Level 1 to 0 changes nothing they see.
+            dropped = level < old[1] and old[1] >= 2
+            not_verified = status == Profile.STATUS_NOT_VERIFIED and old[0] != status and old[1] >= 1
+            if dropped or not_verified:
                 from src.api.services import lanyard_alerts  # imports this module
 
                 lanyard_alerts.tell_brands(profile, old[1], level, status)

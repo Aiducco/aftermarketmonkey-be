@@ -70,7 +70,9 @@ def drops() -> list[dict]:
         },
         {
             "what": "Nobody left who can act for the business",
-            "then": "Your level holds for {} days, then drops to Not verified.".format(lanyard.LEVEL_HOLD_DAYS),
+            "then": "Your level holds for {} days, then drops below Level 1 until an Owner or Admin is back.".format(
+                lanyard.LEVEL_HOLD_DAYS
+            ),
         },
     ]
 

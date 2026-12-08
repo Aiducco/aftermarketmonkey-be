@@ -13,6 +13,7 @@ from django.utils import timezone
 from src import models as src_models
 from src.api.services import (
     lanyard,
+    lanyard_alerts,
     lanyard_certificates,
     lanyard_channels,
     lanyard_control,
@@ -503,7 +504,7 @@ def mark_not_verified(profile_id: int, staff: auth_models.User, data: dict) -> d
             raise LanyardError(
                 "Only after a Level 2 check has been failed for 14 days", ERROR_NOT_ALLOWED, 409, "status"
             )
-        old_status = profile.status
+        old_status, old_level = profile.status, profile.level
         profile.status = Profile.STATUS_NOT_VERIFIED
         profile.level = min(profile.level, 1)
         profile.level_hold_until = None
@@ -511,4 +512,6 @@ def mark_not_verified(profile_id: int, staff: auth_models.User, data: dict) -> d
         lanyard.log_event(
             profile, staff, EVENT_NOT_VERIFIED, status_from=old_status, note=(data.get("note") or "").strip() or None
         )
+        if old_status != Profile.STATUS_NOT_VERIFIED:
+            lanyard_alerts.tell_brands(profile, old_level, profile.level, Profile.STATUS_NOT_VERIFIED)
     return get_case(profile.id, staff)
