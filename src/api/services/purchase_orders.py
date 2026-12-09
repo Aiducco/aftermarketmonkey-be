@@ -2672,13 +2672,17 @@ def _serialize_external_purchase_order(
         else "inferred"
     )
 
+    # An order found only in the company's mailbox has no connection or account: the supplier's name stands in.
+    provider = order.company_provider.provider if order.company_provider_id else None
     row = {
         "id": order.id,
+        "source": order.source or "api",
+        "supplier_name": order.supplier_name,
         "company_provider_id": order.company_provider_id,
-        "provider_kind_name": order.company_provider.provider.kind_name,
-        "provider_name": order.company_provider.provider.name,
+        "provider_kind_name": provider.kind_name if provider else None,
+        "provider_name": provider.name if provider else order.supplier_name,
         "order_account_id": order.order_account_id,
-        "order_account_label": order.order_account.label,
+        "order_account_label": order.order_account.label if order.order_account_id else None,
         "distributor_order_number": order.distributor_order_number,
         "customer_po_number": order.customer_po_number,
         "order_date": order.order_date.isoformat() if order.order_date else None,
@@ -2698,7 +2702,7 @@ def _serialize_external_purchase_order(
         # to us simply not having fetched one. Keystone's GetOrderHistory is the case this exists
         # for: it carries no address fields and the service has no order-detail call, so the UI
         # must say "not reported" rather than render a blank the user reads as a bug.
-        "ship_to_reportable": _SHIP_TO_REPORTABLE_KINDS.get(order.company_provider.provider.kind, True),
+        "ship_to_reportable": _SHIP_TO_REPORTABLE_KINDS.get(provider.kind, True) if provider else True,
         "estimated_delivery_date": (
             order.estimated_delivery_date.isoformat() if order.estimated_delivery_date else None
         ),

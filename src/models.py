@@ -1395,6 +1395,51 @@ class MailboxConnection(django_db_models.Model):
         db_table = "mailbox_connections"
 
 
+class MailboxMessage(django_db_models.Model):
+    """One email of a connected mailbox that order emails looked at (src.api.services.order_emails). Only what was
+    read from it is kept (read: the order events, numbers and lines; never the body, the attachments, names or
+    addresses), so a message is never downloaded twice and the read can be applied again.
+
+    outcome: skipped (not a supplier order email by its header) | not_order (read: not about buying parts) | order
+    (read: order events) | failed (could not be read; tried again up to 3 times). direction is "in" (from the
+    supplier) or "out" (the shop wrote to the supplier; supplier_key is then the recipient's domain). applied_at is
+    when its events were written to orders; applied lists them ([{owner: "po"|"ext", id, events}])."""
+
+    OUTCOME_SKIPPED = "skipped"
+    OUTCOME_NOT_ORDER = "not_order"
+    OUTCOME_ORDER = "order"
+    OUTCOME_FAILED = "failed"
+
+    connection = django_db_models.ForeignKey(
+        MailboxConnection, on_delete=django_db_models.CASCADE, related_name="messages"
+    )
+    company = django_db_models.ForeignKey(Company, on_delete=django_db_models.CASCADE, related_name="mailbox_messages")
+    message_id = django_db_models.CharField(max_length=64)
+    thread_id = django_db_models.CharField(max_length=64, null=True, blank=True)
+    sent_at = django_db_models.DateTimeField()
+    direction = django_db_models.CharField(max_length=8)
+    supplier_key = django_db_models.CharField(max_length=128, null=True, blank=True)
+    supplier_name = django_db_models.CharField(max_length=128, null=True, blank=True)
+    outcome = django_db_models.CharField(max_length=16)
+    read = django_db_models.JSONField(null=True, blank=True, encoder=DjangoJSONEncoder)
+    model = django_db_models.CharField(max_length=32, null=True, blank=True)
+    input_tokens = django_db_models.PositiveIntegerField(null=True, blank=True)
+    output_tokens = django_db_models.PositiveIntegerField(null=True, blank=True)
+    attempts = django_db_models.PositiveSmallIntegerField(default=0)
+    applied_at = django_db_models.DateTimeField(null=True, blank=True)
+    applied = django_db_models.JSONField(null=True, blank=True, encoder=DjangoJSONEncoder)
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    updated_at = django_db_models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "mailbox_messages"
+        unique_together = [["connection", "message_id"]]
+        indexes = [
+            django_db_models.Index(fields=["company", "outcome", "applied_at"], name="mailbox_msg_apply_idx"),
+            django_db_models.Index(fields=["connection", "thread_id"], name="mailbox_msg_thread_idx"),
+        ]
+
+
 class LanyardTradeEvent(django_db_models.Model):
     """A supplier email read into an order event (Lanyard trade history). Only these fields and the message id are
     kept, never the email. matched: the order is one we already know (placed in the app or reported by the
@@ -6070,16 +6115,36 @@ class ExternalPurchaseOrder(django_db_models.Model):
     company = django_db_models.ForeignKey(
         Company, on_delete=django_db_models.CASCADE, related_name="external_purchase_orders"
     )
+    # Null only for an order found in the company's mailbox (source "email"): no connection reported it.
     company_provider = django_db_models.ForeignKey(
-        CompanyProviders, on_delete=django_db_models.CASCADE, related_name="external_purchase_orders"
+        CompanyProviders,
+        on_delete=django_db_models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="external_purchase_orders",
     )
     # Which order account's credentials actually discovered this order -- required (unlike
     # PurchaseOrder.order_account, which is nullable because it defaults to "whichever account
     # is is_default"): every poll is explicitly scoped to one CompanyProviderOrderAccount
     # (Keystone's 3 accounts included), so there is no "default" to fall back to here.
+    # Null for an email order.
     order_account = django_db_models.ForeignKey(
-        CompanyProviderOrderAccount, on_delete=django_db_models.CASCADE, related_name="external_purchase_orders"
+        CompanyProviderOrderAccount,
+        on_delete=django_db_models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="external_purchase_orders",
     )
+
+    # Order emails (src.api.services.order_emails). source is "email" for an order found only in the company's mailbox
+    # (no connection, no account); null means a distributor's order-history API reported it (every row before this).
+    # supplier_name is the supplier as its emails name it, supplier_key the sender domain that groups its orders, and
+    # email_refs the normalized order, PO and invoice numbers that link later emails to this order.
+    SOURCE_EMAIL = "email"
+    source = django_db_models.CharField(max_length=8, null=True, blank=True)
+    supplier_name = django_db_models.CharField(max_length=128, null=True, blank=True)
+    supplier_key = django_db_models.CharField(max_length=128, null=True, blank=True)
+    email_refs = django_db_models.JSONField(null=True, blank=True, encoder=DjangoJSONEncoder)
 
     # The distributor's own order/sales-order number, normalized per-distributor (see
     # external_order_sync._normalize_order_number -- e.g. Premier's "SO-0009629695" has its
@@ -6228,6 +6293,13 @@ class ExternalPurchaseOrder(django_db_models.Model):
         indexes = [
             django_db_models.Index(fields=["company", "order_date"], name="ext_po_company_date_idx"),
             django_db_models.Index(fields=["company", "tracking_state"], name="ext_po_company_tracking_idx"),
+        ]
+        constraints = [
+            django_db_models.UniqueConstraint(
+                fields=["company", "supplier_key", "distributor_order_number"],
+                condition=django_db_models.Q(source="email"),
+                name="ext_po_email_order_uniq",
+            ),
         ]
 
 

@@ -1238,9 +1238,10 @@ def apply_external_evidence(
             external=row,
         )
         today = now.date()
+        # Every stored box, not only the ones this report named: a box can also come from the supplier's email.
         package_facts = [
             _package_facts(pkg, today=today, resolved=False, distributor_eta=status.estimated_delivery_date)
-            for pkg in packages.values()
+            for pkg in row.packages.all()
         ]
         line_facts = [
             ts.LineFacts(
@@ -1290,4 +1291,86 @@ def apply_external_evidence(
         src_models.ExternalPurchaseOrder.objects.filter(pk=row.pk).update(**update)
         for name, value in update.items():
             setattr(row, name, value)
+    return state
+
+
+# ---------------------------------------------------------------------------
+# Email orders (found only in the company's mailbox; src.api.services.order_emails)
+# ---------------------------------------------------------------------------
+
+_EMAIL_CONFIRMED_KINDS = frozenset(
+    {
+        src_enums.OrderEventKind.ORDERED.value,
+        src_enums.OrderEventKind.CONFIRMED.value,
+        src_enums.OrderEventKind.BACKORDERED.value,
+        src_enums.OrderEventKind.INVOICED.value,
+    }
+)
+_EMAIL_SHIPPED_KINDS = frozenset(
+    {
+        src_enums.OrderEventKind.PACKAGE_SHIPPED.value,
+        src_enums.OrderEventKind.OUT_FOR_DELIVERY.value,
+        src_enums.OrderEventKind.PACKAGE_DELIVERED.value,
+    }
+)
+
+
+def apply_email_evidence(row: src_models.ExternalPurchaseOrder, now: datetime.datetime) -> typing.Optional[str]:
+    """The fulfilment and rollup of an email order from its stored events and boxes (the events and boxes are written
+    by order_emails). Cancelled when a cancellation was read; shipped once a box or a shipping, out-for-delivery or
+    delivered email exists; else confirmed. Backordered while the latest backorder is newer than the latest shipment.
+    A delivered email without a tracking number makes the order delivered. Returns ``fulfillment_state``."""
+    events = list(row.events.order_by("sort_at", "id"))
+    packages = list(row.packages.all())
+    kinds = [e.kind for e in events]
+    if src_enums.OrderEventKind.CANCELLED.value in kinds:
+        state = ts.FULFILMENT_CANCELLED
+    elif packages or any(k in _EMAIL_SHIPPED_KINDS for k in kinds):
+        state = ts.FULFILMENT_SHIPPED
+    elif any(k in _EMAIL_CONFIRMED_KINDS for k in kinds):
+        state = ts.FULFILMENT_CONFIRMED
+    else:
+        state = None
+    if state is None:
+        return None
+    last_backorder = max(
+        (e.sort_at for e in events if e.kind == src_enums.OrderEventKind.BACKORDERED.value), default=None
+    )
+    shipped = [e.sort_at for e in events if e.kind in _EMAIL_SHIPPED_KINDS]
+    has_backorder = state != ts.FULFILMENT_CANCELLED and bool(
+        last_backorder and (not shipped or last_backorder > max(shipped))
+    )
+    today = now.date()
+    package_facts = [
+        _package_facts(pkg, today=today, resolved=False, distributor_eta=row.estimated_delivery_date)
+        for pkg in packages
+    ]
+    shipped_on = min(shipped).date() if shipped else None
+    rollup = ts.tracking_rollup(state, [], package_facts, shipped_on=shipped_on, today=today)
+    rollup_state, delivered_at = rollup.state, rollup.delivered_at
+    delivered_events = [e for e in events if e.kind == src_enums.OrderEventKind.PACKAGE_DELIVERED.value]
+    if (
+        state == ts.FULFILMENT_SHIPPED
+        and not packages
+        and delivered_events
+        and rollup_state in (ts.STATE_IN_TRANSIT, ts.STATE_DELIVERY_NOT_TRACKED)
+    ):
+        rollup_state, delivered_at = ts.STATE_DELIVERED, delivered_events[-1].occurred_at
+    if has_backorder and state != ts.FULFILMENT_CANCELLED and rollup_state in (ts.STATE_DELIVERED, None):
+        rollup_state = ts.STATE_AWAITING_SHIPMENT
+    summary = dict(rollup.summary)
+    update = {
+        "fulfillment_state": state,
+        "tracking_state": rollup_state,
+        "has_backorder": has_backorder,
+        "tracking_eta": rollup.eta or (row.estimated_delivery_date if rollup_state != ts.STATE_DELIVERED else None),
+        "tracking_delivered_at": delivered_at if rollup_state == ts.STATE_DELIVERED else None,
+        "tracking_summary": summary,
+        "tracking_updated_at": now,
+    }
+    resolved = state == ts.FULFILMENT_CANCELLED or rollup_state in (ts.STATE_DELIVERED, ts.STATE_DELIVERY_NOT_TRACKED)
+    update["tracking_resolved_at"] = (row.tracking_resolved_at or now) if resolved else None
+    src_models.ExternalPurchaseOrder.objects.filter(pk=row.pk).update(**update)
+    for name, value in update.items():
+        setattr(row, name, value)
     return state
