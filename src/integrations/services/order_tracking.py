@@ -1028,7 +1028,10 @@ def _package_facts(
     it (UPS/FedEx, not stopped), else the distributor's in-transit word. A box whose carrier polling stopped without
     a delivered signal (not found three times, or older than 30 days) is no longer carrier-tracked; with the
     distributor also done (``resolved``) it is "delivery not tracked" (OQ-10)."""
-    polled_code = pkg.carrier_code in (carriers.UPS, carriers.FEDEX)
+    # Imported here: the registry reads settings at call time (Shippo adds USPS and OnTrac).
+    from src.integrations.carrier_tracking import registry as carrier_registry
+
+    polled_code = pkg.carrier_code in carrier_registry.tracked_carrier_codes()
     # While carrier tracking is off, the carrier fields are not read (Phase 1 box state; AC-14): only a stored
     # "delivered" still counts, so switching the flag never un-delivers a box.
     use_carrier = polled_code and bool(settings.CARRIER_TRACKING_ENABLED)
