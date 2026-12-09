@@ -380,6 +380,10 @@ _DIRECT_BRAND_EMAILS = {
         "Your {brand_name} access was removed",
     ),
     src_enums.NotificationEmailType.DIRECT_BRAND_STAFF_NOTICE: ("direct_brand_staff_notice_email", "{subject}"),
+    src_enums.NotificationEmailType.LANYARD_SHOP_UPDATE: ("lanyard_shop_update_email", "{subject}"),
+    src_enums.NotificationEmailType.LANYARD_BRAND_ALERT: ("lanyard_shop_update_email", "{subject}"),
+    src_enums.NotificationEmailType.LANYARD_WEBSITE_CODE: ("lanyard_shop_update_email", "{subject}"),
+    src_enums.NotificationEmailType.LANYARD_EMAIL_CONFIRM: ("lanyard_shop_update_email", "{subject}"),
 }
 
 
@@ -443,6 +447,26 @@ def _company_user_emails(company: src_models.Company, admins_only: bool) -> list
         if email and email not in emails:
             emails.append(email)
     return emails
+
+
+def send_lanyard_code_email(to_email: str, company: src_models.Company, context: dict) -> bool:
+    """The Level 4 website code, to the one address the shop gave on its own domain (not its users)."""
+    return _send_direct_brand_email(
+        email_type=src_enums.NotificationEmailType.LANYARD_WEBSITE_CODE,
+        to_emails=[to_email],
+        context=context,
+        company=company,
+    )
+
+
+def send_lanyard_email_confirm(to_email: str, company: src_models.Company, context: dict) -> bool:
+    """The Level 1 confirm link, to the email of whoever submitted the Lanyard."""
+    return _send_direct_brand_email(
+        email_type=src_enums.NotificationEmailType.LANYARD_EMAIL_CONFIRM,
+        to_emails=[to_email],
+        context=context,
+        company=company,
+    )
 
 
 def send_staff_notice(subject: str, lines: list[str]) -> bool:

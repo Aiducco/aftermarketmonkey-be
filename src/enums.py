@@ -240,6 +240,14 @@ class NotificationEmailType(enum.Enum):
     DIRECT_BRAND_DECLINED = 9
     DIRECT_BRAND_REVOKED = 10
     DIRECT_BRAND_STAFF_NOTICE = 11
+    # Lanyard review results to the shop (src.api.services.lanyard).
+    LANYARD_SHOP_UPDATE = 12
+    # A shop that shares its Lanyard with a brand dropped a level (src.api.services.lanyard_alerts).
+    LANYARD_BRAND_ALERT = 13
+    # A code sent to an address on the shop's website domain (src.api.services.lanyard_level4, Level 4).
+    LANYARD_WEBSITE_CODE = 14
+    # The confirm link to the email of whoever submitted a Lanyard (src.api.services.lanyard, Level 1).
+    LANYARD_EMAIL_CONFIRM = 15
 
 
 class NotificationEmailStatus(enum.Enum):

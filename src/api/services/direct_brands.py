@@ -17,6 +17,9 @@ from src import enums as src_enums
 from src import models as src_models
 from src.api.services import billing as billing_services
 from src.api.services import integrations as integrations_services
+from src.api.services import lanyard as lanyard_services
+from src.api.services import lanyard_certificates, lanyard_sharing
+from src.domain import lanyard_lookups
 from src.integrations.services import notifications as notifications_services
 
 logger = logging.getLogger(__name__)
@@ -275,6 +278,12 @@ def catalog(company_id: int) -> list[dict]:
     """DirectBrandCatalogItem for every direct-brand provider with a Providers row, with the company's access."""
     items = []
     configs = {db.provider_id: db for db in src_models.DirectBrand.objects.all()}
+    certificates = lanyard_certificates.certificate_status_by_provider(company_id)
+    profile = src_models.LanyardProfile.objects.filter(company_id=company_id).first()
+    shared = (
+        set(profile.shares.filter(revoked_at__isnull=True).values_list("provider_id", flat=True)) if profile else set()
+    )
+    questions = lanyard_sharing.open_questions_by_provider(company_id)
     for provider in _direct_brand_providers():
         direct_brand = configs.get(provider.id)
         entry = integrations_services._get_catalog_entry_for_provider(provider.id) or {}
@@ -293,6 +302,14 @@ def catalog(company_id: int) -> list[dict]:
                 "access": _access_payload(request_row, connection),
                 "company_provider_id": connection.id if connection else None,
                 "shipping_policy": shipping_policy_payload(direct_brand) if direct_brand else _empty_policy(),
+                # Lanyard resale certificate to this brand: signed, more_states, awaiting_signed_copy, or none.
+                "certificate_status": certificates.get(provider.id, "none"),
+                # Lanyard: the level the brand asks for, whether the shop shares with it, and an unanswered question.
+                "lanyard": {
+                    "min_level": direct_brand.lanyard_min_level if direct_brand else 0,
+                    "shared": provider.id in shared,
+                    "open_question": provider.id in questions,
+                },
             }
         )
     return items
@@ -339,13 +356,33 @@ def _send_request_received_email(
         )
 
 
-def request_access(company_id: int, user: auth_models.User, provider_id: int) -> dict:
+def _lanyard_error(e: lanyard_certificates.LanyardError) -> DirectBrandError:
+    return DirectBrandError(e.message, e.error_code, e.status, field=e.field)
+
+
+def share_requirements(company_id: int, user: auth_models.User, provider_id: int) -> dict:
+    """LanyardShareRequirements for asking this brand (its minimum, what is missing, the preview)."""
+    try:
+        return lanyard_sharing.requirements(company_id, user, provider_id)
+    except lanyard_certificates.LanyardError as e:
+        raise _lanyard_error(e)
+
+
+def request_access(
+    company_id: int, user: auth_models.User, provider_id: int, share: bool = False, message: str | None = None
+) -> dict:
     """
     A shop admin asks a direct brand for access. none/declined/revoked -> pending (emails the brand after commit),
     pending stays pending and approved stays approved (no change, no email). Returns DirectBrandAccess.
-    Raises DirectBrandError: 403 admin_required, 404 not_found, 402 plan_limit_reached (shop at its distributor cap).
+    ``share``: the shop shares its Lanyard with the brand (with ``message``), in the same transaction; a shop already
+    pending or approved can share this way too. A brand's minimum Lanyard level gates only new requests.
+    Raises DirectBrandError: 403 admin_required, 404 not_found, 402 plan_limit_reached (shop at its distributor cap),
+    409 lanyard_required (below the brand's minimum, or not sharing with a brand that has one), 409
+    lanyard_not_submitted (sharing a Lanyard not yet submitted).
     """
     _require_company_admin(company_id, user)
+    lanyard_on = bool(settings.LANYARD_ENABLED)  # off: a plain request, no sharing and no minimum
+    share = share and lanyard_on
 
     provider = src_models.Providers.objects.filter(id=provider_id).first()
     if not provider or not integrations_services.is_direct_brand_provider(provider_id):
@@ -360,11 +397,21 @@ def request_access(company_id: int, user: auth_models.User, provider_id: int) ->
         request_row = src_models.IntegrationRequest.objects.select_for_update().get(pk=request_row.pk)
         connection = _feed_connection(company_id, provider_id)
 
-        if connection is not None or request_row.status in (
-            src_models.IntegrationRequest.STATUS_PENDING,
-            src_models.IntegrationRequest.STATUS_APPROVED,
-        ):
-            return _access_payload(request_row, connection)
+        direct_brand = (
+            src_models.DirectBrand.objects.select_related("provider", "brand_company").filter(provider=provider).first()
+        )
+        try:
+            if share:
+                lanyard_sharing.share(company_id, user, provider_id, message)
+            if connection is not None or request_row.status in (
+                src_models.IntegrationRequest.STATUS_PENDING,
+                src_models.IntegrationRequest.STATUS_APPROVED,
+            ):
+                return _access_payload(request_row, connection)
+            if lanyard_on:
+                lanyard_sharing.check_minimum(company_id, user, direct_brand, shared=share)
+        except lanyard_certificates.LanyardError as e:
+            raise _lanyard_error(e)
 
         # Null (legacy "notify me" row), declined or revoked. A shop at its cap is refused with the upgrade
         # prompt; raising rolls back a row that get_or_create just made.
@@ -383,9 +430,6 @@ def request_access(company_id: int, user: auth_models.User, provider_id: int) ->
         request_row.save()
 
         company = src_models.Company.objects.get(id=company_id)
-        direct_brand = (
-            src_models.DirectBrand.objects.select_related("provider", "brand_company").filter(provider=provider).first()
-        )
         transaction.on_commit(lambda: _send_request_received_email(direct_brand, provider, company, user))
         return _access_payload(request_row, None)
 
@@ -423,6 +467,11 @@ def _settings_payload(direct_brand: src_models.DirectBrand) -> dict:
             if updater
             else None
         ),
+        # When any setting was last saved (the row's own timestamp); null until someone saves.
+        "updated_at": direct_brand.updated_at.isoformat() if updater and direct_brand.updated_at else None,
+        "needed_states": list(direct_brand.needed_states or []),
+        "accepts_multistate": direct_brand.accepts_multistate,
+        "lanyard_min_level": direct_brand.lanyard_min_level,
     }
 
 
@@ -489,6 +538,16 @@ def _clean_order_email(value) -> str:
     return email
 
 
+def _clean_needed_states(value) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise _invalid_field("needed_states", "Pick states from the list")
+    states = sorted({v.strip().upper() for v in value if v.strip()})
+    unknown = [s for s in states if s not in lanyard_lookups.STATE_NAMES]
+    if unknown:
+        raise _invalid_field("needed_states", "Unknown state: {}".format(", ".join(unknown)))
+    return states
+
+
 def update_settings(user: auth_models.User, body: dict) -> dict:
     """
     Saves the caller's brand settings. ``body`` may hold ``order_email`` and/or ``shipping_policy`` (the editable
@@ -499,15 +558,35 @@ def update_settings(user: auth_models.User, body: dict) -> dict:
     if not isinstance(body, dict):
         raise _invalid_field("body", "Expected an object")
     for key in body:
-        if key not in ("order_email", "shipping_policy"):
+        if key not in ("order_email", "shipping_policy", "needed_states", "accepts_multistate", "lanyard_min_level"):
             raise _invalid_field(key, "Unknown field")
     order_email = _clean_order_email(body["order_email"]) if "order_email" in body else None
     patch = _clean_policy_patch(body["shipping_policy"]) if "shipping_policy" in body else None
+    needed_states = _clean_needed_states(body["needed_states"]) if "needed_states" in body else None
+    multistate = body.get("accepts_multistate")
+    if "accepts_multistate" in body and not isinstance(multistate, bool):
+        raise _invalid_field("accepts_multistate", "Expected true or false")
+    min_level = body.get("lanyard_min_level")
+    if "lanyard_min_level" in body and (isinstance(min_level, bool) or min_level not in (0, 2, 3, 4)):
+        # Brands see every shop below Level 2 as "Not verified yet", so a Level 1 minimum isn't offered.
+        raise _invalid_field("lanyard_min_level", "Pick none, Level 2, Level 3 or Level 4")
 
     update_fields = []
+    if needed_states is not None:
+        direct_brand.needed_states = needed_states
+        update_fields.append("needed_states")
+    if multistate is not None:
+        direct_brand.accepts_multistate = multistate
+        update_fields.append("accepts_multistate")
+    if min_level is not None:
+        direct_brand.lanyard_min_level = min_level
+        update_fields.append("lanyard_min_level")
     if order_email is not None:
         direct_brand.order_email = order_email
         update_fields.append("order_email")
+    if update_fields:
+        direct_brand.settings_updated_by = user
+        update_fields.append("settings_updated_by")
     if patch is not None:
         policy = shipping_policy_payload(direct_brand)
         policy.update(patch)
@@ -521,9 +600,19 @@ def update_settings(user: auth_models.User, body: dict) -> dict:
     return _settings_payload(direct_brand)
 
 
-def _request_payload(row: src_models.IntegrationRequest) -> dict:
-    """AccessRequest."""
+def _request_payload(
+    row: src_models.IntegrationRequest, certificates: list[dict] | None = None, lanyard: dict | None = None
+) -> dict:
+    """AccessRequest. ``certificates``: the shop's current resale certificates to this brand; ``lanyard``: whether
+    the shop shares its Lanyard, at what level, and an open question (both looked up when not given; list_requests
+    passes them in bulk)."""
     requester = row.requested_by
+    if certificates is None:
+        certificates = lanyard_certificates.brand_certificates_by_company(row.provider_id, [row.company_id]).get(
+            row.company_id
+        )
+    if lanyard is None:
+        lanyard = lanyard_sharing.request_summaries(row.provider_id, [row])[row.id]
     return {
         "id": row.id,
         "status": row.status,
@@ -541,6 +630,8 @@ def _request_payload(row: src_models.IntegrationRequest) -> dict:
         "decided_at": _iso(row.decided_at),
         "decline_reason": row.decline_reason,
         "dealer_account_number": row.dealer_account_number,
+        "certificates": certificates or [],
+        "lanyard": lanyard,
     }
 
 
@@ -564,7 +655,63 @@ def list_requests(user: auth_models.User) -> list[dict]:
         .select_related("company", "requested_by")
         .order_by("-requested_at", "-id")
     )
-    return [_request_payload(row) for row in rows]
+    rows = list(rows)
+    certificates = lanyard_certificates.brand_certificates_by_company(
+        direct_brand.provider_id, [row.company_id for row in rows]
+    )
+    summaries = lanyard_sharing.request_summaries(direct_brand.provider_id, rows)
+    return [_request_payload(row, certificates.get(row.company_id), summaries[row.id]) for row in rows]
+
+
+def request_lanyard(user: auth_models.User, request_id: int) -> dict:
+    """BrandLanyardView of one request: the shop's shared Lanyard (or shared false) and the questions. Each open is
+    logged on the shop's Lanyard. Another brand's request is 404."""
+    direct_brand = _brand_for_caller(user)
+    try:
+        return lanyard_sharing.brand_request_lanyard(direct_brand.provider_id, user, request_id)
+    except lanyard_certificates.LanyardError as e:
+        raise _lanyard_error(e)
+
+
+def ask_shop(user: auth_models.User, request_id: int, message: str) -> dict:
+    """Ask for information on a pending request (one open question at a time). Returns BrandLanyardView."""
+    direct_brand = _brand_for_caller(user)
+    try:
+        return lanyard_sharing.ask(direct_brand.provider_id, user, request_id, message)
+    except lanyard_certificates.LanyardError as e:
+        raise _lanyard_error(e)
+
+
+def _certificate_error(e: lanyard_certificates.LanyardError) -> DirectBrandError:
+    return DirectBrandError(e.message, e.error_code, e.status, field=e.field)
+
+
+def list_certificates(user: auth_models.User, status: str = "current") -> list[dict]:
+    """BrandCertificate[] made out to the caller's brand. ``status``: current, needs_resign, expired, revoked,
+    replaced or all. Raises 403 brand_access_denied, 400 invalid_field."""
+    direct_brand = _brand_for_caller(user)
+    try:
+        return lanyard_certificates.brand_certificates(direct_brand.provider_id, status)
+    except lanyard_certificates.LanyardError as e:
+        raise _certificate_error(e)
+
+
+def certificate_pdf(user: auth_models.User, certificate_id: int) -> tuple[bytes, str, str]:
+    """One certificate's file (logged as viewed). Another brand's id is 404."""
+    direct_brand = _brand_for_caller(user)
+    try:
+        return lanyard_certificates.brand_certificate_pdf(direct_brand.provider_id, user, certificate_id)
+    except lanyard_certificates.LanyardError as e:
+        raise _certificate_error(e)
+
+
+def certificates_zip(user: auth_models.User, status: str = "current") -> tuple[bytes, str]:
+    """All certificates in the filter as a ZIP with index.csv (each logged as viewed)."""
+    direct_brand = _brand_for_caller(user)
+    try:
+        return lanyard_certificates.brand_certificates_zip(direct_brand.provider_id, user, status)
+    except lanyard_certificates.LanyardError as e:
+        raise _certificate_error(e)
 
 
 def _locked_request(
@@ -698,11 +845,14 @@ def approve_request(user: auth_models.User, request_id: int, dealer_account_numb
         row.dealer_account_number = account_number
         row.updated_at = now
         row.save()
+        lanyard_sharing.close_questions(row)
         company = src_models.Company.objects.get(id=row.company_id)
         provider = direct_brand.provider
         transaction.on_commit(
             lambda: _send_decision_email(src_enums.NotificationEmailType.DIRECT_BRAND_APPROVED, provider, company)
         )
+        # An approved dealer is a Level 3 proof (Verified trade).
+        transaction.on_commit(lambda: lanyard_services.refresh_trade_for_company(company.id))
         return _request_payload(row)
 
 
@@ -733,6 +883,7 @@ def decline_request(user: auth_models.User, request_id: int, reason: str | None)
         row.decline_reason = (reason or "").strip() or None
         row.updated_at = now
         row.save()
+        lanyard_sharing.close_questions(row)
         company = src_models.Company.objects.get(id=row.company_id)
         provider = direct_brand.provider
         decline_reason = row.decline_reason

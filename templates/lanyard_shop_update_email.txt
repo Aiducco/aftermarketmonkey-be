@@ -1,0 +1,12 @@
+{% autoescape off %}
+{{ subject }}
+
+{% for line in lines %}{{ line }}
+{% endfor %}
+{{ button }}: {{ app_url }}
+
+Questions? Reach us at support@aftermarketscout.com.
+
+--
+AftermarketScout
+{% endautoescape %}
