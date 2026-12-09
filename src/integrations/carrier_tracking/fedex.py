@@ -48,8 +48,16 @@ _CODE_TO_STATUS = {
     "IN": base.STATUS_LABEL_CREATED,
     "OC": base.STATUS_LABEL_CREATED,
 }
+# A scan's own eventType wins over its derivedStatusCode: FedEx derives "IT" (in transit) for the "On FedEx vehicle
+# for delivery" scan, whose eventType is "OD" (seen live 2026-12-09).
+_EVENT_TYPE_TO_STATUS = {
+    "OD": base.STATUS_OUT_FOR_DELIVERY,
+    "DL": base.STATUS_DELIVERED,
+    "DE": base.STATUS_EXCEPTION,
+}
 _TEXT_TO_STATUS = (
     ("out for delivery", base.STATUS_OUT_FOR_DELIVERY),
+    ("on fedex vehicle for delivery", base.STATUS_OUT_FOR_DELIVERY),
     ("delivered", base.STATUS_DELIVERED),
     ("exception", base.STATUS_EXCEPTION),
     ("delay", base.STATUS_EXCEPTION),
@@ -88,7 +96,8 @@ def _parse_dt(value: typing.Any) -> typing.Tuple[typing.Optional[datetime.dateti
         return None, "utc"
     if parsed.tzinfo is not None:
         return parsed.astimezone(datetime.timezone.utc).replace(tzinfo=None), "utc"
-    if len(text) <= 10:
+    if len(text) <= 10 or parsed.time() == datetime.time(0, 0):
+        # FedEx sends some scans ("Picked up") as a bare date written as local midnight with no offset.
         return parsed, "date"
     return parsed, "local"
 
@@ -138,7 +147,9 @@ def parse_track_result(number: str, results: typing.Sequence[typing.Dict]) -> ty
     events: typing.List[base.TrackingEvent] = []
     scans = [s for s in (result.get("scanEvents") or []) if isinstance(s, dict)]
     for scan in scans[:_MAX_EVENTS]:
-        status = _map_status(scan.get("derivedStatusCode"), scan.get("derivedStatus") or scan.get("eventDescription"))
+        status = _EVENT_TYPE_TO_STATUS.get((_text(scan.get("eventType")) or "").upper()) or _map_status(
+            scan.get("derivedStatusCode"), scan.get("derivedStatus") or scan.get("eventDescription")
+        )
         occurred, basis = _parse_dt(scan.get("date"))
         if status is None or occurred is None:
             continue

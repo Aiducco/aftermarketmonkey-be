@@ -309,6 +309,7 @@ class PurchaseOrdersView(views.View):
                 scope=scope,
                 status=status_param,
                 company_provider_id=int(cp_param) if cp_param else None,
+                tracking_state=request.GET.get("tracking_state"),
             )
         except purchase_orders_services.PurchaseOrderServiceError as e:
             return _error_response(str(e))
@@ -337,6 +338,7 @@ class PurchaseOrdersExternalView(views.View):
                 scope=scope,
                 provider=request.GET.get("provider"),
                 since=request.GET.get("since"),
+                tracking_state=request.GET.get("tracking_state"),
             )
         except purchase_orders_services.PurchaseOrderServiceError as e:
             return _error_response(str(e))
@@ -345,6 +347,36 @@ class PurchaseOrdersExternalView(views.View):
                 "{} Error listing external purchase orders for company_id={}".format(_LOG_PREFIX, company_id)
             )
             return _error_response("Error listing external purchase orders", status=500)
+
+        return _json_response(result)
+
+
+class PurchaseOrderTrackingStatesView(views.View):
+    """GET /purchase-orders/tracking-states/?source=placed|external -- counts for the list's filter pills. 403
+    order_tracking_not_in_plan when the plan has no order tracking (not 402: the fe opens the plan-limit dialog on any
+    402)."""
+
+    def get(self, request: http.HttpRequest, *args, **kwargs) -> http.HttpResponse:
+        company_id, _user_id, err = _require_auth(request)
+        if err:
+            return err
+
+        try:
+            scope = spaces_services.resolve_scope(request)
+            result = purchase_orders_services.get_tracking_state_counts(
+                company_id=company_id, scope=scope, source=request.GET.get("source")
+            )
+        except purchase_orders_services.PurchaseOrderServiceError as e:
+            if e.error_code == purchase_orders_services.ERROR_ORDER_TRACKING_NOT_IN_PLAN:
+                return http.HttpResponse(
+                    headers={"Content-Type": "application/json"},
+                    content=simplejson.dumps({"message": str(e), "error_code": e.error_code}),
+                    status=403,
+                )
+            return _error_response(str(e))
+        except Exception:
+            logger.exception("{} Error counting tracking states for company_id={}".format(_LOG_PREFIX, company_id))
+            return _error_response("Error counting tracking states", status=500)
 
         return _json_response(result)
 
