@@ -228,11 +228,7 @@ def parse_order_raw_response(raw_response: typing.Optional[typing.Dict]) -> typi
     line_item_status = "shipped" if invoiced == "Yes" else "confirmed"
 
     ship_method = raw_response.get("ShipMethod")
-    tracking = [
-        {"tracking_number": t, "method": ship_method}
-        for t in (raw_response.get("Tracking") or [])
-        if t
-    ]
+    tracking = [{"tracking_number": t, "method": ship_method} for t in (raw_response.get("Tracking") or []) if t]
 
     line_items = [
         {
@@ -492,9 +488,7 @@ class MeyerOrderAdapter(base.DistributorOrderAdapter):
         try:
             addresses = self._client.get_account_addresses(self._client.customer_number)
         except meyer_client_exceptions.MeyerException:
-            logger.warning(
-                "{} AccountAddresses failed; Meyer Truck won't be offered this round.".format(_LOG_PREFIX)
-            )
+            logger.warning("{} AccountAddresses failed; Meyer Truck won't be offered this round.".format(_LOG_PREFIX))
             return None
 
         for address in addresses:
@@ -595,9 +589,7 @@ class MeyerOrderAdapter(base.DistributorOrderAdapter):
                 if not ship_to.is_shop_address:
                     # See _MEYER_LOGISTICS_SHIP_METHOD_CODE -- Meyer quotes it for any address
                     # but CreateOrder rejects it outside a shop destination.
-                    raw_options = [
-                        o for o in raw_options if o.service_level_code != _MEYER_LOGISTICS_SHIP_METHOD_CODE
-                    ]
+                    raw_options = [o for o in raw_options if o.service_level_code != _MEYER_LOGISTICS_SHIP_METHOD_CODE]
                 if meyer_truck_option is not None:
                     # Listed first, not appended -- it's Meyer's own preferred/free route, not
                     # just another carrier option buried among everything else.
@@ -688,8 +680,7 @@ class MeyerOrderAdapter(base.DistributorOrderAdapter):
                 # it going uncollected). No field on PurchaseOrder sources a real answer today.
                 "CollectedSalesTax": "No",
                 "Items": [
-                    {"ItemNumber": li.provider_part.provider_external_id, "Quantity": li.quantity}
-                    for li in line_items
+                    {"ItemNumber": li.provider_part.provider_external_id, "Quantity": li.quantity} for li in line_items
                 ],
             }
         )
@@ -713,14 +704,16 @@ class MeyerOrderAdapter(base.DistributorOrderAdapter):
                     )
                 )
             data["AddressCode"] = route["address_code"]
-        elif purchase_order.ship_method.strip().upper() == _MEYER_LOGISTICS_SHIP_METHOD_CODE and not ship_to.is_shop_address:
+        elif (
+            purchase_order.ship_method.strip().upper() == _MEYER_LOGISTICS_SHIP_METHOD_CODE
+            and not ship_to.is_shop_address
+        ):
             # Belt-and-suspenders: get_shipping_quote already excludes this option outside a
             # shop destination, but a stale quote or a direct ship_method override could still
             # reach here. CreateOrder rejects it unconditionally in that case (ErrorCode 60051)
             # -- fail loudly before spending a real API call on a guaranteed rejection.
             raise order_exceptions.OrderValidationError(
-                "Meyer Logistics can only be used when shipping to one of this shop's own "
-                "addresses."
+                "Meyer Logistics can only be used when shipping to one of this shop's own " "addresses."
             )
 
         try:
@@ -761,9 +754,7 @@ class MeyerOrderAdapter(base.DistributorOrderAdapter):
 
             if not order_numbers:
                 raise order_exceptions.OrderValidationError(
-                    "Unexpected/empty order response shape from Meyer. Raw response: {}".format(
-                        repr(response)[:2000]
-                    ),
+                    "Unexpected/empty order response shape from Meyer. Raw response: {}".format(repr(response)[:2000]),
                     request_payload=request_payload,
                 )
         except order_exceptions.OrderValidationError:
@@ -826,9 +817,7 @@ class MeyerOrderAdapter(base.DistributorOrderAdapter):
                             "unavailable this round.".format(_LOG_PREFIX, order_number)
                         )
                     else:
-                        tracking_numbers.update(
-                            t for t in (r.get("TrackingNumber") for r in tracking_rows) if t
-                        )
+                        tracking_numbers.update(t for t in (r.get("TrackingNumber") for r in tracking_rows) if t)
                         estimated_delivery_date, delivery_status = _summarize_meyer_tracking(tracking_rows)
 
                 results.append(

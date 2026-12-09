@@ -131,7 +131,7 @@ class ATDOrderAdapter(base.DistributorOrderAdapter):
         # account may override which ATD DC the order is placed against while still authenticating
         # as the same dealer. Empty (the normal case) leaves the feed's location in place -- note
         # this reads the order account only for `location`, nothing else.
-        override = (credentials_helper.get_order_credentials(company_provider, order_account) or {})
+        override = credentials_helper.get_order_credentials(company_provider, order_account) or {}
         location_override = str(override.get("location") or "").strip()
         if location_override:
             credentials["location"] = location_override
@@ -302,9 +302,7 @@ class ATDOrderAdapter(base.DistributorOrderAdapter):
         return base.ShippingQuoteResult(
             lines=lines,
             raw_response=preview,
-            distributor_total=_decimal(preview.get("order_total")) or (
-                distributor_total if saw_price else None
-            ),
+            distributor_total=_decimal(preview.get("order_total")) or (distributor_total if saw_price else None),
             fees=fees,
             request_payload=request_payload,
         )

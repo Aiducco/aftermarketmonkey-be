@@ -226,9 +226,7 @@ def _refresh_turn14_distributor_order(
     if matched is None:
         logger.info(
             "{} No entry in orders/po/{} matched distributor_order_number={} for "
-            "PurchaseOrderDistributorOrder id={}.".format(
-                _LOG_PREFIX, reference, pdo.distributor_order_number, pdo.id
-            )
+            "PurchaseOrderDistributorOrder id={}.".format(_LOG_PREFIX, reference, pdo.distributor_order_number, pdo.id)
         )
         return
 
@@ -253,9 +251,7 @@ def _refresh_turn14_distributor_order(
     else:
         logger.warning(
             "{} Unrecognized Turn14 order status {!r} for PurchaseOrderDistributorOrder "
-            "id={}; leaving distributor_order_status unset.".format(
-                _LOG_PREFIX, attrs.get("status"), pdo.id
-            )
+            "id={}; leaving distributor_order_status unset.".format(_LOG_PREFIX, attrs.get("status"), pdo.id)
         )
 
     pdo.save(update_fields=update_fields)
@@ -348,9 +344,7 @@ def _apply_turn14_order_match(
     else:
         logger.warning(
             "{} Unrecognized Turn14 order status {!r} for PurchaseOrderDistributorOrder "
-            "id={}; leaving distributor_order_status unset.".format(
-                _LOG_PREFIX, attrs.get("status"), pdo.id
-            )
+            "id={}; leaving distributor_order_status unset.".format(_LOG_PREFIX, attrs.get("status"), pdo.id)
         )
 
     pdo.save(update_fields=update_fields)
@@ -416,16 +410,12 @@ def _match_and_update_turn14_pdo(
         )
         return
 
-    invoice_match = _find_by_website_order_number(
-        invoices_index.get(str(reference), []), pdo.distributor_order_number
-    )
+    invoice_match = _find_by_website_order_number(invoices_index.get(str(reference), []), pdo.distributor_order_number)
     if invoice_match is not None:
         _apply_turn14_invoice_match(po, pdo, invoice_match, reference)
         return
 
-    order_match = _find_by_website_order_number(
-        orders_index.get(str(reference), []), pdo.distributor_order_number
-    )
+    order_match = _find_by_website_order_number(orders_index.get(str(reference), []), pdo.distributor_order_number)
     if order_match is not None:
         _apply_turn14_order_match(pdo, order_match, reference)
         return
@@ -515,8 +505,11 @@ def _legacy_refresh_turn14_orders_for_company(
         logger.info(
             "{} company_provider_id={}: recent fetch (page 1, since {}) -> {} order(s), "
             "{} invoice(s) indexed.".format(
-                _LOG_PREFIX, company_provider.id, start,
-                len(orders_data.get("data", [])), len(invoices_data.get("data", [])),
+                _LOG_PREFIX,
+                company_provider.id,
+                start,
+                len(orders_data.get("data", [])),
+                len(invoices_data.get("data", [])),
             )
         )
 
@@ -534,9 +527,7 @@ def _legacy_refresh_turn14_orders_for_company(
             orders_pages += 1
 
         invoices_seen, invoices_pages = 0, 0
-        for data in _fetch_all_pages(
-            lambda page: adapter.get_invoices_bulk(start_date=start, end_date=end, page=page)
-        ):
+        for data in _fetch_all_pages(lambda page: adapter.get_invoices_bulk(start_date=start, end_date=end, page=page)):
             _index_by_po_reference(data, invoices_index)
             invoices_seen += len(data.get("data", []))
             invoices_pages += 1
@@ -544,8 +535,13 @@ def _legacy_refresh_turn14_orders_for_company(
         logger.info(
             "{} company_provider_id={}: reconciliation fetch (since {}) -> {} order(s) across "
             "{} page(s), {} invoice(s) across {} page(s) indexed.".format(
-                _LOG_PREFIX, company_provider.id, start,
-                orders_seen, orders_pages, invoices_seen, invoices_pages,
+                _LOG_PREFIX,
+                company_provider.id,
+                start,
+                orders_seen,
+                orders_pages,
+                invoices_seen,
+                invoices_pages,
             )
         )
 
@@ -569,9 +565,7 @@ def _refresh_keystone_distributor_order(
     # re-deriving one from the PurchaseOrder's current po_name/po_number (get_order_status would)
     # -- po_name can be set/changed after submission, which would silently query the wrong PO.
     result = adapter.get_order_status_by_reference(pdo.distributor_order_number)
-    matched = next(
-        (o for o in result.orders if o.distributor_order_number == pdo.distributor_order_number), None
-    )
+    matched = next((o for o in result.orders if o.distributor_order_number == pdo.distributor_order_number), None)
     if matched is None:
         logger.info(
             "{} No GetOrderHistory entry matched distributor_order_number={} for "
@@ -629,9 +623,7 @@ def _refresh_meyer_distributor_order(
     reference.
     """
     result = adapter.get_order_status_by_reference(pdo.distributor_order_number)
-    matched = next(
-        (o for o in result.orders if o.distributor_order_number == pdo.distributor_order_number), None
-    )
+    matched = next((o for o in result.orders if o.distributor_order_number == pdo.distributor_order_number), None)
     if matched is None:
         logger.info(
             "{} No SalesOrderDetail entry matched distributor_order_number={} for "
@@ -687,8 +679,7 @@ def _persist_invoices(po: src_models.PurchaseOrder, invoices: typing.List) -> No
                 "paid_amount": invoice.paid_amount,
                 "amount_due": invoice.amount_due,
                 "tracking": [
-                    {"ship_method": t.ship_method, "tracking_number": t.tracking_number}
-                    for t in invoice.tracking
+                    {"ship_method": t.ship_method, "tracking_number": t.tracking_number} for t in invoice.tracking
                 ],
                 "line_items": [
                     {

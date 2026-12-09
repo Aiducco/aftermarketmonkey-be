@@ -60,9 +60,7 @@ class Turn14OrderApiClient(object):
         # meters, since both authenticate as the same credential set against the same host.
         # The testing host is a separate system with its own tokens and counters, so it gets a
         # separate identity rather than spending production's budget.
-        self._identity = (
-            self.client_id if environment == "production" else "{}@testing".format(self.client_id)
-        )
+        self._identity = self.client_id if environment == "production" else "{}@testing".format(self.client_id)
 
     # -- Auth (same client-credentials flow as the read-only client) --------------------
 
@@ -125,9 +123,7 @@ class Turn14OrderApiClient(object):
         # t14:get buckets, so tracking can never eat the budget the rest of the platform needs.
         if track:
             rate_limit_base.acquire(turn14_rate_limit.order_tracking_buckets(self._identity), meter_key="t14:track")
-        rate_limit_base.acquire(
-            buckets or turn14_rate_limit.get_buckets(self._identity), meter_key="t14:get"
-        )
+        rate_limit_base.acquire(buckets or turn14_rate_limit.get_buckets(self._identity), meter_key="t14:get")
 
         url = "{}/{}".format(self.api_base_url, endpoint)
         headers = {

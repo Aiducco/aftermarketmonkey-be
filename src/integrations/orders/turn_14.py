@@ -72,6 +72,7 @@ def resolve_preferred_location(
         )
     return _DEFAULT_LOCATION
 
+
 # "Best Premium Ground" shipping group (UPS Ground / FedEx Ground / OnTrac Ground, cheapest of
 # the group). Used only when a PurchaseOrder has no ship_method set yet — see submit_order().
 _DEFAULT_SHIPPING_GROUP_CODE = "7002"
@@ -704,7 +705,9 @@ class Turn14OrderAdapter(base.DistributorOrderAdapter):
         e: turn14_client_exceptions.Turn14APIBadResponseCodeError,
         request_payload: typing.Optional[typing.Dict] = None,
     ) -> None:
-        raise order_exceptions.OrderValidationError(message=e.message, code=str(e.code), request_payload=request_payload)
+        raise order_exceptions.OrderValidationError(
+            message=e.message, code=str(e.code), request_payload=request_payload
+        )
 
     # -- DistributorOrderAdapter ------------------------------------------------------------
 
@@ -773,16 +776,12 @@ class Turn14OrderAdapter(base.DistributorOrderAdapter):
                 base.LineFee(
                     fee_type=fee.get("fee_type") or "",
                     description=fee.get("fee_description") or "",
-                    amount=(
-                        decimal.Decimal(str(fee["fee_amount"])) if fee.get("fee_amount") is not None else None
-                    ),
+                    amount=(decimal.Decimal(str(fee["fee_amount"])) if fee.get("fee_amount") is not None else None),
                 )
                 for fee in attrs.get("fees", [])
             ]
 
-            distributor_total = (
-                decimal.Decimal(str(attrs["total"])) if attrs.get("total") is not None else None
-            )
+            distributor_total = decimal.Decimal(str(attrs["total"])) if attrs.get("total") is not None else None
 
             warehouse_names = load_warehouse_names()
 
@@ -834,14 +833,10 @@ class Turn14OrderAdapter(base.DistributorOrderAdapter):
                             flags=flags,
                             promotions=promotions_by_item_id.get(external_id, []),
                             distributor_unit_price=(
-                                decimal.Decimal(str(item["unit_price"]))
-                                if item.get("unit_price") is not None
-                                else None
+                                decimal.Decimal(str(item["unit_price"])) if item.get("unit_price") is not None else None
                             ),
                             distributor_line_total=(
-                                decimal.Decimal(str(item["line_total"]))
-                                if item.get("line_total") is not None
-                                else None
+                                decimal.Decimal(str(item["line_total"])) if item.get("line_total") is not None else None
                             ),
                         )
                     )
@@ -941,9 +936,7 @@ class Turn14OrderAdapter(base.DistributorOrderAdapter):
                 shipping_id = int(selected_id)
             except (TypeError, ValueError):
                 shipping_id = selected_id
-            shipping_ids.append(
-                {"shipping_id": shipping_id, "saturday_delivery": False, "signature_required": False}
-            )
+            shipping_ids.append({"shipping_id": shipping_id, "saturday_delivery": False, "signature_required": False})
         return shipping_ids
 
     @staticmethod
@@ -1009,9 +1002,7 @@ class Turn14OrderAdapter(base.DistributorOrderAdapter):
                 # ship_method (e.g. "UPS Ground") is the closest available label, used here as a
                 # best-effort stand-in rather than left blank.
                 tracking_entries = attrs.get("tracking") or []
-                tracking_numbers = [
-                    t.get("tracking_number") for t in tracking_entries if t.get("tracking_number")
-                ]
+                tracking_numbers = [t.get("tracking_number") for t in tracking_entries if t.get("tracking_number")]
                 ship_methods = sorted({t.get("ship_method") for t in tracking_entries if t.get("ship_method")})
                 orders.append(
                     base.DistributorOrderStatus(
@@ -1117,9 +1108,7 @@ class Turn14OrderAdapter(base.DistributorOrderAdapter):
                 invoices.append(
                     base.DistributorInvoice(
                         invoice_number=str(attrs.get("invoice_number", "")),
-                        invoice_date=(
-                            datetime.date.fromisoformat(invoice_date) if invoice_date else None
-                        ),
+                        invoice_date=(datetime.date.fromisoformat(invoice_date) if invoice_date else None),
                         distributor_order_number=distributor_order_number,
                         website_order_number=attrs.get("website_order_number"),
                         total_price=(

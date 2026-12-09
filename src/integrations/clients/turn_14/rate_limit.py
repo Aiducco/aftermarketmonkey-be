@@ -106,9 +106,7 @@ def token_buckets() -> typing.List[rate_limit.Bucket]:
 
 def hourly_bucket(client_id: str) -> rate_limit.Bucket:
     """The bucket worth reporting on -- the one that actually governs sweep throughput."""
-    return rate_limit.Bucket(
-        "t14:get:hour", rate_limit.identity_for(client_id), GET_PER_HOUR, 3600
-    )
+    return rate_limit.Bucket("t14:get:hour", rate_limit.identity_for(client_id), GET_PER_HOUR, 3600)
 
 
 def shared_hour_usage(client_id: str) -> int:

@@ -37,11 +37,15 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument(
-            "--hours", type=float, default=24.0,
+            "--hours",
+            type=float,
+            default=24.0,
             help="Look back this many hours from now (default 24). Ignored if --since is given.",
         )
         parser.add_argument(
-            "--since", type=str, default=None,
+            "--since",
+            type=str,
+            default=None,
             help="Look back to this UTC date/datetime instead of --hours, e.g. 2026-10-10 or '2026-10-10 05:00'.",
         )
         parser.add_argument(
@@ -117,12 +121,10 @@ class Command(BaseCommand):
                 continue
             by_metric_identity[(metric, identity)] = by_metric_identity.get((metric, identity), 0) + count
 
-        self.stdout.write("Turn 14 API usage since {} ({}):\n".format(
-            since.isoformat(), timezone.now() - since
-        ))
-        self.stdout.write("  Token requests (mints a new OAuth token, metered 10/min per IP, server-wide): {}".format(
-            token_total
-        ))
+        self.stdout.write("Turn 14 API usage since {} ({}):\n".format(since.isoformat(), timezone.now() - since))
+        self.stdout.write(
+            "  Token requests (mints a new OAuth token, metered 10/min per IP, server-wide): {}".format(token_total)
+        )
         self.stdout.write(
             "    -- expected going forward: roughly 1 per active credential per ~hour "
             "(a token's real validity window), not per cron tick.\n"
@@ -131,9 +133,9 @@ class Command(BaseCommand):
         get_total = sum(v for (m, _), v in by_metric_identity.items() if m == "get")
         quote_total = sum(v for (m, _), v in by_metric_identity.items() if m == "quote")
         track_total = sum(v for (m, _), v in by_metric_identity.items() if m == "track")
-        self.stdout.write("  GET requests (catalog/pricing/inventory/etc, metered 5 000/hour per credential): {}".format(
-            get_total
-        ))
+        self.stdout.write(
+            "  GET requests (catalog/pricing/inventory/etc, metered 5 000/hour per credential): {}".format(get_total)
+        )
         self.stdout.write("  Quote requests (order quotes, metered 2/second per credential): {}".format(quote_total))
         self.stdout.write(
             "  Order tracking reads (t14:track share of the GET requests; capped {}/hour and {}/day per credential): "

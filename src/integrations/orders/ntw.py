@@ -148,20 +148,22 @@ def choose_source(
 
 def _ship_to_payload(ship_to: base.ShipToAddress) -> typing.List[typing.Dict]:
     """``ShipToAddress`` in TBC's ``shipTo`` shape (an array of one, with a nested address)."""
-    return [{
-        "address": {
-            "name": ship_to.name or "",
-            "address": ship_to.address1 or "",
-            "address2": ship_to.address2 or "",
-            "city": ship_to.city or "",
-            "state": ship_to.state or "",
-            "country": ship_to.country or "US",
-            "zipCode": ship_to.postal_code or "",
-        },
-        "email": ship_to.email or "",
-        "phoneNumber": ship_to.phone or "",
-        "extraInfo": "",
-    }]
+    return [
+        {
+            "address": {
+                "name": ship_to.name or "",
+                "address": ship_to.address1 or "",
+                "address2": ship_to.address2 or "",
+                "city": ship_to.city or "",
+                "state": ship_to.state or "",
+                "country": ship_to.country or "US",
+                "zipCode": ship_to.postal_code or "",
+            },
+            "email": ship_to.email or "",
+            "phoneNumber": ship_to.phone or "",
+            "extraInfo": "",
+        }
+    ]
 
 
 class NtwOrderAdapter(base.DistributorOrderAdapter):
@@ -181,9 +183,7 @@ class NtwOrderAdapter(base.DistributorOrderAdapter):
         # SFTP login -- reading a file needs no account number, so requiring one there would
         # block a feed that works without it. dealerCode and storeNumber are not collected:
         # TBC's own spec says dealerCode is unnecessary once customerId is present.
-        self._customer_id = (
-            order_credentials.get(constants.NTW_ORDER_CREDENTIALS_CUSTOMER_ID) or ""
-        ).strip()
+        self._customer_id = (order_credentials.get(constants.NTW_ORDER_CREDENTIALS_CUSTOMER_ID) or "").strip()
         client_id = (order_credentials.get(constants.NTW_ORDER_CREDENTIALS_CLIENT_ID) or "").strip()
         client_secret = (order_credentials.get(constants.NTW_ORDER_CREDENTIALS_CLIENT_SECRET) or "").strip()
 
@@ -221,11 +221,7 @@ class NtwOrderAdapter(base.DistributorOrderAdapter):
             part_number__in={pn for _, pn in wanted.values()},
         ).select_related("brand")
         by_key = {(r.brand_id, r.part_number): r for r in rows}
-        return {
-            line_item_id: by_key[key]
-            for line_item_id, key in wanted.items()
-            if key in by_key
-        }
+        return {line_item_id: by_key[key] for line_item_id, key in wanted.items() if key in by_key}
 
     @staticmethod
     def _tire_size_for(part: src_models.NtwParts) -> typing.Optional[typing.Dict[str, str]]:
@@ -277,8 +273,7 @@ class NtwOrderAdapter(base.DistributorOrderAdapter):
 
         if not pairs:
             raise order_exceptions.OrderValidationError(
-                "None of these lines resolves to an NTW catalog row, so TBC cannot be asked "
-                "about them.",
+                "None of these lines resolves to an NTW catalog row, so TBC cannot be asked " "about them.",
                 request_payload=request_payload,
             )
 
@@ -293,20 +288,15 @@ class NtwOrderAdapter(base.DistributorOrderAdapter):
                 is_drop_ship=not ship_to.is_shop_address,
             )
         except ntw_exceptions.NtwApiBusinessError as e:
-            raise order_exceptions.OrderValidationError(
-                str(e), request_payload=request_payload
-            ) from e
+            raise order_exceptions.OrderValidationError(str(e), request_payload=request_payload) from e
         except ntw_exceptions.NtwException as e:
             raise order_exceptions.OrderAdapterError(str(e)) from e
 
-        rows_by_part = {part_number.strip().upper(): row
-                        for (_brand, part_number), row in found.items()}
+        rows_by_part = {part_number.strip().upper(): row for (_brand, part_number), row in found.items()}
 
         # Every availableSource carries the branch's address, and TBC has no locations
         # endpoint, so this is where the decode table learns them.
-        ntw_services.record_ntw_locations(
-            [src for row in found.values() for src in (row.get("availableSource") or [])]
-        )
+        ntw_services.record_ntw_locations([src for row in found.values() for src in (row.get("availableSource") or [])])
         location_labels = ntw_services.ntw_location_labels()
 
         lines: typing.List[base.ShippingQuoteLine] = []
@@ -456,9 +446,7 @@ class NtwOrderAdapter(base.DistributorOrderAdapter):
                 # quote is stale or never ran -- which the 15-minute TTL should already have
                 # caught before we got here.
                 raise order_exceptions.OrderValidationError(
-                    "Line {} has no quoted NTW warehouse; re-quote before submitting.".format(
-                        item.line_item_id
-                    ),
+                    "Line {} has no quoted NTW warehouse; re-quote before submitting.".format(item.line_item_id),
                     request_payload={"items": items},
                 )
             items.append(
@@ -564,9 +552,7 @@ class NtwOrderAdapter(base.DistributorOrderAdapter):
             try:
                 payload = self._client.get_order(order_number)
             except ntw_exceptions.NtwException as e:
-                logger.error(
-                    "{} Status lookup failed for order {}: {}".format(_LOG_PREFIX, order_number, str(e))
-                )
+                logger.error("{} Status lookup failed for order {}: {}".format(_LOG_PREFIX, order_number, str(e)))
                 raise order_exceptions.OrderAdapterError(str(e)) from e
 
             # The only response shape that carries a branch name rather than just an address.
@@ -761,9 +747,7 @@ class NtwOrderAdapter(base.DistributorOrderAdapter):
             except ntw_exceptions.NtwApiNotConfiguredError as e:
                 raise order_exceptions.OrderAdapterNotImplementedError(str(e)) from e
             except ntw_exceptions.NtwException as e:
-                logger.error(
-                    "{} Invoice lookup failed for order {}: {}".format(_LOG_PREFIX, order_number, str(e))
-                )
+                logger.error("{} Invoice lookup failed for order {}: {}".format(_LOG_PREFIX, order_number, str(e)))
                 raise order_exceptions.OrderAdapterError(str(e)) from e
 
             invoice = self._invoice_from_payload(order_number, payload)
@@ -771,8 +755,6 @@ class NtwOrderAdapter(base.DistributorOrderAdapter):
                 invoices.append(invoice)
 
         return invoices
-
-
 
 
 # TBC documents exactly three order statuses (Order Service v1.0), and the mapping is not

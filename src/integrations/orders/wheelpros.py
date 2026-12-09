@@ -339,9 +339,7 @@ class WheelProsOrderAdapter(base.DistributorOrderAdapter):
             "provider_part__provider_external_id", "warehouse_code"
         )
         return {
-            row["provider_part__provider_external_id"]: row["warehouse_code"]
-            for row in rows
-            if row["warehouse_code"]
+            row["provider_part__provider_external_id"]: row["warehouse_code"] for row in rows if row["warehouse_code"]
         }
 
     # -- DistributorOrderAdapter ------------------------------------------------------------
@@ -357,9 +355,7 @@ class WheelProsOrderAdapter(base.DistributorOrderAdapter):
         skus = [_wheelpros_item_number(li.provider_part) for li in line_items]
         data = {"skus": skus, "country_codes": [(ship_to.country or "US").upper()]}
         try:
-            response = self._client.search_inventory(
-                skus=skus, country_codes=[(ship_to.country or "US").upper()]
-            )
+            response = self._client.search_inventory(skus=skus, country_codes=[(ship_to.country or "US").upper()])
         except wheelpros_client_exceptions.WheelProsOrderPermissionError as e:
             raise order_exceptions.OrderValidationError(
                 "Wheel Pros denied access to the Inventory API needed for a shipping quote — "

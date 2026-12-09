@@ -103,11 +103,13 @@ class AllProOrderAdapter(base.DistributorOrderAdapter):
         index: typing.Dict[str, int] = {}
         for item in line_items:
             part = AllProOrderAdapter._allpro_part_for(item.provider_part)
-            cart.append({
-                "linecode": part.line_code,
-                "partno": part.part_number,
-                "qtyreq": item.quantity,
-            })
+            cart.append(
+                {
+                    "linecode": part.line_code,
+                    "partno": part.part_number,
+                    "qtyreq": item.quantity,
+                }
+            )
             index[AllProOrderAdapter._key(part.line_code, part.part_number)] = item.line_item_id
         return cart, index
 
@@ -121,9 +123,7 @@ class AllProOrderAdapter(base.DistributorOrderAdapter):
         brand_id, _, part_number = external_id.partition("_")
         part = None
         if brand_id.isdigit() and part_number:
-            part = src_models.AllProParts.objects.filter(
-                brand_id=int(brand_id), part_number=part_number
-            ).first()
+            part = src_models.AllProParts.objects.filter(brand_id=int(brand_id), part_number=part_number).first()
         if not part:
             raise order_exceptions.OrderValidationError(
                 "No AllPro catalog row for provider_external_id {!r}.".format(external_id)
@@ -179,9 +179,7 @@ class AllProOrderAdapter(base.DistributorOrderAdapter):
         except Exception as e:
             self._handle(e, request_payload)
 
-        requested = {
-            self._key(c["linecode"], c["partno"]): c["qtyreq"] for c in cart
-        }
+        requested = {self._key(c["linecode"], c["partno"]): c["qtyreq"] for c in cart}
         lines: typing.List[base.ShippingQuoteLine] = []
         fees: typing.List[base.LineFee] = []
         distributor_total = Decimal("0")
@@ -205,26 +203,30 @@ class AllProOrderAdapter(base.DistributorOrderAdapter):
                 # A core charge is a real per-unit cost AllPro bills on top of the part, so it
                 # belongs in the total rather than only in the line detail.
                 distributor_total += core * confirmed
-                fees.append(base.LineFee(
-                    fee_type="core_charge",
-                    description="Core charge -- {} {}".format(part.get("linecode"), part.get("partno")),
-                    amount=core * confirmed,
-                ))
+                fees.append(
+                    base.LineFee(
+                        fee_type="core_charge",
+                        description="Core charge -- {} {}".format(part.get("linecode"), part.get("partno")),
+                        amount=core * confirmed,
+                    )
+                )
 
             branch = part.get("branch") or None
-            lines.append(base.ShippingQuoteLine(
-                line_item_id=line_item_id,
-                provider_external_id=str(part.get("partno") or ""),
-                quantity_available=confirmed,
-                quantity_backordered=max(want - available, 0) if want else 0,
-                warehouse_code=branch,
-                warehouse_name=allpro_client.BRANCH_NAMES.get(branch or ""),
-                distributor_unit_price=cost,
-                distributor_line_total=(cost * confirmed) if cost is not None else None,
-                # No ship_options on purpose: AllPro prices no shipping before an order exists,
-                # so an option here would be an invented number.
-                ship_options=[],
-            ))
+            lines.append(
+                base.ShippingQuoteLine(
+                    line_item_id=line_item_id,
+                    provider_external_id=str(part.get("partno") or ""),
+                    quantity_available=confirmed,
+                    quantity_backordered=max(want - available, 0) if want else 0,
+                    warehouse_code=branch,
+                    warehouse_name=allpro_client.BRANCH_NAMES.get(branch or ""),
+                    distributor_unit_price=cost,
+                    distributor_line_total=(cost * confirmed) if cost is not None else None,
+                    # No ship_options on purpose: AllPro prices no shipping before an order exists,
+                    # so an option here would be an invented number.
+                    ship_options=[],
+                )
+            )
 
         return base.ShippingQuoteResult(
             lines=lines,
@@ -266,20 +268,21 @@ class AllProOrderAdapter(base.DistributorOrderAdapter):
             order_no = line.get("orderno") or ""
             errcode = (line.get("errcode") or "").strip().lower()
             if errcode and errcode != "success":
-                failures.append("{} {}: {}".format(
-                    line.get("linecode"), line.get("partno"), line.get("errcode")))
+                failures.append("{} {}: {}".format(line.get("linecode"), line.get("partno"), line.get("errcode")))
             if order_no and order_no not in order_numbers:
                 order_numbers.append(order_no)
             if line_item_id is None:
                 continue
-            placements.append(base.LineItemPlacement(
-                line_item_id=line_item_id,
-                distributor_order_number=order_no,
-                quantity_confirmed=_int(line.get("qtysup")),
-                quantity_backordered=max(_int(line.get("qtyreq")) - _int(line.get("qtysup")), 0),
-                warehouse_code=line.get("branch"),
-                status_code=line.get("errcode"),
-            ))
+            placements.append(
+                base.LineItemPlacement(
+                    line_item_id=line_item_id,
+                    distributor_order_number=order_no,
+                    quantity_confirmed=_int(line.get("qtysup")),
+                    quantity_backordered=max(_int(line.get("qtyreq")) - _int(line.get("qtysup")), 0),
+                    warehouse_code=line.get("branch"),
+                    status_code=line.get("errcode"),
+                )
+            )
 
         if not order_numbers:
             raise order_exceptions.OrderValidationError(
@@ -291,8 +294,7 @@ class AllProOrderAdapter(base.DistributorOrderAdapter):
         if failures:
             # Partial acceptance is real here: AllPro confirms line by line, so some lines can
             # carry an order number while others report an error on the same submission.
-            logger.warning("{} PO {} partially accepted: {}".format(
-                _LOG_PREFIX, po_number, "; ".join(failures)))
+            logger.warning("{} PO {} partially accepted: {}".format(_LOG_PREFIX, po_number, "; ".join(failures)))
 
         return base.DistributorOrderResult(
             distributor_order_numbers=order_numbers,
@@ -329,14 +331,16 @@ class AllProOrderAdapter(base.DistributorOrderAdapter):
                 ship_date = ship_date or item.get("ship_date")
                 statuses_seen.add((item.get("status") or "").strip().lower())
 
-            statuses.append(base.DistributorOrderStatus(
-                distributor_order_number=distributor_order.distributor_order_number,
-                status_code=self._roll_up(statuses_seen, entry.get("status")),
-                tracking_numbers=tracking_numbers,
-                carrier=carrier or entry.get("service"),
-                ship_date=ship_date,
-                raw_response=entry,
-            ))
+            statuses.append(
+                base.DistributorOrderStatus(
+                    distributor_order_number=distributor_order.distributor_order_number,
+                    status_code=self._roll_up(statuses_seen, entry.get("status")),
+                    tracking_numbers=tracking_numbers,
+                    carrier=carrier or entry.get("service"),
+                    ship_date=ship_date,
+                    raw_response=entry,
+                )
+            )
         return base.OrderStatusResult(orders=statuses)
 
     @staticmethod
@@ -492,7 +496,8 @@ class AllProOrderAdapter(base.DistributorOrderAdapter):
         return True
 
     def cancel_line_items(
-        self, purchase_order: src_models.PurchaseOrder,
+        self,
+        purchase_order: src_models.PurchaseOrder,
         line_items: typing.List[base.OrderLineItemRequest],
     ) -> typing.List[typing.Dict]:
         """
@@ -560,27 +565,31 @@ class AllProOrderAdapter(base.DistributorOrderAdapter):
                 ship_cost = _decimal(row.get("ship_cost"))
                 if ship_cost:
                     freight += ship_cost
-                line_items.append(base.InvoiceLineItem(
-                    part_number=row.get("partno"),
-                    description=row.get("sku"),
-                    quantity=quantity,
-                    unit_price=unit_cost,
-                    total_price=line_total,
-                ))
-            invoices.append(base.DistributorInvoice(
-                invoice_number=invoice_number,
-                invoice_date=invoice_date,
-                website_order_number=po_number,
-                total_price=total + freight,
-                freight=freight or None,
-                line_items=line_items,
-                comments=(
-                    "Assembled from AllPro's billing API, which returns one row per invoiced "
-                    "line. Line totals are unit_cost x qty because their extended_amount field "
-                    "is always null."
-                ),
-                raw_response={"rows": entries},
-            ))
+                line_items.append(
+                    base.InvoiceLineItem(
+                        part_number=row.get("partno"),
+                        description=row.get("sku"),
+                        quantity=quantity,
+                        unit_price=unit_cost,
+                        total_price=line_total,
+                    )
+                )
+            invoices.append(
+                base.DistributorInvoice(
+                    invoice_number=invoice_number,
+                    invoice_date=invoice_date,
+                    website_order_number=po_number,
+                    total_price=total + freight,
+                    freight=freight or None,
+                    line_items=line_items,
+                    comments=(
+                        "Assembled from AllPro's billing API, which returns one row per invoiced "
+                        "line. Line totals are unit_cost x qty because their extended_amount field "
+                        "is always null."
+                    ),
+                    raw_response={"rows": entries},
+                )
+            )
         return invoices
 
 
