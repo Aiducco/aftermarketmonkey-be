@@ -189,6 +189,7 @@ from src.api.views.purchase_orders import (
     PurchaseOrderShippingSelectionView,
     PurchaseOrderSubmitView,
     PurchaseOrdersView,
+    PurchaseOrderTrackingStatesView,
     PurchaseOrderTrackingView,
     ShippingMethodsView,
 )
@@ -483,6 +484,11 @@ urlpatterns = [
         "purchase-orders/tracking/",
         PurchaseOrderTrackingView.as_view(),
         name="purchase_orders_tracking",
+    ),
+    path(
+        "purchase-orders/tracking-states/",
+        PurchaseOrderTrackingStatesView.as_view(),
+        name="purchase_orders_tracking_states",
     ),
     path(
         "purchase-orders/groups/<int:id>/",
