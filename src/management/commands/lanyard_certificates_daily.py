@@ -9,6 +9,7 @@ Idempotent: expired certificates are no longer current, and the alerts are recor
 """
 import datetime
 
+from django.conf import settings
 from django.core.management.base import BaseCommand
 
 from src.api.services import lanyard_certificates
@@ -22,6 +23,9 @@ class Command(BaseCommand):
         parser.add_argument("--today", help="Run as if today were this date (YYYY-MM-DD).")
 
     def handle(self, *args, **options):
+        if not settings.LANYARD_ENABLED:
+            self.stdout.write("Lanyard is off (LANYARD_ENABLED); nothing to do.")
+            return
         today = datetime.date.fromisoformat(options["today"]) if options["today"] else None
         lanyard_certificates.SEND_IN_THREAD = False
         summary = lanyard_certificates.daily(today=today, dry_run=options["dry_run"])

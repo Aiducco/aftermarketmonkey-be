@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.contrib import admin
 from django.urls import include, path
 
@@ -81,6 +82,7 @@ from src.api.views.direct_brands import (
     DirectBrandRequestAccessView,
     DirectBrandShareView,
 )
+from src.api.views.features import FeaturesView
 from src.api.views.inbound_email import ResendInboundWebhookView
 from src.api.views.integrations import (
     BrandsWithProvidersView,
@@ -219,6 +221,7 @@ from src.api.views.support import SupportTicketsView
 from src.api.views.turn14_locations import Turn14LocationsView
 
 urlpatterns = [
+    path("features/", FeaturesView.as_view(), name="features"),
     path("auth/login/", LoginView.as_view(), name="login"),
     path(
         "onboarding/register/",
@@ -1114,3 +1117,17 @@ urlpatterns = [
         name="admin_lanyard_certificate_pdf",
     ),
 ]
+
+
+def _is_lanyard_route(pattern) -> bool:
+    route = str(pattern.pattern)
+    return (
+        route.startswith(("lanyard/", "admin/lanyard/", "brand-portal/alerts/"))
+        or "/lanyard/" in route
+        or (route.startswith("direct-brands/") and route.endswith("/share/"))
+    )
+
+
+# Lanyard off (production for now): its endpoints don't exist.
+if not settings.LANYARD_ENABLED:
+    urlpatterns = [p for p in urlpatterns if not _is_lanyard_route(p)]

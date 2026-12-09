@@ -381,6 +381,8 @@ def request_access(
     lanyard_not_submitted (sharing a Lanyard not yet submitted).
     """
     _require_company_admin(company_id, user)
+    lanyard_on = bool(settings.LANYARD_ENABLED)  # off: a plain request, no sharing and no minimum
+    share = share and lanyard_on
 
     provider = src_models.Providers.objects.filter(id=provider_id).first()
     if not provider or not integrations_services.is_direct_brand_provider(provider_id):
@@ -406,7 +408,8 @@ def request_access(
                 src_models.IntegrationRequest.STATUS_APPROVED,
             ):
                 return _access_payload(request_row, connection)
-            lanyard_sharing.check_minimum(company_id, user, direct_brand, shared=share)
+            if lanyard_on:
+                lanyard_sharing.check_minimum(company_id, user, direct_brand, shared=share)
         except lanyard_certificates.LanyardError as e:
             raise _lanyard_error(e)
 

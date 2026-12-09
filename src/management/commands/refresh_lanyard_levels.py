@@ -10,6 +10,7 @@ Idempotent: an unchanged proof writes nothing new. --company <id> runs one shop.
 
 import logging
 
+from django.conf import settings
 from django.core.management.base import BaseCommand
 
 from src import models as src_models
@@ -25,6 +26,9 @@ class Command(BaseCommand):
         parser.add_argument("--company", type=int, help="Only this company.")
 
     def handle(self, *args, **options):
+        if not settings.LANYARD_ENABLED:
+            self.stdout.write("Lanyard is off (LANYARD_ENABLED); nothing to do.")
+            return
         lanyard.SEND_IN_THREAD = False
         profiles = src_models.LanyardProfile.objects.filter(submitted_at__isnull=False).order_by("id")
         if options["company"]:

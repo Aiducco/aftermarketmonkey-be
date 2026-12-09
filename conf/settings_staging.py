@@ -99,3 +99,6 @@ if RESEND_API_KEY and "@" not in EMAIL_REDIRECT_TO:
     raise ImproperlyConfigured("RESEND_API_KEY is set on staging without EMAIL_REDIRECT_TO (one test inbox)")
 LOGGING_EMAIL_RECIPIENT_LIST = []
 SUPPORT_EMAIL_RECIPIENT_LIST = []
+
+# Lanyard is on in staging unless LANYARD_ENABLED says otherwise (production leaves it off: settings_base).
+LANYARD_ENABLED = os.environ.get("LANYARD_ENABLED", "1").lower() in ("1", "true", "yes")

@@ -16,6 +16,7 @@ days, a marketplace store back to our team every 90. They share --limit with the
 import collections
 import datetime
 
+from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
@@ -40,6 +41,9 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        if not settings.LANYARD_ENABLED:
+            self.stdout.write("Lanyard is off (LANYARD_ENABLED); nothing to do.")
+            return
         lanyard.SEND_IN_THREAD = False
         now = timezone.now()
         keys = [options["key"]] if options["key"] else list(lanyard_alerts.RECHECK_DAYS)
