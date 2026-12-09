@@ -324,6 +324,10 @@ GOOGLE_OAUTH_AUTH_URL = os.environ.get("GOOGLE_OAUTH_AUTH_URL", "https://account
 GOOGLE_OAUTH_TOKEN_URL = os.environ.get("GOOGLE_OAUTH_TOKEN_URL", "https://oauth2.googleapis.com/token")
 GOOGLE_OAUTH_REVOKE_URL = os.environ.get("GOOGLE_OAUTH_REVOKE_URL", "https://oauth2.googleapis.com/revoke")
 GMAIL_API_BASE_URL = os.environ.get("GMAIL_API_BASE_URL", "https://gmail.googleapis.com/gmail/v1")
+# Order emails (mailbox connection, independent of Lanyard): the same Google client with its own redirect URI, this
+# API's /api/integrations/email/google/callback/ (register it on the client), and its own Fernet key for the token.
+MAILBOX_GOOGLE_REDIRECT_URI = os.environ.get("MAILBOX_GOOGLE_REDIRECT_URI", "")
+MAILBOX_FERNET_KEY = os.environ.get("MAILBOX_FERNET_KEY", "")
 
 # Always CC'd on every purchase-order email sent via EmailOrderAdapter, in addition to whichever
 # cc_email an order account itself configures (src/integrations/orders/email_order.py). Empty
