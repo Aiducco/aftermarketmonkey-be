@@ -1387,6 +1387,8 @@ class MailboxConnection(django_db_models.Model):
     backfill_done_at = django_db_models.DateTimeField(null=True, blank=True)
     last_sync_at = django_db_models.DateTimeField(null=True, blank=True)
     messages_read = django_db_models.PositiveIntegerField(default=0)
+    # Supplier keys (MailboxMessage.supplier_key) the shop excluded: never read or applied; kept across reconnects.
+    excluded_suppliers = django_db_models.JSONField(default=list, blank=True)
     disconnected_at = django_db_models.DateTimeField(null=True, blank=True)
     created_at = django_db_models.DateTimeField(auto_now_add=True)
     updated_at = django_db_models.DateTimeField(auto_now=True)

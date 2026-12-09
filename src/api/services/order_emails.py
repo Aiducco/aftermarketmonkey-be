@@ -31,7 +31,7 @@ import typing
 from decimal import Decimal, InvalidOperation
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.utils import timezone
 
 from src import enums as src_enums
@@ -388,6 +388,9 @@ def read_new(connection: Connection, max_reads: int = MAX_READS_PER_RUN) -> Read
                     summary.shortlisted += 1
                 else:
                     skipped.append(candidate)
+        excluded = set(connection.excluded_suppliers or [])
+        skipped += [c for c in to_read if c.supplier_key in excluded]
+        to_read = [c for c in to_read if c.supplier_key not in excluded]
         to_read.sort(key=lambda c: c.sent_at)
         deferred = to_read[max_reads:]
         to_read = to_read[:max_reads]
@@ -995,9 +998,11 @@ def apply(company_id: int, dry_run: bool = False, approve: bool = False) -> Appl
     now = timezone.now()
     with transaction.atomic():
         applier = _Applier(company_id, now)
-        messages = Message.objects.filter(
-            company_id=company_id, outcome=Message.OUTCOME_ORDER, applied_at__isnull=True
-        ).order_by("sent_at", "id")
+        messages = (
+            Message.objects.filter(company_id=company_id, outcome=Message.OUTCOME_ORDER, applied_at__isnull=True)
+            .exclude(supplier_key__in=_excluded(company_id))
+            .order_by("sent_at", "id")
+        )
         for message in messages:
             applier.report.messages += 1
             if not applier.apply_message(message):
@@ -1026,3 +1031,74 @@ def delete_history(company_id: int) -> int:
         src_models.OrderEvent.objects.filter(company_id=company_id, source=_EMAIL).delete()
         Message.objects.filter(company_id=company_id).delete()
     return orders
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Suppliers found in the mailbox (Settings > Integrations > Order tracking)
+
+
+def _excluded(company_id: int) -> typing.List[str]:
+    connection = Connection.objects.filter(company_id=company_id).first()
+    return list(connection.excluded_suppliers or []) if connection else []
+
+
+def senders(company_id: int) -> typing.List[typing.Dict]:
+    """The suppliers this mailbox had order emails from, and the excluded ones, most emails first: {key, name, emails,
+    orders, last_email_at, included}."""
+    excluded = set(_excluded(company_id))
+    rows: typing.Dict[str, typing.Dict] = {}
+    messages = (
+        Message.objects.filter(company_id=company_id, supplier_key__isnull=False)
+        .filter(Q(outcome=Message.OUTCOME_ORDER) | Q(supplier_key__in=excluded))
+        .order_by("sent_at", "id")
+        .values_list("supplier_key", "supplier_name", "sent_at", "outcome")
+    )
+    for key, name, sent_at, outcome in messages:
+        row = rows.setdefault(key, {"key": key, "name": None, "emails": 0, "orders": 0, "last_email_at": None})
+        row["name"] = name or row["name"]
+        row["emails"] += 1 if outcome == Message.OUTCOME_ORDER else 0
+        row["last_email_at"] = sent_at
+    for key in excluded:
+        rows.setdefault(key, {"key": key, "name": None, "emails": 0, "orders": 0, "last_email_at": None})
+    orders = (
+        External.objects.filter(company_id=company_id, source=External.SOURCE_EMAIL, supplier_key__in=list(rows))
+        .values("supplier_key")
+        .annotate(n=Count("id"))
+    )
+    for entry in orders:
+        rows[entry["supplier_key"]]["orders"] = entry["n"]
+    for row in rows.values():
+        row["included"] = row["key"] not in excluded
+        row["name"] = row["name"] or row["key"].removeprefix("n:")
+    return sorted(rows.values(), key=lambda r: (-r["emails"], r["name"].lower()))
+
+
+def set_supplier_included(company_id: int, key: str, included: bool) -> None:
+    """Exclude: stop reading the supplier, delete its email-only orders and the events its emails added to other
+    orders (boxes stay: real shipments), and mark its reads unapplied. Include: apply those reads again now (mail that
+    arrived while it was excluded was not read)."""
+    now = timezone.now()
+    with transaction.atomic():
+        connection = Connection.objects.select_for_update().get(company_id=company_id)
+        keys = [k for k in (connection.excluded_suppliers or []) if k != key]
+        if not included:
+            keys.append(key)
+        connection.excluded_suppliers = keys
+        connection.save(update_fields=["excluded_suppliers", "updated_at"])
+        if not included:
+            message_ids = list(
+                Message.objects.filter(company_id=company_id, supplier_key=key).values_list("message_id", flat=True)
+            )
+            External.objects.filter(company_id=company_id, source=External.SOURCE_EMAIL, supplier_key=key).delete()
+            events = src_models.OrderEvent.objects.filter(
+                company_id=company_id, source=_EMAIL, data__message_id__in=message_ids
+            )
+            owners = {("po", e.purchase_order_id) for e in events if e.purchase_order_id} | {
+                ("ext", e.external_purchase_order_id) for e in events if e.external_purchase_order_id
+            }
+            events.delete()
+            Message.objects.filter(company_id=company_id, supplier_key=key).update(applied_at=None, applied=None)
+            for owner in sorted(owners):
+                carrier_tracking.rerun_rollup(owner, now)
+    if included and connection.backfill_done_at is not None:
+        apply(company_id)
