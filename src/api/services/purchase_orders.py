@@ -2416,7 +2416,16 @@ def _add_tracked_confirmed_detail(detail: typing.Dict, po: src_models.PurchaseOr
             for li in po.line_items.select_related("provider_part__master_part")
             if li.provider_part.master_part
         }
-    for serialized, pdo in zip(detail["distributor_orders"], po.distributor_orders.all()):
+    pdos = list(po.distributor_orders.all())
+    for serialized, pdo in zip(detail["distributor_orders"], pdos):
+        if not serialized["line_items"] and len(pdos) == 1:
+            # No parsed distributor lines (no raw response stored, or a parser that found none): show our own lines,
+            # so a tracked order never renders with an empty line table. Quantities still come from the stored
+            # fulfilment lines below.
+            serialized["line_items"] = [
+                _emailed_distributor_order_line_item(li, {})
+                for li in po.line_items.select_related("provider_part__master_part").order_by("id")
+            ]
         serialized["ship_date"] = pdo.ship_date.isoformat() if pdo.ship_date else None
         serialized["estimated_delivery_date"] = (
             pdo.estimated_delivery_date.isoformat() if pdo.estimated_delivery_date else None
