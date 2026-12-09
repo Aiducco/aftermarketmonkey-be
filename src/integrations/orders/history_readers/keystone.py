@@ -343,3 +343,22 @@ class KeystoneOrderHistoryReader(history.OrderHistoryReader):
             _build_order_result(distributor_order_number, customer_po_number, order_rows)
             for distributor_order_number, customer_po_number, order_rows in _group_rows_by_order(rows)
         ]
+
+    #: GetOrderHistory calls one re-check makes.
+    RECHECK_CALLS = 1
+
+    def recheck_order(self, row: src_models.ExternalPurchaseOrder) -> typing.Optional[history.ExternalOrderResult]:
+        """One GetOrderHistory by the order's PO number (no date window): the current rows of this order, so a row
+        older than the listing window still moves forward. None when Keystone returns no rows for its key."""
+        if not row.customer_po_number:
+            return None
+        tables = self._client.get_order_history(po_number=row.customer_po_number)
+        rows: typing.List[typing.Dict[str, str]] = []
+        for table_rows in tables.values():
+            if table_rows and "EKORD#" in table_rows[0]:
+                rows = table_rows
+                break
+        for distributor_order_number, customer_po_number, order_rows in _group_rows_by_order(rows):
+            if distributor_order_number == row.distributor_order_number:
+                return _build_order_result(distributor_order_number, customer_po_number, order_rows)
+        return None

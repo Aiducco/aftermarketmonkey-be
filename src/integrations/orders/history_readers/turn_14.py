@@ -34,6 +34,11 @@ def _to_decimal(value: typing.Any) -> typing.Optional[decimal.Decimal]:
         return None
 
 
+def _to_float(value: typing.Any) -> typing.Optional[float]:
+    parsed = _to_decimal(value)
+    return float(parsed) if parsed is not None else None
+
+
 def _parse_turn14_date(value: typing.Optional[str]) -> typing.Optional[datetime.date]:
     """attributes.date is "YYYY-MM-DD HH:MM:SS" (confirmed live -- the time component observed
     was always "00:00:00", same as Meyer's DocDate) -- only the date part is ever meaningful,
@@ -88,6 +93,45 @@ def _tracking_entries(raw: typing.Any) -> typing.List[typing.Dict]:
             continue
         seen.add(number)
         entries.append({"tracking_number": number, "carrier": (item or {}).get("ship_method") or None})
+    return entries
+
+
+def _invoice_entries(invoices: typing.List[typing.Dict]) -> typing.List[typing.Dict]:
+    """Each raw invoice as a stored ``history.invoice_entry`` (lines keep Turn 14's item_id-less part_number)."""
+    entries = []
+    for invoice in invoices:
+        attrs = invoice.get("attributes") or {}
+        number = str(attrs.get("invoice_number") or "").strip()
+        if not number:
+            continue
+        entries.append(
+            history.invoice_entry(
+                invoice_number=number,
+                invoice_date=_parse_turn14_date(attrs.get("date")),
+                total_price=_to_decimal(attrs.get("total_price")),
+                freight=_to_decimal(attrs.get("freight")),
+                discount_amount=_to_decimal(attrs.get("discount_amount")),
+                paid_amount=_to_decimal(attrs.get("paid_amount")),
+                amount_due=_to_decimal(attrs.get("amount_due")),
+                tracking=[
+                    {"ship_method": t.get("ship_method") or None, "tracking_number": t.get("tracking_number")}
+                    for t in (attrs.get("tracking") or [])
+                    if (t or {}).get("tracking_number")
+                ],
+                line_items=[
+                    {
+                        "part_number": line.get("part_number"),
+                        "description": line.get("part_description"),
+                        "quantity": line.get("quantity"),
+                        "unit_price": _to_float(line.get("unit_price")),
+                        "total_price": _to_float(line.get("total_price")),
+                        "warehouse_code": line.get("location_id"),
+                    }
+                    for line in (attrs.get("lines") or [])
+                ],
+                comments=attrs.get("comments"),
+            )
+        )
     return entries
 
 
@@ -151,6 +195,7 @@ def _build_from_invoices(
         tracking=tracking,
         ship_method_code=ship_method,
         ship_method=ship_method,
+        invoices=_invoice_entries(invoices),
     )
 
 
@@ -183,6 +228,43 @@ def _build_order_result(
         raw_response=entry,
         tracking=_tracking_entries(attrs.get("tracking")),
     )
+
+
+def _combine_entry_and_invoices(
+    attrs: typing.Dict,
+    entry: typing.Dict,
+    invoices: typing.List[typing.Dict],
+    warehouse_names: typing.Dict[str, str],
+) -> typing.Optional[history.ExternalOrderResult]:
+    """An order that has its open entry AND invoices (partly shipped): one result with the lines and open quantities
+    from the entry, the invoices from the invoices. The invoices add tracking and invoice numbers; the placed date
+    comes from the entry."""
+    result = _build_order_result(attrs, entry, warehouse_names)
+    if result is None:
+        return None
+    result.invoices = _invoice_entries(invoices)
+    result.distributor_invoice_numbers = [e["invoice_number"] for e in result.invoices]
+    seen = {t["tracking_number"] for t in result.tracking}
+    for invoice in invoices:
+        for item in _tracking_entries((invoice.get("attributes") or {}).get("tracking")):
+            if item["tracking_number"] not in seen:
+                seen.add(item["tracking_number"])
+                result.tracking.append(item)
+    carrier = next((t["carrier"] for t in result.tracking if t.get("carrier")), None)
+    result.ship_method_code = result.ship_method_code or carrier
+    result.ship_method = result.ship_method or carrier
+    result.raw_response = dict(entry, invoices=invoices)
+    return result
+
+
+def order_id_from_invoices(raw_invoices: typing.Any) -> typing.Optional[str]:
+    """Turn 14's own order id, from an invoice's ``relationships[].order.order_id`` (what GET /v1/orders/{id} takes)."""
+    for invoice in raw_invoices or []:
+        for relation in (invoice.get("attributes") or {}).get("relationships") or []:
+            order_id = ((relation or {}).get("order") or {}).get("order_id")
+            if order_id:
+                return str(order_id)
+    return None
 
 
 class Turn14OrderHistoryReader(history.OrderHistoryReader):
@@ -231,25 +313,60 @@ class Turn14OrderHistoryReader(history.OrderHistoryReader):
                 )
             )
 
-        results = [
-            _build_from_invoices(website_order_number, invoices, warehouse_names)
-            for website_order_number, invoices in by_order.items()
-        ]
+        # Tracked plans see an order once, with the open entry's lines and the invoices' evidence together, and its
+        # date marked as the placed date or the invoice date. Other plans keep the invoice-built row.
+        from src.api.services import billing
+
+        tracked = billing.has_order_tracking(self.company_provider.company.customer_company.id)
 
         try:
             entries = list(self._paged(self._client.get_orders, start_str, end_str, "get_orders"))
         except turn14_client_exceptions.Turn14APIException:
-            if results:
-                return results
-            raise
+            if not by_order:
+                raise
+            entries = []
+        entries_by_order = {
+            str((e.get("attributes") or {}).get("website_order_number") or "").strip(): e for e in entries
+        }
+
+        results = []
+        for website_order_number, invoices in by_order.items():
+            entry = entries_by_order.get(website_order_number) if tracked else None
+            result = None
+            if entry is not None:
+                result = _combine_entry_and_invoices(entry.get("attributes") or {}, entry, invoices, warehouse_names)
+            if result is not None:
+                result.order_date_source = "order"
+            else:
+                result = _build_from_invoices(website_order_number, invoices, warehouse_names)
+                if tracked:
+                    result.order_date_source = "invoice"
+            results.append(result)
         for entry in entries:
             attrs = entry.get("attributes") or {}
             if str(attrs.get("website_order_number") or "").strip() in by_order:
                 continue
             result = _build_order_result(attrs, entry, warehouse_names)
             if result is not None:
+                if tracked:
+                    result.order_date_source = "order"
                 results.append(result)
         return results
+
+    def lookup_order(self, order_id: str) -> typing.Optional[history.ExternalOrderResult]:
+        """GET /v1/orders/{order_id} (one call, charged to the tracking cap by the client): the order entry, open or
+        closed, as a result with the placed date; None when the response holds no order. For the capped one-time
+        lookup of a row known only from an invoice. Raises on a transport or budget error."""
+        response = self._client.get_order(order_id, track=True)
+        data = response.get("data") if isinstance(response, dict) else None
+        if isinstance(data, list):
+            data = data[0] if data else None
+        if not isinstance(data, dict):
+            return None
+        result = _build_order_result(data.get("attributes") or {}, data, turn14_orders.load_warehouse_names())
+        if result is not None:
+            result.order_date_source = "order"
+        return result
 
     def _paged(self, fetch: typing.Callable, start_str: str, end_str: str, label: str) -> typing.Iterator[typing.Dict]:
         """Walks a Turn 14 listing to its last page. meta.total_pages is authoritative; both

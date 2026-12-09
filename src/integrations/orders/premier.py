@@ -363,6 +363,106 @@ def parse_order_raw_response(raw_response: typing.Optional[typing.Dict]) -> typi
     }
 
 
+# -- Order tracking (docs/plans/order-tracking.md, BE-7) ------------------------------------------
+
+
+def _whole_units(value: typing.Any) -> int:
+    parsed = _to_float(value)
+    return int(parsed) if parsed is not None else 0
+
+
+def tracking_signature(tracking_entries: typing.Iterable[typing.Dict]) -> typing.List:
+    """What GET /tracking said, reduced to the parts that mean "something shipped": used to tell whether a new result
+    differs from the stored one (which is when the extra sales-order and invoice calls are worth making)."""
+    signature = []
+    for entry in tracking_entries or []:
+        # Lists, not tuples: the signature is stored in a JSON column and compared after a round trip.
+        items = sorted(
+            [str(i.get("itemNumber") or ""), _whole_units(i.get("quantity"))] for i in (entry.get("packageItems") or [])
+        )
+        signature.append([str(entry.get("trackingNumber") or ""), str(entry.get("carrier") or ""), items])
+    return sorted(signature, key=repr)
+
+
+def build_tracked_status(
+    distributor_order_number: str,
+    tracking_entries: typing.List[typing.Dict],
+    full_order: typing.Optional[typing.Dict],
+    invoices: typing.Optional[typing.List[base.DistributorInvoice]],
+) -> base.DistributorOrderStatus:
+    """One Premier order for the order tracking writer. ``tracking_entries`` is GET /tracking by PO (one per box, with
+    packageItems), ``full_order`` the sales order (its salesOrderLines give the ordered quantities; the stored one is
+    reused on checks that did not fetch it), ``invoices`` the invoices when they were fetched this check.
+
+    Per-line shipped quantity = the sum of packageItems quantities for that item. Premier gives no times and no
+    delivery signal: shipments are recorded as events without a time (the writer records when it first saw them)."""
+    shipped: typing.Dict[str, int] = {}
+    packages: typing.List[base.PackageInfo] = []
+    events: typing.List[base.StatusEvent] = []
+    numbers: typing.List[str] = []
+    for entry in tracking_entries:
+        number = (entry.get("trackingNumber") or "").strip()
+        # A real response (order 0009564285) lists every packageItems row twice, with the full quantity each time: summing
+        # them would double the shipped quantity and could read a half-shipped line as shipped. An identical
+        # (item, quantity) pair repeated inside one box therefore counts once (the failing side is "partially shipped").
+        items = []
+        for i in entry.get("packageItems") or []:
+            item = {"part_number": str(i.get("itemNumber") or ""), "quantity": _whole_units(i.get("quantity"))}
+            if item not in items:
+                items.append(item)
+        for item in items:
+            shipped[item["part_number"]] = shipped.get(item["part_number"], 0) + item["quantity"]
+        if not number:
+            continue
+        numbers.append(number)
+        packages.append(
+            base.PackageInfo(
+                tracking_number=number,
+                carrier_raw=(entry.get("carrier") or "").strip() or None,
+                items=items,
+                delivery_status="in_transit",
+            )
+        )
+        events.append(
+            base.StatusEvent(
+                kind=src_enums.OrderEventKind.PACKAGE_SHIPPED,
+                detail="Tracking {}".format(number),
+                dedup_token=number,
+                tracking_number=number,
+            )
+        )
+
+    ordered: typing.Dict[str, int] = {}
+    for line in (full_order or {}).get("salesOrderLines") or []:
+        item_number = str(line.get("itemNumber") or "")
+        if item_number:
+            ordered[item_number] = ordered.get(item_number, 0) + _whole_units(line.get("quantity"))
+    lines = [
+        base.FulfillmentLine(
+            part_key=item_number,
+            part_number=item_number,
+            quantity=max(ordered.get(item_number, 0), shipped.get(item_number, 0)),
+            quantity_shipped=shipped.get(item_number, 0),
+        )
+        for item_number in list(ordered) + [i for i in shipped if i not in ordered]
+    ]
+    if invoices:
+        events.extend(base.invoice_events(invoices))
+    carriers_seen = sorted({(e.get("carrier") or "").strip() for e in tracking_entries if e.get("carrier")})
+    return base.DistributorOrderStatus(
+        distributor_order_number=distributor_order_number,
+        status_code="SHIPPED" if numbers else "OPEN",
+        tracking_numbers=numbers,
+        carrier=", ".join(carriers_seen) or None,
+        raw_response={"order": full_order or {}, "tracking": tracking_entries},
+        delivery_status="in_transit" if numbers else None,
+        lines=lines,
+        packages=packages,
+        events=events,
+        closed=(bool(invoices) if invoices is not None else None),
+    )
+
+
 class PremierOrderAdapter(base.DistributorOrderAdapter):
     provider_kind = src_enums.BrandProviderKind.PREMIER_PERFORMANCE.value
 
@@ -653,6 +753,16 @@ class PremierOrderAdapter(base.DistributorOrderAdapter):
                 )
             )
         return base.OrderStatusResult(orders=orders)
+
+    def get_tracking_entries(self, purchase_order: src_models.PurchaseOrder) -> typing.List[typing.Dict]:
+        """Order tracking: GET /tracking by the PO reference (one call) -> the raw tracking entries, one per box. An
+        order with nothing shipped yet gives [] (Premier answers with a validation error or an empty list)."""
+        try:
+            return self._client.get_tracking_by_purchase_order_number(base.resolve_po_number(purchase_order)) or []
+        except premier_client_exceptions.PremierOrderValidationError:
+            return []
+        except premier_client_exceptions.PremierException as e:
+            self._handle_error(e)
 
     def supports_invoices(self) -> bool:
         return True

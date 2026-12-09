@@ -30,6 +30,7 @@ visible by comparing the 856's ``SN1`` quantities against what we ordered, which
 reported. The common cause is an acknowledgment arriving for a PO number we no longer recognise,
 which is a real problem to investigate, not a file to delete.
 """
+import datetime
 import decimal
 import logging
 import typing
@@ -39,6 +40,7 @@ from django.db.models import Q
 
 from src import enums as src_enums
 from src import models as src_models
+from src.api.services import billing
 from src.integrations.clients.rough_country import ack_997
 from src.integrations.clients.rough_country import edi as rough_country_edi
 from src.integrations.clients.rough_country import edi_config, inbound
@@ -46,12 +48,23 @@ from src.integrations.edi import control_numbers
 from src.integrations.edi import exceptions as edi_exceptions
 from src.integrations.edi import x12
 from src.integrations.orders import base as order_base
+from src.integrations.services import order_tracking
 
 logger = logging.getLogger(__name__)
 
 _LOG_PREFIX = "[ROUGH-COUNTRY-EDI-APPLY]"
 
 _TWO_PLACES = decimal.Decimal("0.01")
+
+_SHIPMENTS_KEY = "shipments"
+_SHIPPED_LINE_STATUSES = {
+    src_enums.PurchaseOrderLineItemStatus.PARTIALLY_SHIPPED.value,
+    src_enums.PurchaseOrderLineItemStatus.SHIPPED.value,
+}
+_SHIPPED_ORDER_STATUSES = {
+    src_enums.PurchaseOrderDistributorOrderStatus.PARTIALLY_SHIPPED.value,
+    src_enums.PurchaseOrderDistributorOrderStatus.SHIPPED.value,
+}
 
 # PO statuses an inbound document is allowed to advance. A PO that a human has cancelled, or
 # that is already fulfilled, is never moved backwards by a late-arriving document.
@@ -343,7 +356,11 @@ def _set_line_status(
 
 
 def _advance_po(purchase_order: src_models.PurchaseOrder, status: src_enums.PurchaseOrderStatus) -> None:
-    """Move a PO forward, never backwards, and never out of a terminal state a human set."""
+    """Move a PO forward, never backwards, and never out of a terminal state a human set.
+
+    From SUBMITTED, CONFIRMED or PARTIALLY_FULFILLED the move is the writer's rank-based conditional update, so a late
+    855 cannot take a PARTIALLY_FULFILLED PO back to CONFIRMED and a corrected status is left alone. A PO still
+    QUOTED or SUBMITTING has no rank and takes the document's status as before."""
     if purchase_order.status not in _ADVANCEABLE_STATUSES:
         logger.info(
             "%s PO %s is %s; leaving it rather than moving it to %s.",
@@ -353,9 +370,97 @@ def _advance_po(purchase_order: src_models.PurchaseOrder, status: src_enums.Purc
             status.name,
         )
         return
-    purchase_order.status = status.value
-    purchase_order.status_name = status.name
-    purchase_order.save(update_fields=["status", "status_name", "updated_at"])
+    if purchase_order.status in (
+        src_enums.PurchaseOrderStatus.QUOTED.value,
+        src_enums.PurchaseOrderStatus.SUBMITTING.value,
+    ):
+        purchase_order.status = status.value
+        purchase_order.status_name = status.name
+        purchase_order.save(update_fields=["status", "status_name", "updated_at"])
+        return
+    order_tracking._advance_po_status(purchase_order.id, status, datetime.datetime.utcnow())
+    purchase_order.refresh_from_db(fields=["status", "status_name", "fulfilled_at", "updated_at"])
+
+
+# -- tracked plans: events, packages and fulfilment lines through the order tracking writer ---------------------
+
+
+def _is_tracked(purchase_order: src_models.PurchaseOrder) -> bool:
+    return billing.has_order_tracking(purchase_order.company_id)
+
+
+def _date_event(
+    kind: src_enums.OrderEventKind, day: typing.Optional[datetime.date], token: str, detail: typing.Optional[str] = None
+) -> order_base.StatusEvent:
+    """A reported day (no time of day); with no date the writer records when we first saw it."""
+    return order_base.StatusEvent(
+        kind=kind,
+        occurred_at=datetime.datetime.combine(day, datetime.time(0, 0)) if day else None,
+        time_basis="date",
+        detail=detail,
+        dedup_token=token,
+    )
+
+
+def _shipped_by_part(distributor_order: src_models.PurchaseOrderDistributorOrder) -> typing.Dict[str, int]:
+    """Cumulative shipped quantity per Rough Country part: the sum over the shipments (ASNs) stored for this order, one
+    entry per shipment id, so a replayed 856 never counts twice."""
+    totals: typing.Dict[str, int] = {}
+    shipments = (distributor_order.raw_response or {}).get(_SHIPMENTS_KEY) or {}
+    for items in shipments.values():
+        for part, quantity in items.items():
+            totals[part] = totals.get(part, 0) + int(quantity or 0)
+    return totals
+
+
+def _write_tracked(
+    purchase_order: src_models.PurchaseOrder,
+    distributor_order: src_models.PurchaseOrderDistributorOrder,
+    events: typing.List[order_base.StatusEvent],
+    packages: typing.Optional[typing.List[order_base.PackageInfo]] = None,
+    with_lines: bool = True,
+) -> None:
+    """Hand what the document reported to the order tracking writer (PO status by line evidence, lines, packages,
+    events). The fulfilment lines are rebuilt from what the PO lines and the stored shipments say now."""
+    if purchase_order.status in (
+        src_enums.PurchaseOrderStatus.QUOTED.value,
+        src_enums.PurchaseOrderStatus.SUBMITTING.value,
+    ):
+        _advance_po(purchase_order, src_enums.PurchaseOrderStatus.CONFIRMED)  # unranked: take it to the ranked range
+    lines: typing.List[order_base.FulfillmentLine] = []
+    if with_lines:
+        shipped = _shipped_by_part(distributor_order)
+        for key, line_items in _lines_by_part_number(purchase_order).items():
+            mine = [li for li in line_items if li.distributor_order_id == distributor_order.id]
+            if not mine:
+                continue
+            ordered = sum(li.quantity for li in mine)
+            rejected = all(li.status == src_enums.PurchaseOrderLineItemStatus.REJECTED.value for li in mine)
+            confirmed = sum(li.quantity_confirmed or 0 for li in mine)
+            sent = shipped.get(key, 0)
+            lines.append(
+                order_base.FulfillmentLine(
+                    part_key=key,
+                    part_number=key,
+                    quantity=ordered,
+                    quantity_shipped=sent,
+                    quantity_backordered=0 if rejected else max(ordered - max(confirmed, sent), 0),
+                    quantity_cancelled=ordered if rejected else 0,
+                )
+            )
+    order_tracking.apply_distributor_status(
+        purchase_order,
+        [
+            order_base.DistributorOrderStatus(
+                distributor_order_number=distributor_order.distributor_order_number,
+                status_code=distributor_order.status_name or "",
+                lines=lines,
+                packages=packages or [],
+                events=events,
+            )
+        ],
+        provider_kind=src_enums.BrandProviderKind.ROUGH_COUNTRY.value,
+    )
 
 
 # -- 855 -------------------------------------------------------------------------------------
@@ -388,6 +493,7 @@ def _apply_855(
     distributor_order = _distributor_order(purchase_order, ack.po_number)
     grouped = _lines_by_part_number(purchase_order)
 
+    tracked = _is_tracked(purchase_order)
     accepted_total = 0
     rejected_total = 0
     for ack_line in ack.lines:
@@ -404,12 +510,16 @@ def _apply_855(
         quantity = ack_line.quantity_acknowledged or 0
         for line_item, allocated in _distribute(quantity, line_items):
             line_item.distributor_order = distributor_order
+            shipped_already = tracked and line_item.status in _SHIPPED_LINE_STATUSES
             line_item.distributor_line_status_code = ack_line.ack_code or None
             line_item.quantity_confirmed = allocated
             # Everything ordered but not acknowledged is backordered as far as we can tell:
             # their 855 never reports a short, so the shortfall is all we have to go on.
             line_item.quantity_backordered = max(line_item.quantity - allocated, 0)
-            if ack_line.is_rejected:
+            if shipped_already:
+                # A late acknowledgment never takes a shipped line back (tracked plans).
+                accepted_total += allocated
+            elif ack_line.is_rejected:
                 _set_line_status(line_item, src_enums.PurchaseOrderLineItemStatus.REJECTED)
                 line_item.distributor_line_status_message = "Rejected by Rough Country."
                 rejected_total += line_item.quantity
@@ -434,13 +544,25 @@ def _apply_855(
                 ]
             )
 
-    distributor_order.status = src_enums.PurchaseOrderDistributorOrderStatus.CONFIRMED.value
-    distributor_order.status_name = src_enums.PurchaseOrderDistributorOrderStatus.CONFIRMED.name
-    distributor_order.raw_response = parsed
+    if not (tracked and distributor_order.status in _SHIPPED_ORDER_STATUSES):
+        distributor_order.status = src_enums.PurchaseOrderDistributorOrderStatus.CONFIRMED.value
+        distributor_order.status_name = src_enums.PurchaseOrderDistributorOrderStatus.CONFIRMED.name
+    distributor_order.raw_response = (
+        dict(parsed, **{_SHIPMENTS_KEY: (distributor_order.raw_response or {}).get(_SHIPMENTS_KEY) or {}})
+        if tracked
+        else parsed
+    )
     distributor_order.save(update_fields=["status", "status_name", "raw_response", "updated_at"])
 
     if accepted_total or not rejected_total:
-        _advance_po(purchase_order, src_enums.PurchaseOrderStatus.CONFIRMED)
+        if tracked:
+            _write_tracked(
+                purchase_order,
+                distributor_order,
+                [_date_event(src_enums.OrderEventKind.CONFIRMED, ack.ack_date, ack.po_number)],
+            )
+        else:
+            _advance_po(purchase_order, src_enums.PurchaseOrderStatus.CONFIRMED)
     else:
         # Every line rejected. FAILED rather than CONFIRMED so it surfaces as needing attention.
         purchase_order.status = src_enums.PurchaseOrderStatus.FAILED.value
@@ -497,11 +619,21 @@ def _apply_856(
     )
     distributor_order.delivery_status = "in_transit"
 
+    tracked = _is_tracked(purchase_order)
     grouped = _lines_by_part_number(purchase_order)
     shipped_by_part: typing.Dict[str, int] = {}
     for item in asn.items:
         key = (item.rough_country_part_number or "").strip().upper()
         shipped_by_part[key] = shipped_by_part.get(key, 0) + (item.quantity_shipped or 0)
+    if tracked:
+        # One entry per shipment id, so a replayed 856 never counts twice; the line statuses below then follow the
+        # cumulative quantity instead of the latest shipment alone.
+        raw = dict(distributor_order.raw_response or {})
+        shipments = dict(raw.get(_SHIPMENTS_KEY) or {})
+        shipments[asn.shipment_id or "ship:{}".format(document.id)] = shipped_by_part
+        raw[_SHIPMENTS_KEY] = shipments
+        distributor_order.raw_response = raw
+        shipped_by_part = _shipped_by_part(distributor_order)
 
     for key, quantity in shipped_by_part.items():
         line_items = grouped.get(key)
@@ -535,10 +667,39 @@ def _apply_856(
     distributor_order.status_name = src_enums.PurchaseOrderDistributorOrderStatus(distributor_order.status).name
     distributor_order.save()
 
-    _advance_po(
-        purchase_order,
-        src_enums.PurchaseOrderStatus.FULFILLED if fully_shipped else src_enums.PurchaseOrderStatus.PARTIALLY_FULFILLED,
-    )
+    if tracked:
+        boxes = []
+        for number in asn.tracking_numbers:
+            items = [
+                {"part_number": i.rough_country_part_number, "quantity": i.quantity_shipped}
+                for i in asn.items
+                if number in i.tracking_numbers or not i.tracking_numbers
+            ]
+            boxes.append(
+                order_base.PackageInfo(
+                    tracking_number=number,
+                    carrier_raw=asn.carrier_code or None,
+                    ship_date=asn.ship_date,
+                    items=items,
+                    delivery_status="in_transit",
+                )
+            )
+        events = [
+            _date_event(
+                src_enums.OrderEventKind.PACKAGE_SHIPPED, asn.ship_date, number, "Shipment {}".format(asn.shipment_id)
+            )
+            for number in asn.tracking_numbers
+        ] or [_date_event(src_enums.OrderEventKind.PACKAGE_SHIPPED, asn.ship_date, asn.shipment_id or asn.po_number)]
+        for event in events:
+            event.tracking_number = event.dedup_token if event.dedup_token in asn.tracking_numbers else None
+        _write_tracked(purchase_order, distributor_order, events, boxes)
+    else:
+        _advance_po(
+            purchase_order,
+            src_enums.PurchaseOrderStatus.FULFILLED
+            if fully_shipped
+            else src_enums.PurchaseOrderStatus.PARTIALLY_FULFILLED,
+        )
     return purchase_order, parsed, asn.po_number
 
 
@@ -585,6 +746,20 @@ def _apply_810(
     row.line_items = parsed["lines"]
     row.raw_response = parsed
     row.save()
+
+    if _is_tracked(purchase_order):
+        _write_tracked(
+            purchase_order,
+            _distributor_order(purchase_order, invoice.po_number),
+            [
+                _date_event(
+                    src_enums.OrderEventKind.INVOICED,
+                    invoice.invoice_date,
+                    invoice.invoice_number,
+                    "Invoice {}".format(invoice.invoice_number),
+                )
+            ],
+        )
 
     logger.info(
         "%s %s invoice %s on PO %s (total %s, freight %s).",

@@ -113,6 +113,21 @@ def _line_errors(line: typing.Dict) -> typing.List[str]:
     return out
 
 
+# Order tracking (docs/plans/order-tracking.md, BE-8). UNCONFIRMED (H-1b): Motor State's StatusDescription vocabulary is
+# not documented anywhere we have (only "Shipped" is seen in tests). Words read as shipped or cancelled are listed here;
+# anything else is "still open". Independently of the word, a tracking number or a ShipDate also means the order
+# shipped. Until a human approves this from real samples the writer caps Motor State (PO at "Partially shipped", no
+# line status enums written).
+_STATUS_WORDS = {
+    "shipped": "shipped",
+    "invoiced": "shipped",
+    "complete": "shipped",
+    "completed": "shipped",
+    "cancelled": "cancelled",
+    "canceled": "cancelled",
+}
+
+
 class MotorStateOrderAdapter(base.DistributorOrderAdapter):
     provider_kind = src_enums.BrandProviderKind.MOTOR_STATE_DISTRIBUTING.value
     fulfillment_channel_name = "api"
@@ -123,9 +138,7 @@ class MotorStateOrderAdapter(base.DistributorOrderAdapter):
         order_account: typing.Optional[src_models.CompanyProviderOrderAccount] = None,
     ) -> None:
         base.DistributorOrderAdapter.__init__(self, company_provider, order_account)
-        self._order_credentials = (
-            credentials_helper.get_order_credentials(company_provider, order_account) or {}
-        )
+        self._order_credentials = credentials_helper.get_order_credentials(company_provider, order_account) or {}
         self._client = ms_order_client.MotorStateOrderClient(credentials=self._order_credentials)
         self._payment: typing.Optional[typing.Tuple[str, typing.Optional[str]]] = None
 
@@ -190,11 +203,13 @@ class MotorStateOrderAdapter(base.DistributorOrderAdapter):
                 raise order_exceptions.OrderValidationError(
                     "ProviderPart {} has no Motor State part number.".format(item.provider_part.id)
                 )
-            lines.append({
-                "line_number": position,
-                "part_number": part_number,
-                "quantity": item.quantity,
-            })
+            lines.append(
+                {
+                    "line_number": position,
+                    "part_number": part_number,
+                    "quantity": item.quantity,
+                }
+            )
             index[part_number.upper()] = item.line_item_id
         return lines, index
 
@@ -231,9 +246,7 @@ class MotorStateOrderAdapter(base.DistributorOrderAdapter):
         if isinstance(e, ms_exceptions.MotorStateAPIConnectionError):
             raise order_exceptions.OrderAdapterError(_error_text(e)) from e
         if isinstance(e, ms_exceptions.MotorStateAPIException):
-            raise order_exceptions.OrderValidationError(
-                _error_text(e), request_payload=request_payload
-            ) from e
+            raise order_exceptions.OrderValidationError(_error_text(e), request_payload=request_payload) from e
         raise e
 
     @staticmethod
@@ -249,11 +262,13 @@ class MotorStateOrderAdapter(base.DistributorOrderAdapter):
             if amount is None:
                 continue
             fees = _decimal(rate.get("DropShipmentFees")) or Decimal("0")
-            options.append(base.ShipOption(
-                service_level_code=str(rate.get("ShippingMethodCode") or ""),
-                service_level_name=str(rate.get("Description") or rate.get("ShippingMethodCode") or ""),
-                cost=amount + fees,
-            ))
+            options.append(
+                base.ShipOption(
+                    service_level_code=str(rate.get("ShippingMethodCode") or ""),
+                    service_level_name=str(rate.get("Description") or rate.get("ShippingMethodCode") or ""),
+                    cost=amount + fees,
+                )
+            )
         return options
 
     # -- quote ---------------------------------------------------------------
@@ -293,9 +308,7 @@ class MotorStateOrderAdapter(base.DistributorOrderAdapter):
 
         errors = _header_errors(result)
         if result.get("HasErrors") and errors:
-            raise order_exceptions.OrderValidationError(
-                "; ".join(errors), request_payload=request_payload
-            )
+            raise order_exceptions.OrderValidationError("; ".join(errors), request_payload=request_payload)
 
         ship_options = self._ship_options(result)
         lines: typing.List[base.ShippingQuoteLine] = []
@@ -308,18 +321,20 @@ class MotorStateOrderAdapter(base.DistributorOrderAdapter):
             shipped = _int(line.get("QuantityShip"))
             line_errors = _line_errors(line)
             all_line_errors.extend(line_errors)
-            lines.append(base.ShippingQuoteLine(
-                line_item_id=line_item_id,
-                provider_external_id=part_number,
-                quantity_available=shipped,
-                quantity_backordered=_int(line.get("QuantityBackOrder")),
-                distributor_unit_price=_decimal(line.get("Price")),
-                distributor_line_total=_decimal(line.get("LineTotal")),
-                # Every line shares the order-level freight options: Motor State rates the
-                # shipment, not the line.
-                ship_options=ship_options,
-                flags=line_errors,
-            ))
+            lines.append(
+                base.ShippingQuoteLine(
+                    line_item_id=line_item_id,
+                    provider_external_id=part_number,
+                    quantity_available=shipped,
+                    quantity_backordered=_int(line.get("QuantityBackOrder")),
+                    distributor_unit_price=_decimal(line.get("Price")),
+                    distributor_line_total=_decimal(line.get("LineTotal")),
+                    # Every line shares the order-level freight options: Motor State rates the
+                    # shipment, not the line.
+                    ship_options=ship_options,
+                    flags=line_errors,
+                )
+            )
 
         if all_line_errors and not ship_options:
             # Priced, but with nothing that can carry it -- which is not a quote a dealer can
@@ -402,9 +417,7 @@ class MotorStateOrderAdapter(base.DistributorOrderAdapter):
 
         errors = _header_errors(result)
         if result.get("HasErrors") and errors:
-            raise order_exceptions.OrderValidationError(
-                "; ".join(errors), request_payload=request_payload
-            )
+            raise order_exceptions.OrderValidationError("; ".join(errors), request_payload=request_payload)
 
         order_number = str(result.get("OrderNumber") or "").strip()
         if not order_number:
@@ -421,16 +434,19 @@ class MotorStateOrderAdapter(base.DistributorOrderAdapter):
             line_item_id = index.get(part_number.upper())
             if line_item_id is None:
                 continue
-            placements.append(base.LineItemPlacement(
-                line_item_id=line_item_id,
-                distributor_order_number=order_number,
-                quantity_confirmed=_int(line.get("QuantityShip")),
-                quantity_backordered=_int(line.get("QuantityBackOrder")),
-            ))
+            placements.append(
+                base.LineItemPlacement(
+                    line_item_id=line_item_id,
+                    distributor_order_number=order_number,
+                    quantity_confirmed=_int(line.get("QuantityShip")),
+                    quantity_backordered=_int(line.get("QuantityBackOrder")),
+                )
+            )
 
         for warning in result.get("Warnings") or []:
-            logger.warning("{} PO {} warning: {} {}".format(
-                _LOG_PREFIX, po_number, warning.get("Code"), warning.get("Message")))
+            logger.warning(
+                "{} PO {} warning: {} {}".format(_LOG_PREFIX, po_number, warning.get("Code"), warning.get("Message"))
+            )
 
         return base.DistributorOrderResult(
             distributor_order_numbers=[order_number],
@@ -450,28 +466,123 @@ class MotorStateOrderAdapter(base.DistributorOrderAdapter):
             responses = self._client.get_orders(po_numbers=[po_number])
         except Exception as e:
             self._handle(e)
-        return [
-            r.get("Order") or {}
-            for r in responses
-            if isinstance(r, dict) and r.get("Found") and r.get("Order")
-        ]
+        return [r.get("Order") or {} for r in responses if isinstance(r, dict) and r.get("Found") and r.get("Order")]
 
     def get_order_status(self, purchase_order: src_models.PurchaseOrder) -> base.OrderStatusResult:
         statuses = []
         for order in self._orders_for(purchase_order):
             # TrackingNumbers is a single comma-joined string, not a list.
-            tracking = [
-                t.strip() for t in str(order.get("TrackingNumbers") or "").split(",") if t.strip()
-            ]
-            statuses.append(base.DistributorOrderStatus(
-                distributor_order_number=str(order.get("OrderNumber") or ""),
-                status_code=str(order.get("StatusDescription") or order.get("StatusCode") or "").strip(),
-                tracking_numbers=tracking,
-                carrier=str(order.get("ShippingMethod") or "").strip() or None,
-                ship_date=_date(order.get("ShipDate")),
-                raw_response=order,
-            ))
+            tracking = [t.strip() for t in str(order.get("TrackingNumbers") or "").split(",") if t.strip()]
+            statuses.append(
+                base.DistributorOrderStatus(
+                    distributor_order_number=str(order.get("OrderNumber") or ""),
+                    status_code=str(order.get("StatusDescription") or order.get("StatusCode") or "").strip(),
+                    tracking_numbers=tracking,
+                    carrier=str(order.get("ShippingMethod") or "").strip() or None,
+                    ship_date=_date(order.get("ShipDate")),
+                    raw_response=order,
+                )
+            )
         return base.OrderStatusResult(orders=statuses)
+
+    @staticmethod
+    def _tracked_status(order: typing.Dict) -> base.DistributorOrderStatus:
+        """One Order payload as a tracked status. Lines are keyed by PartNumber (the writer matches it against the
+        part number inside provider_external_id): QuantityShip counts as shipped only once the order shipped (word,
+        tracking number or ShipDate), QuantityBackOrder is backordered. TrackingNumbers is one comma-joined string."""
+        word = _STATUS_WORDS.get(str(order.get("StatusDescription") or order.get("StatusCode") or "").strip().lower())
+        tracking = [t.strip() for t in str(order.get("TrackingNumbers") or "").split(",") if t.strip()]
+        ship_day = _date(order.get("ShipDate"))
+        shipped_order = word == "shipped" or bool(tracking) or ship_day is not None
+        lines = []
+        events = []
+        for line in order.get("Lines") or []:
+            key = str(line.get("PartNumber") or "").strip()
+            to_ship = _int(line.get("QuantityShip"))
+            backordered = _int(line.get("QuantityBackOrder"))
+            lines.append(
+                base.FulfillmentLine(
+                    part_key=key,
+                    part_number=key or None,
+                    quantity=to_ship + backordered,
+                    quantity_shipped=to_ship if shipped_order and word != "cancelled" else 0,
+                    quantity_backordered=backordered,
+                    quantity_cancelled=(to_ship + backordered) if word == "cancelled" else 0,
+                    status=word,
+                )
+            )
+            if backordered:
+                events.append(
+                    base.StatusEvent(
+                        kind=src_enums.OrderEventKind.BACKORDERED,
+                        detail="{} x {} backordered".format(backordered, key),
+                        dedup_token=key,
+                    )
+                )
+        if word == "cancelled":
+            events.append(base.StatusEvent(kind=src_enums.OrderEventKind.CANCELLED, dedup_token="cancelled"))
+        else:
+            events.append(base.StatusEvent(kind=src_enums.OrderEventKind.CONFIRMED, dedup_token="confirmed"))
+        method = str(order.get("ShippingMethod") or "").strip() or None
+        packages = []
+        for number in tracking:
+            packages.append(
+                base.PackageInfo(
+                    tracking_number=number,
+                    carrier_raw=method,
+                    ship_date=ship_day,
+                    items=[
+                        {"part_number": ln.part_key, "quantity": ln.quantity_shipped}
+                        for ln in lines
+                        if len(tracking) == 1
+                    ],
+                    delivery_status="in_transit",
+                )
+            )
+            events.append(
+                base.StatusEvent(
+                    kind=src_enums.OrderEventKind.PACKAGE_SHIPPED,
+                    occurred_at=datetime.datetime.combine(ship_day, datetime.time(0, 0)) if ship_day else None,
+                    time_basis="date",
+                    detail="Tracking {}".format(number),
+                    dedup_token=number,
+                    tracking_number=number,
+                )
+            )
+        return base.DistributorOrderStatus(
+            distributor_order_number=str(order.get("OrderNumber") or ""),
+            status_code=str(order.get("StatusDescription") or order.get("StatusCode") or "").strip(),
+            tracking_numbers=tracking,
+            carrier=method,
+            raw_response=order,
+            ship_date=ship_day,
+            delivery_status="cancelled" if word == "cancelled" else ("in_transit" if tracking else None),
+            lines=lines,
+            packages=packages,
+            events=events,
+        )
+
+    def get_status_and_invoices(
+        self,
+        purchase_order: src_models.PurchaseOrder,
+        before_call: typing.Optional[typing.Callable[[], None]] = None,
+        invoices_due: typing.Optional[typing.Callable[[typing.List[base.DistributorOrderStatus]], bool]] = None,
+    ) -> base.StatusAndInvoices:
+        """Order tracking: ONE Order lookup by our PO number (it returns every order of the PO), and the statuses AND
+        the synthesised invoices built from that same payload (get_order_status and get_invoices each fetch it)."""
+        if before_call is not None:
+            before_call()
+        orders = self._orders_for(purchase_order)
+        statuses = []
+        invoices = []
+        for order in orders:
+            status = self._tracked_status(order)
+            invoice = self._invoice_from_order(order)
+            if invoice is not None:
+                invoices.append(invoice)
+                status.events.extend(base.invoice_events([invoice]))
+            statuses.append(status)
+        return base.StatusAndInvoices(statuses=statuses, invoices=invoices, calls=1)
 
     # -- cancel --------------------------------------------------------------
 
@@ -488,6 +599,39 @@ class MotorStateOrderAdapter(base.DistributorOrderAdapter):
     def supports_invoices(self) -> bool:
         return True
 
+    @staticmethod
+    def _invoice_from_order(order: typing.Dict) -> typing.Optional[base.DistributorInvoice]:
+        """The synthesised invoice of ONE order payload, or None while Motor State has not invoiced it."""
+        invoice_date = _date(order.get("InvoiceDate"))
+        amount = _decimal(order.get("InvoiceAmount"))
+        if invoice_date is None and amount is None:
+            return None
+        order_number = str(order.get("OrderNumber") or "")
+        line_items = [
+            base.InvoiceLineItem(
+                part_number=str(line.get("PartNumber") or ""),
+                quantity=_int(line.get("QuantityShip")),
+                unit_price=_decimal(line.get("Price")),
+                total_price=_decimal(line.get("LineTotal")),
+            )
+            for line in order.get("Lines") or []
+        ]
+        return base.DistributorInvoice(
+            invoice_number=order_number,
+            invoice_date=invoice_date,
+            distributor_order_number=order_number,
+            website_order_number=str(order.get("PurchaseOrderNumber") or "") or None,
+            total_price=amount,
+            freight=_decimal(order.get("ShippingRate")),
+            line_items=line_items,
+            comments=(
+                "Synthesised from Motor State's order detail -- they expose no invoice "
+                "document or invoice endpoint, so the order number stands in as the "
+                "invoice number."
+            ),
+            raw_response=order,
+        )
+
     def get_invoices(self, purchase_order: src_models.PurchaseOrder) -> typing.List[base.DistributorInvoice]:
         """
         Synthesised from the order itself -- Motor State exposes no invoice document or invoice
@@ -496,33 +640,7 @@ class MotorStateOrderAdapter(base.DistributorOrderAdapter):
         """
         invoices = []
         for order in self._orders_for(purchase_order):
-            invoice_date = _date(order.get("InvoiceDate"))
-            amount = _decimal(order.get("InvoiceAmount"))
-            if invoice_date is None and amount is None:
-                continue
-            order_number = str(order.get("OrderNumber") or "")
-            line_items = [
-                base.InvoiceLineItem(
-                    part_number=str(line.get("PartNumber") or ""),
-                    quantity=_int(line.get("QuantityShip")),
-                    unit_price=_decimal(line.get("Price")),
-                    total_price=_decimal(line.get("LineTotal")),
-                )
-                for line in order.get("Lines") or []
-            ]
-            invoices.append(base.DistributorInvoice(
-                invoice_number=order_number,
-                invoice_date=invoice_date,
-                distributor_order_number=order_number,
-                website_order_number=str(order.get("PurchaseOrderNumber") or "") or None,
-                total_price=amount,
-                freight=_decimal(order.get("ShippingRate")),
-                line_items=line_items,
-                comments=(
-                    "Synthesised from Motor State's order detail -- they expose no invoice "
-                    "document or invoice endpoint, so the order number stands in as the "
-                    "invoice number."
-                ),
-                raw_response=order,
-            ))
+            invoice = self._invoice_from_order(order)
+            if invoice is not None:
+                invoices.append(invoice)
         return invoices

@@ -17,6 +17,7 @@ import logging
 import typing
 
 from django.conf import settings
+from django.core.cache import cache
 from django.db import IntegrityError, transaction
 from django.db.models import Count, F, Prefetch
 from django.utils import timezone as django_timezone
@@ -49,6 +50,8 @@ _REQUIRED_SHIP_TO_FIELDS = ("name", "address1", "city", "state", "postal_code", 
 # How long after submission get_confirmed_purchase_order_detail's "recent_order" flag stays
 # true -- see that function.
 _RECENT_ORDER_WINDOW = datetime.timedelta(minutes=20)
+_REFRESH_THROTTLE_KEY = "order_tracking:refresh:po:{}"
+_REFRESH_THROTTLE_SECONDS = 300
 
 
 class PurchaseOrderServiceError(Exception):
@@ -1588,7 +1591,9 @@ def list_purchase_order_tracking(
         qs = qs.filter(purchase_order__space_id__in=scope.list_space_ids)
     if company_provider_id is not None:
         qs = qs.filter(purchase_order__company_provider_id=company_provider_id)
-    if delivery_status:
+    tracked = _tracking_access(company_id)
+    if delivery_status and tracked:
+        # Untracked plans ignore the filter so it cannot reveal tracking state (AC-20).
         qs = qs.filter(delivery_status=delivery_status)
 
     rows: typing.List[typing.Dict] = []
@@ -1605,11 +1610,11 @@ def list_purchase_order_tracking(
             "distributor_order_number": pdo.distributor_order_number,
             "warehouse_code": pdo.warehouse_code,
             "carrier": pdo.carrier,
-            "ship_date": pdo.ship_date.isoformat() if pdo.ship_date else None,
+            "ship_date": pdo.ship_date.isoformat() if tracked and pdo.ship_date else None,
             "estimated_delivery_date": (
-                pdo.estimated_delivery_date.isoformat() if pdo.estimated_delivery_date else None
+                pdo.estimated_delivery_date.isoformat() if tracked and pdo.estimated_delivery_date else None
             ),
-            "delivery_status": pdo.delivery_status,
+            "delivery_status": pdo.delivery_status if tracked else None,
             "status": pdo.status,
             "status_name": pdo.status_name,
             "updated_at": pdo.updated_at.isoformat(),
@@ -1983,8 +1988,42 @@ def refresh_purchase_order_status(
     if not po:
         raise PurchaseOrderServiceError("Purchase order not found.")
     spaces_services.ensure_visible(scope, po.space_id)
-    confirmed_purchase_order_sync.refresh_purchase_order_now(po)
-    return get_confirmed_purchase_order_detail(company_id=company_id, scope=scope, purchase_order_id=purchase_order_id)
+    if not _tracking_access(company_id):
+        # Scout, Tracker: today's path and today's body, no new key.
+        confirmed_purchase_order_sync.refresh_purchase_order_now(po)
+        return get_confirmed_purchase_order_detail(
+            company_id=company_id, scope=scope, purchase_order_id=purchase_order_id
+        )
+    if _claim_refresh_slot(po.id):
+        refresh_result = confirmed_purchase_order_sync.refresh_tracked_purchase_order_now(po)
+    else:
+        refresh_result = "throttled"
+    detail = get_confirmed_purchase_order_detail(
+        company_id=company_id, scope=scope, purchase_order_id=purchase_order_id
+    )
+    detail["refresh_result"] = refresh_result
+    return detail
+
+
+def _tracking_access(company_id: int) -> bool:
+    """Whether the company's plan includes order tracking. Called once per request; gates every tracked-only key."""
+    return billing_services.has_order_tracking(company_id)
+
+
+def _claim_refresh_slot(purchase_order_id: int) -> bool:
+    """At most one distributor refresh per PO per 5 minutes (``order_tracking:refresh:po:<id>``, value = attempt time,
+    set on every attempt, success or failure). A cache error lets the refresh run (the budgets still apply)."""
+    try:
+        return bool(
+            cache.add(
+                _REFRESH_THROTTLE_KEY.format(purchase_order_id),
+                django_timezone.now().isoformat(),
+                _REFRESH_THROTTLE_SECONDS,
+            )
+        )
+    except Exception:
+        logger.warning("Refresh throttle unavailable for purchase_order_id={}; refreshing.".format(purchase_order_id))
+        return True
 
 
 # -- Capabilities ---------------------------------------------------------------------------

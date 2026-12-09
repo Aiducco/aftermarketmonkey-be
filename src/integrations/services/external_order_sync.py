@@ -15,16 +15,20 @@ Safe to run repeatedly: ``ExternalPurchaseOrder``'s
 2nd/3rd run -- see ``_apply_results``.
 """
 import datetime
+import decimal
+import json
 import logging
 import typing
 
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 
 from src import enums as src_enums
 from src import models as src_models
 from src.api.services import spaces as spaces_services
 from src.integrations.orders import history, history_registry
+from src.integrations.orders import turn_14 as turn_14_orders
+from src.integrations.services import order_tracking
 
 logger = logging.getLogger(__name__)
 _LOG_PREFIX = "[EXTERNAL-ORDER-SYNC]"
@@ -372,8 +376,190 @@ def _result_to_defaults(
         "ship_method": _clip(result.ship_method, 64),
         "status_history": result.status_history or [],
         "estimated_delivery_date": result.estimated_delivery_date,
+        "order_date_source": result.order_date_source,
         "raw_response": result.raw_response,
     }
+
+
+# Fields where a later result that has nothing for them (a plain listing of an already enriched order) keeps the stored
+# value; a non-null new value wins.
+_KEEP_WHEN_MISSING = (
+    "customer_po_number",
+    "order_date",
+    "ship_to_name",
+    "ship_to_address1",
+    "ship_to_address2",
+    "ship_to_city",
+    "ship_to_state",
+    "ship_to_postal_code",
+    "ship_to_country",
+    "ship_to_phone",
+    "ship_method_code",
+    "ship_method",
+    "estimated_delivery_date",
+)
+_MONEY_FIELDS = ("subtotal", "freight", "total")
+# The distributor's own status words ranked so a later, plainer listing cannot downgrade them (Delivered stays).
+# A status outside this table is taken as reported.
+_STATUS_RANK = {"open": 1, "invoiced": 2, "closed": 2, "delivered": 3, "cancelled": 4, "canceled": 4}
+
+
+def _merge_invoices(
+    stored: typing.Optional[typing.List[typing.Dict]], incoming: typing.List[typing.Dict]
+) -> typing.List[typing.Dict]:
+    """Union by invoice number, stored order first; a re-fetched invoice replaces its entry field by field, keeping a
+    stored value where the new one has none."""
+    merged: typing.Dict[str, typing.Dict] = {}
+    for entry in list(stored or []) + list(incoming or []):
+        number = str(entry.get("invoice_number") or "").strip()
+        if not number:
+            continue
+        previous = merged.get(number, {})
+        merged[number] = {**previous, **{k: v for k, v in entry.items() if v not in (None, [])}}
+    return list(merged.values())
+
+
+def _union_by(
+    stored: typing.Optional[typing.List[typing.Any]], incoming: typing.List[typing.Any], key: typing.Callable
+) -> typing.List[typing.Any]:
+    seen = set()
+    merged = []
+    for item in list(stored or []) + list(incoming or []):
+        k = key(item)
+        if k in seen:
+            continue
+        seen.add(k)
+        merged.append(item)
+    return merged
+
+
+def _union_raw_invoices(stored: typing.List[typing.Any], incoming: typing.List[typing.Any]) -> typing.List[typing.Any]:
+    """Raw invoice entries of both polls. Turn 14 entries are one per invoice number (the latest copy wins, so a
+    re-listed invoice with a changed amount_due is not counted twice); other entries are unioned as whole documents."""
+    entries = [e for e in list(stored) + list(incoming) if isinstance(e, dict)]
+    if any(isinstance(e.get("attributes"), dict) and e["attributes"].get("invoice_number") for e in entries):
+        return turn_14_orders.dedupe_invoice_entries(entries)
+    return _union_by(stored, incoming, lambda i: json.dumps(i, sort_keys=True))
+
+
+def _number(value: typing.Any) -> float:
+    """A stored invoice amount as a number: invoices stored before the Turn 14 reader converted prices hold strings."""
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _lines_from_invoices(
+    invoices: typing.List[typing.Dict], warehouse_names: typing.Dict[typing.Any, typing.Any]
+) -> typing.List[typing.Dict]:
+    """One line per (part, warehouse), quantities and amounts summed across every invoice."""
+    lines: typing.Dict[typing.Tuple, typing.Dict] = {}
+    for invoice in invoices:
+        for line in invoice.get("line_items") or []:
+            key = (line.get("part_number"), line.get("warehouse_code"))
+            row = lines.get(key)
+            if row is None:
+                row = lines[key] = {
+                    "part_number": line.get("part_number"),
+                    "description": line.get("description"),
+                    "quantity": 0,
+                    "unit_price": None if line.get("unit_price") is None else _number(line.get("unit_price")),
+                    "line_total": 0,
+                    "warehouse_code": line.get("warehouse_code"),
+                    "warehouse_name": warehouse_names.get(line.get("warehouse_code")),
+                }
+            row["quantity"] += line.get("quantity") or 0
+            row["line_total"] = round(row["line_total"] + _number(line.get("total_price")), 2)
+            row["description"] = row["description"] or line.get("description")
+    return list(lines.values())
+
+
+def _merge_with_existing(
+    existing: src_models.ExternalPurchaseOrder,
+    defaults: typing.Dict,
+    result: history.ExternalOrderResult,
+    is_meyer: bool,
+) -> typing.Dict:
+    """What an update of an already stored order writes (AC-5). The plain listing of an order never carries what the
+    one-time enrichment, an earlier window or an earlier result added, so nothing here is replaced by a missing value:
+
+    - scalars keep the stored value when the new one is null; the status never goes down (``_STATUS_RANK``);
+    - tracking, status history, invoice numbers and ``invoices`` are unions (invoices by invoice number);
+    - lines and money of an order built from invoices are rebuilt from every merged invoice when the stored ones hold
+      an invoice the current window lacks; other lines are kept when the new set is empty or has no prices;
+    - Meyer keeps its enriched money (its listing total is only the sum of its lines);
+    - ``raw_response`` keeps the stored keys the new one lacks (``sales_order_detail``, ``order``).
+    """
+    merged = dict(defaults)
+    for name in _KEEP_WHEN_MISSING:
+        if merged.get(name) is None:
+            merged[name] = getattr(existing, name)
+
+    stored_rank = _STATUS_RANK.get((existing.distributor_status or "").strip().lower())
+    new_rank = _STATUS_RANK.get((merged.get("distributor_status") or "").strip().lower())
+    if merged.get("distributor_status") is None or (stored_rank and new_rank and new_rank < stored_rank):
+        merged["distributor_status"] = existing.distributor_status
+
+    keep_money = is_meyer and bool(existing.distributor_invoice_numbers) and not result.distributor_invoice_numbers
+    for name in _MONEY_FIELDS:
+        if merged.get(name) is None or keep_money:
+            stored_value = getattr(existing, name)
+            if stored_value is not None:
+                merged[name] = stored_value
+
+    # The placed date, once known, is never replaced by an invoice date (a Turn 14 row first seen through an invoice).
+    placed_known = existing.order_date_source == "order" or (
+        existing.order_date_source is None
+        and result.order_date_source is not None
+        and existing.order_date is not None
+        and isinstance(existing.raw_response, dict)
+        and "attributes" in existing.raw_response
+    )
+    if placed_known:
+        merged["order_date"], merged["order_date_source"] = existing.order_date, "order"
+    else:
+        merged["order_date_source"] = result.order_date_source or existing.order_date_source
+
+    merged_invoices = _merge_invoices(existing.invoices, result.invoices)
+    result_numbers = {e["invoice_number"] for e in result.invoices}
+    stored_only = [e for e in merged_invoices if e["invoice_number"] not in result_numbers]
+    if stored_only and result.order_date_source != "order" and any(e.get("line_items") for e in result.invoices):
+        names = {li.get("warehouse_code"): li.get("warehouse_name") for li in (existing.line_items or [])}
+        names.update({li.get("warehouse_code"): li.get("warehouse_name") for li in (result.line_items or [])})
+        merged["line_items"] = _lines_from_invoices(merged_invoices, names)
+        line_totals = [li["line_total"] for li in merged["line_items"]]
+        merged["subtotal"] = decimal.Decimal(str(round(sum(line_totals), 2))) if line_totals else None
+        merged["freight"] = decimal.Decimal(str(round(sum(e.get("freight") or 0 for e in merged_invoices), 2))) or None
+        merged["total"] = decimal.Decimal(str(round(sum(e.get("total_price") or 0 for e in merged_invoices), 2)))
+    else:
+        new_lines = merged.get("line_items") or []
+        stored_lines = existing.line_items or []
+        no_prices = not any(li.get("unit_price") is not None for li in new_lines)
+        if not new_lines or (no_prices and any(li.get("unit_price") is not None for li in stored_lines)):
+            merged["line_items"] = stored_lines
+    merged["invoices"] = merged_invoices or existing.invoices
+
+    merged["tracking"] = _union_by(existing.tracking, merged.get("tracking") or [], lambda t: t.get("tracking_number"))
+    merged["status_history"] = sorted(
+        _union_by(
+            existing.status_history,
+            merged.get("status_history") or [],
+            lambda h: (h.get("status"), h.get("occurred_at")),
+        ),
+        key=lambda h: str(h.get("occurred_at") or ""),
+    )
+    numbers = list(existing.distributor_invoice_numbers or []) + list(merged.get("distributor_invoice_numbers") or [])
+    numbers += [e["invoice_number"] for e in merged_invoices]
+    merged["distributor_invoice_numbers"] = _union_by(None, numbers, lambda n: n)
+
+    old_raw, new_raw = existing.raw_response, merged.get("raw_response")
+    if isinstance(old_raw, dict) and isinstance(new_raw, dict):
+        raw = {**old_raw, **new_raw}
+        if isinstance(old_raw.get("invoices"), list) and isinstance(new_raw.get("invoices"), list):
+            raw["invoices"] = _union_raw_invoices(old_raw["invoices"], new_raw["invoices"])
+        merged["raw_response"] = raw
+    return merged
 
 
 def _apply_results(
@@ -384,6 +570,11 @@ def _apply_results(
     dry_run: bool,
 ) -> typing.Tuple[int, int, int]:
     discovered = updated = healed = 0
+    now = timezone.now()
+    kind = company_provider.provider.kind
+    evidence_kind = (
+        kind if not dry_run and kind in order_tracking.EXTERNAL_TRACKED_KINDS and _tracked(company_provider) else None
+    )
     is_meyer = company_provider.provider.kind == src_enums.BrandProviderKind.MEYER.value
 
     # Collapse to one result per distinct (normalized) order before anything else -- Premier's
@@ -475,11 +666,16 @@ def _apply_results(
         # the same order history, so keying on the account stored every one of its orders twice.
         # The account that found it is still recorded, as a plain attribute.
         defaults["order_account"] = account
+        defaults["invoices"] = result.invoices or None
+        if existing is not None:
+            defaults = _merge_with_existing(existing, defaults, result, is_meyer)
         row, created = src_models.ExternalPurchaseOrder.objects.update_or_create(
             company_provider=company_provider,
             distributor_order_number=normalized_number,
             defaults=defaults,
         )
+        if evidence_kind is not None:
+            _apply_evidence(row, evidence_kind, now)
         if created and sorter is not None:
             # Set after the upsert, and only while still unset, so a hand Move between two polls is never
             # overwritten. A later poll (an update) never touches the space.
@@ -496,6 +692,149 @@ def _apply_results(
             updated += 1
 
     return discovered, updated, healed
+
+
+# Re-checks of stored, non-terminal Keystone/Meyer/Premier orders younger than this, at most this many per account per
+# run (Keystone 1 call each, Meyer 2, Premier 1), charged to the connection's hour cap.
+EXTERNAL_RECHECKS_PER_RUN = 20
+EXTERNAL_RECHECK_MAX_AGE_DAYS = 30
+_RECHECK_KINDS = (
+    src_enums.BrandProviderKind.KEYSTONE.value,
+    src_enums.BrandProviderKind.MEYER.value,
+    src_enums.BrandProviderKind.PREMIER_PERFORMANCE.value,
+)
+
+
+def _tracked(company_provider: src_models.CompanyProviders) -> bool:
+    from src.api.services import billing
+
+    return billing.has_order_tracking(company_provider.company.customer_company.id)
+
+
+def _apply_evidence(row: src_models.ExternalPurchaseOrder, kind: int, now: datetime.datetime) -> None:
+    """Fulfilment, packages, events and rollup of a tracked company's external order. A failure is logged and never
+    stops the sync (the row keeps what the listing wrote)."""
+    try:
+        order_tracking.apply_external_evidence(row, kind, now)
+    except Exception:
+        logger.exception("{} Order tracking evidence failed for external order id={}.".format(_LOG_PREFIX, row.id))
+
+
+def _recheck_external_orders(
+    company_provider: src_models.CompanyProviders,
+    account: src_models.CompanyProviderOrderAccount,
+    reader: typing.Any,
+    now: datetime.datetime,
+    skip_numbers: typing.Set[str],
+) -> int:
+    """Asks the distributor again about stored orders the listing did not just refresh (tracked plans; Keystone, Meyer
+    and Premier; not resolved; younger than 30 days). Least recently re-checked first, at most
+    EXTERNAL_RECHECKS_PER_RUN per account. Returns the distributor calls made."""
+    from src.integrations import rate_limit
+    from src.integrations.services import confirmed_purchase_order_sync
+
+    kind = company_provider.provider.kind
+    if kind not in _RECHECK_KINDS or not _tracked(company_provider):
+        return 0
+    cutoff = now - datetime.timedelta(days=EXTERNAL_RECHECK_MAX_AGE_DAYS)
+    rows = (
+        src_models.ExternalPurchaseOrder.objects.filter(
+            company_provider=company_provider, order_account=account, tracking_resolved_at__isnull=True
+        )
+        .filter(Q(order_date__gte=cutoff.date()) | Q(order_date__isnull=True, discovered_at__gte=cutoff))
+        .exclude(distributor_order_number__in=skip_numbers)
+        .order_by(F("distributor_rechecked_at").asc(nulls_first=True), "id")[:EXTERNAL_RECHECKS_PER_RUN]
+    )
+    calls = 0
+    for row in rows:
+        try:
+            confirmed_purchase_order_sync._charge_connection(company_provider, reader.RECHECK_CALLS)
+        except rate_limit.RateBudgetExhausted:
+            logger.warning(
+                "{} Connection cap spent for company_provider_id={}.".format(_LOG_PREFIX, company_provider.id)
+            )
+            break
+        calls += reader.RECHECK_CALLS
+        try:
+            rechecked = reader.recheck_order(row)
+        except Exception:
+            logger.exception("{} Re-check failed for external order id={}.".format(_LOG_PREFIX, row.id))
+            rechecked = None
+        if rechecked is not None:
+            defaults = _result_to_defaults(
+                rechecked, company_provider, src_enums.ExternalOrderOriginSignal(row.origin_signal)
+            )
+            defaults["invoices"] = rechecked.invoices or None
+            merged = _merge_with_existing(row, defaults, rechecked, kind == src_enums.BrandProviderKind.MEYER.value)
+            for name, value in merged.items():
+                setattr(row, name, value)
+        # Stamped on every attempt so one failing order cannot take the same slot every run.
+        row.distributor_rechecked_at = now
+        row.save()
+        _apply_evidence(row, kind, now)
+    return calls
+
+
+# One-time GET /v1/orders/{id} per Turn 14 row known only from an invoice (tracked plans), newest first, per account per run.
+TURN14_LOOKUPS_PER_RUN = 10
+
+
+def _lookup_turn14_orders(
+    company_provider: src_models.CompanyProviders,
+    account: src_models.CompanyProviderOrderAccount,
+    reader: typing.Any,
+    now: datetime.datetime,
+) -> int:
+    """Looks up the placed order of rows whose date is still the invoice date and merges it in (placed date,
+    ``order_date_source="order"``, lines and open quantities from the entry). A row is looked up once: it is marked
+    after a call that completed, even with no order in the answer; a failed call is retried next run, at most 3
+    times in all (once when Turn 14 refuses it), and only for invoices of the last 60 days. Returns the number of
+    calls made."""
+    from src.api.services import billing
+    from src.integrations import rate_limit
+    from src.integrations.orders.history_readers import turn_14 as turn_14_reader
+
+    if not billing.has_order_tracking(company_provider.company.customer_company.id):
+        return 0
+    rows = src_models.ExternalPurchaseOrder.objects.filter(
+        company_provider=company_provider,
+        order_account=account,
+        order_date_source="invoice",
+        distributor_detail_fetched_at__isnull=True,
+        order_date__gte=now.date() - datetime.timedelta(days=order_tracking.TRACKING_MAX_AGE_DAYS),
+    ).order_by("-order_date", "-id")[:TURN14_LOOKUPS_PER_RUN]
+    calls = 0
+    for row in rows:
+        raw = row.raw_response if isinstance(row.raw_response, dict) else {}
+        order_id = turn_14_reader.order_id_from_invoices(raw.get("invoices"))
+        if not order_id:
+            continue
+        calls += 1
+        try:
+            looked_up = reader.lookup_order(order_id)
+        except rate_limit.RateBudgetExhausted:
+            logger.warning(
+                "{} Turn14 lookup budget spent for company_provider_id={}.".format(_LOG_PREFIX, company_provider.id)
+            )
+            break
+        except Exception as error:
+            logger.exception("{} Order lookup failed for order id {} (row {}).".format(_LOG_PREFIX, order_id, row.id))
+            row.raw_response, final = order_tracking.record_lookup_failure(row.raw_response, error)
+            if final:
+                row.distributor_detail_fetched_at = now  # no more attempts: it stops taking lookup slots
+            row.save(update_fields=["raw_response", "distributor_detail_fetched_at"])
+            continue
+        if looked_up is not None:
+            looked_up.distributor_order_number = row.distributor_order_number
+            defaults = _result_to_defaults(
+                looked_up, company_provider, src_enums.ExternalOrderOriginSignal(row.origin_signal)
+            )
+            for name, value in _merge_with_existing(row, defaults, looked_up, False).items():
+                setattr(row, name, value)
+        row.distributor_detail_fetched_at = now
+        row.save()
+        _apply_evidence(row, src_enums.BrandProviderKind.TURN_14.value, now)
+    return calls
 
 
 def _record_watermark_success(
@@ -579,6 +918,8 @@ def sync_external_orders(
         "orders_discovered": 0,
         "orders_updated": 0,
         "orders_healed": 0,
+        "order_lookups": 0,
+        "order_rechecks": 0,
     }
 
     for account in accounts:
@@ -629,6 +970,23 @@ def sync_external_orders(
             if not dry_run:
                 _record_watermark_failure(account, now, str(e))
             continue
+        if not dry_run and company_provider.provider.kind in _RECHECK_KINDS:
+            try:
+                # Keystone's listing is the same read as its re-check, so orders it just returned are fresh already.
+                # Meyer's listing (SalesCurrent) and Premier's (built from invoices) are not: those are re-checked.
+                skip = set()
+                if company_provider.provider.kind == src_enums.BrandProviderKind.KEYSTONE.value:
+                    skip = {_normalize_order_number(r.distributor_order_number) for r in results}
+                stats["order_rechecks"] += _recheck_external_orders(company_provider, account, reader, now, skip)
+            except Exception:
+                logger.exception("{} Re-checks failed for order_account_id={}.".format(_LOG_PREFIX, account.id))
+        if not dry_run and company_provider.provider.kind == src_enums.BrandProviderKind.TURN_14.value:
+            try:
+                stats["order_lookups"] += _lookup_turn14_orders(company_provider, account, reader, now)
+            except Exception:
+                logger.exception(
+                    "{} Turn14 order lookups failed for order_account_id={}.".format(_LOG_PREFIX, account.id)
+                )
         stats["orders_discovered"] += discovered
         stats["orders_updated"] += updated
         stats["orders_healed"] += healed

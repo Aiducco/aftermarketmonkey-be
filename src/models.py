@@ -5504,6 +5504,25 @@ class PurchaseOrder(django_db_models.Model):
     # its own module docstring for the exact policy.
     distributor_status_checked_at = django_db_models.DateTimeField(null=True, blank=True)
 
+    # Order tracking (see src.domain.tracking_state). Every column is nullable with no default so code from before
+    # the feature can still insert rows. Rollup of the order's delivery state, recomputed on every tracking write;
+    # null = unknown (never processed). has_backorder null reads as False, tracking_summary null as empty.
+    tracking_state = django_db_models.CharField(max_length=24, null=True, blank=True)
+    has_backorder = django_db_models.BooleanField(null=True, blank=True)
+    tracking_eta = django_db_models.DateField(null=True, blank=True)
+    tracking_delivered_at = django_db_models.DateTimeField(null=True, blank=True)
+    tracking_summary = django_db_models.JSONField(null=True, blank=True, encoder=DjangoJSONEncoder)
+    tracking_updated_at = django_db_models.DateTimeField(null=True, blank=True)
+    # Polling control for refresh_confirmed_purchase_orders: resolved = stop asking the distributor; next_check/
+    # failure_count implement the failure backoff.
+    tracking_resolved_at = django_db_models.DateTimeField(null=True, blank=True)
+    tracking_next_check_at = django_db_models.DateTimeField(null=True, blank=True)
+    tracking_failure_count = django_db_models.PositiveSmallIntegerField(null=True, blank=True)
+    # Set by correct_purchase_order_status: the sync stops moving this PO's status (it still records events,
+    # packages and lines). fulfilled_at is set by the update that reaches FULFILLED (14-day delivered-signal rule).
+    status_corrected_at = django_db_models.DateTimeField(null=True, blank=True)
+    fulfilled_at = django_db_models.DateTimeField(null=True, blank=True)
+
     def save(self, *args, **kwargs):
         if self.space_id is None:
             self.space = Space.objects.main_for(self.company_id)
@@ -5513,6 +5532,7 @@ class PurchaseOrder(django_db_models.Model):
         db_table = "purchase_orders"
         indexes = [
             django_db_models.Index(fields=["company", "status"], name="po_company_status_idx"),
+            django_db_models.Index(fields=["company", "tracking_state"], name="po_company_tracking_state_idx"),
             django_db_models.Index(fields=["company_provider", "status"], name="po_company_provider_status_idx"),
         ]
         constraints = [
@@ -5711,6 +5731,16 @@ class PurchaseOrderDistributorOrder(django_db_models.Model):
     # currently only Keystone is decoded this way.
     processed_order = django_db_models.JSONField(null=True, blank=True, encoder=DjangoJSONEncoder)
 
+    # Order tracking (nullable, no default). The latest full set of fulfilment lines the distributor reported
+    # ([{part_key, part_number, quantity, quantity_shipped, quantity_backordered, quantity_cancelled,
+    # estimated_ship_date, status, matched}]); a fetch with no lines never replaces it.
+    fulfillment_lines = django_db_models.JSONField(null=True, blank=True, encoder=DjangoJSONEncoder)
+    estimated_ship_date = django_db_models.DateField(null=True, blank=True)
+    delivered_at = django_db_models.DateTimeField(null=True, blank=True)
+    # Turn 14: when the one-time GET /v1/orders/{id} lookup of an invoice-only order ran.
+    detail_fetched_at = django_db_models.DateTimeField(null=True, blank=True)
+    invoiced_at = django_db_models.DateTimeField(null=True, blank=True)
+
     created_at = django_db_models.DateTimeField(auto_now_add=True)
     updated_at = django_db_models.DateTimeField(auto_now=True)
 
@@ -5765,6 +5795,168 @@ class PurchaseOrderInvoice(django_db_models.Model):
     class Meta:
         db_table = "purchase_order_invoices"
         unique_together = [["purchase_order", "invoice_number"]]
+
+
+class OrderPackage(django_db_models.Model):
+    """
+    One box of an order (app-placed PurchaseOrder or ExternalPurchaseOrder), keyed by tracking number, or
+    `truck:<distributor order number>` for a distributor truck delivery that has none. Carrier is normalized by
+    src.domain.carriers; carrier_raw keeps the distributor's own spelling. Exactly one of purchase_order /
+    external_purchase_order is set. See docs/plans/order-tracking.md (Data model).
+    """
+
+    company = django_db_models.ForeignKey(Company, on_delete=django_db_models.CASCADE, related_name="order_packages")
+    purchase_order = django_db_models.ForeignKey(
+        PurchaseOrder, on_delete=django_db_models.CASCADE, null=True, blank=True, related_name="packages"
+    )
+    external_purchase_order = django_db_models.ForeignKey(
+        "ExternalPurchaseOrder", on_delete=django_db_models.CASCADE, null=True, blank=True, related_name="packages"
+    )
+    distributor_order = django_db_models.ForeignKey(
+        PurchaseOrderDistributorOrder,
+        on_delete=django_db_models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="packages",
+    )
+
+    package_key = django_db_models.CharField(max_length=128)
+    tracking_number = django_db_models.CharField(max_length=64, null=True, blank=True)
+    carrier_code = django_db_models.CharField(max_length=24)
+    carrier_raw = django_db_models.CharField(max_length=128, null=True, blank=True)
+    service = django_db_models.CharField(max_length=64, null=True, blank=True)
+    ship_date = django_db_models.DateField(null=True, blank=True)
+    # [{part_number, quantity}] where the distributor says what is in the box.
+    items = django_db_models.JSONField(default=list, blank=True, encoder=DjangoJSONEncoder)
+    # The distributor's own word for this box (internal; never shown) and when it said delivered.
+    distributor_status = django_db_models.CharField(max_length=64, null=True, blank=True)
+    distributor_delivered_at = django_db_models.DateTimeField(null=True, blank=True)
+
+    # Live carrier tracking (UPS / FedEx; src.integrations.services.carrier_tracking). All nullable. carrier_status is
+    # label_created | in_transit | out_for_delivery | delivered | exception | not_found. carrier_tracking_raw keeps the
+    # latest trimmed response only (no secrets, no addresses); carrier_raw above is the distributor's own spelling.
+    # carrier_stopped_reason is delivered | expired | not_found | invalid | not_in_plan.
+    carrier_tracking_provider = django_db_models.CharField(max_length=24, null=True, blank=True)
+    carrier_status = django_db_models.CharField(max_length=24, null=True, blank=True)
+    carrier_status_detail = django_db_models.CharField(max_length=255, null=True, blank=True)
+    carrier_eta = django_db_models.DateField(null=True, blank=True)
+    carrier_delivered_at = django_db_models.DateTimeField(null=True, blank=True)
+    carrier_last_event = django_db_models.JSONField(null=True, blank=True, encoder=DjangoJSONEncoder)
+    carrier_checked_at = django_db_models.DateTimeField(null=True, blank=True)
+    # Set when a carrier answer changed the box and cleared once the order's rollup was recomputed; a value left over
+    # means the recompute did not complete and the next poller run retries it.
+    carrier_changed_at = django_db_models.DateTimeField(null=True, blank=True)
+    carrier_next_check_at = django_db_models.DateTimeField(null=True, blank=True)
+    carrier_not_found_count = django_db_models.SmallIntegerField(null=True, blank=True)
+    carrier_stopped_at = django_db_models.DateTimeField(null=True, blank=True)
+    carrier_stopped_reason = django_db_models.CharField(max_length=32, null=True, blank=True)
+    carrier_tracking_raw = django_db_models.JSONField(null=True, blank=True, encoder=DjangoJSONEncoder)
+
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    updated_at = django_db_models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "order_packages"
+        indexes = [
+            django_db_models.Index(fields=["carrier_code", "tracking_number"], name="order_pkg_carrier_number_idx"),
+            django_db_models.Index(
+                fields=["carrier_next_check_at"],
+                condition=django_db_models.Q(carrier_stopped_at__isnull=True),
+                name="order_pkg_carrier_due_idx",
+            ),
+        ]
+        constraints = [
+            django_db_models.CheckConstraint(
+                check=(
+                    django_db_models.Q(purchase_order__isnull=False, external_purchase_order__isnull=True)
+                    | django_db_models.Q(purchase_order__isnull=True, external_purchase_order__isnull=False)
+                ),
+                name="order_pkg_exactly_one_order",
+            ),
+            django_db_models.UniqueConstraint(
+                fields=["purchase_order", "package_key"],
+                condition=django_db_models.Q(purchase_order__isnull=False),
+                name="order_pkg_po_key_uniq",
+            ),
+            django_db_models.UniqueConstraint(
+                fields=["external_purchase_order", "package_key"],
+                condition=django_db_models.Q(external_purchase_order__isnull=False),
+                name="order_pkg_ext_po_key_uniq",
+            ),
+        ]
+
+
+class OrderEvent(django_db_models.Model):
+    """
+    One thing that happened on an order, for the timeline (src.enums.OrderEventKind). occurred_at is the time the
+    distributor or carrier reported (time_basis utc | local | date) or, when none was reported, the first time we saw
+    the fact (seen=True, seen_at). sort_at (naive UTC) orders the timeline. dedup_key makes writes idempotent: it
+    leaves the time out for `seen` events so they never repeat. Exactly one of purchase_order /
+    external_purchase_order is set.
+    """
+
+    company = django_db_models.ForeignKey(Company, on_delete=django_db_models.CASCADE, related_name="order_events")
+    purchase_order = django_db_models.ForeignKey(
+        PurchaseOrder, on_delete=django_db_models.CASCADE, null=True, blank=True, related_name="events"
+    )
+    external_purchase_order = django_db_models.ForeignKey(
+        "ExternalPurchaseOrder", on_delete=django_db_models.CASCADE, null=True, blank=True, related_name="events"
+    )
+    distributor_order = django_db_models.ForeignKey(
+        PurchaseOrderDistributorOrder,
+        on_delete=django_db_models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="events",
+    )
+    package = django_db_models.ForeignKey(
+        OrderPackage, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="events"
+    )
+
+    kind = django_db_models.PositiveSmallIntegerField()
+    kind_name = django_db_models.CharField(max_length=32)
+    # src.enums.OrderEventSource; source_name is the distributor or carrier name shown next to the event.
+    source = django_db_models.PositiveSmallIntegerField()
+    source_name = django_db_models.CharField(max_length=128, null=True, blank=True)
+    label = django_db_models.CharField(max_length=64)
+    detail = django_db_models.TextField(null=True, blank=True)
+
+    occurred_at = django_db_models.DateTimeField()
+    time_basis = django_db_models.CharField(max_length=8)
+    sort_at = django_db_models.DateTimeField()
+    seen = django_db_models.BooleanField(default=False)
+    seen_at = django_db_models.DateTimeField(null=True, blank=True)
+
+    dedup_key = django_db_models.CharField(max_length=255)
+    data = django_db_models.JSONField(null=True, blank=True, encoder=DjangoJSONEncoder)
+
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "order_events"
+        indexes = [
+            django_db_models.Index(fields=["purchase_order", "sort_at"], name="order_event_po_sort_idx"),
+            django_db_models.Index(fields=["external_purchase_order", "sort_at"], name="order_event_ext_po_sort_idx"),
+        ]
+        constraints = [
+            django_db_models.CheckConstraint(
+                check=(
+                    django_db_models.Q(purchase_order__isnull=False, external_purchase_order__isnull=True)
+                    | django_db_models.Q(purchase_order__isnull=True, external_purchase_order__isnull=False)
+                ),
+                name="order_event_exactly_one_order",
+            ),
+            django_db_models.UniqueConstraint(
+                fields=["purchase_order", "dedup_key"],
+                condition=django_db_models.Q(purchase_order__isnull=False),
+                name="order_event_po_dedup_uniq",
+            ),
+            django_db_models.UniqueConstraint(
+                fields=["external_purchase_order", "dedup_key"],
+                condition=django_db_models.Q(external_purchase_order__isnull=False),
+                name="order_event_ext_po_dedup_uniq",
+            ),
+        ]
 
 
 class PurchaseOrderSubmissionAttempt(django_db_models.Model):
@@ -5960,6 +6152,24 @@ class ExternalPurchaseOrder(django_db_models.Model):
     )
     space_moved_at = django_db_models.DateTimeField(null=True, blank=True)
 
+    # Order tracking (nullable, no default; same meaning as on PurchaseOrder). fulfillment_state is the fulfilment
+    # label derived from the distributor's evidence (confirmed | partially_shipped | shipped | cancelled), null when
+    # the evidence is unknown. invoices is written for every plan by the external merge (storage only; null reads as
+    # empty). order_date_source is "order" | "invoice": a Turn 14 row found through an invoice carries the invoice
+    # date as order_date until the one-time lookup sets the placed date.
+    tracking_state = django_db_models.CharField(max_length=24, null=True, blank=True)
+    has_backorder = django_db_models.BooleanField(null=True, blank=True)
+    tracking_eta = django_db_models.DateField(null=True, blank=True)
+    tracking_delivered_at = django_db_models.DateTimeField(null=True, blank=True)
+    tracking_summary = django_db_models.JSONField(null=True, blank=True, encoder=DjangoJSONEncoder)
+    tracking_updated_at = django_db_models.DateTimeField(null=True, blank=True)
+    tracking_resolved_at = django_db_models.DateTimeField(null=True, blank=True)
+    fulfillment_state = django_db_models.CharField(max_length=24, null=True, blank=True)
+    invoices = django_db_models.JSONField(null=True, blank=True, encoder=DjangoJSONEncoder)
+    order_date_source = django_db_models.CharField(max_length=16, null=True, blank=True)
+    distributor_detail_fetched_at = django_db_models.DateTimeField(null=True, blank=True)
+    distributor_rechecked_at = django_db_models.DateTimeField(null=True, blank=True)
+
     discovered_at = django_db_models.DateTimeField(auto_now_add=True)
     last_synced_at = django_db_models.DateTimeField(auto_now=True)
 
@@ -5984,6 +6194,7 @@ class ExternalPurchaseOrder(django_db_models.Model):
         unique_together = [["company_provider", "distributor_order_number"]]
         indexes = [
             django_db_models.Index(fields=["company", "order_date"], name="ext_po_company_date_idx"),
+            django_db_models.Index(fields=["company", "tracking_state"], name="ext_po_company_tracking_idx"),
         ]
 
 
