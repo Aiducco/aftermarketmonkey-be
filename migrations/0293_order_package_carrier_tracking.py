@@ -14,7 +14,7 @@ from django.db import migrations, models
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("src", "0260_order_tracking_schema"),
+        ("src", "0292_order_tracking_schema"),
     ]
 
     operations = [

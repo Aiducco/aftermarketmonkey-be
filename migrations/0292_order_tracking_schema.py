@@ -15,7 +15,7 @@ from django.db import migrations, models
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("src", "0259_merge_realtruck_and_spaces"),
+        ("src", "0291_lanyard_level1_marks_and_state"),
     ]
 
     operations = [
