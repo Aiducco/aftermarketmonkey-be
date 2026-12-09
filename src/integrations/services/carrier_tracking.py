@@ -129,12 +129,23 @@ def _number(pkg: src_models.OrderPackage) -> str:
     return normalize_number(pkg.tracking_number)
 
 
+def _configured_carrier_codes() -> typing.List[str]:
+    """Carriers with keys. A carrier without them (UPS before its keys exist) is never selected: its boxes would be
+    skipped unchecked and, never-checked first, fill the per-company cap every run, starving the configured carrier."""
+    codes = []
+    for code in registry.tracked_carrier_codes():
+        provider = registry.provider_for(code)
+        if provider is not None and provider.is_configured():
+            codes.append(code)
+    return codes
+
+
 def _candidates(now: datetime.datetime) -> typing.List[src_models.OrderPackage]:
     """Due UPS/FedEx boxes of tracked companies inside the 30-day window, never-checked first (distributor-delivered
     boxes are stopped by ``stop_delivered_boxes``; boxes of other companies by ``stop_not_in_plan``)."""
     candidates = (
         src_models.OrderPackage.objects.filter(
-            carrier_code__in=registry.tracked_carrier_codes(),
+            carrier_code__in=_configured_carrier_codes(),
             carrier_stopped_at__isnull=True,
             tracking_number__isnull=False,
             distributor_delivered_at__isnull=True,
@@ -725,7 +736,7 @@ def catch_up_candidates(
     since = now - datetime.timedelta(days=days)
     boxes = src_models.OrderPackage.objects.filter(
         company_id=company_id,
-        carrier_code__in=registry.tracked_carrier_codes(),
+        carrier_code__in=_configured_carrier_codes(),
         carrier_stopped_reason__in=CATCH_UP_REASONS,
         carrier_checked_at__isnull=True,
         tracking_number__isnull=False,
