@@ -166,6 +166,14 @@ def _amount(value: typing.Optional[str]) -> typing.Optional[Decimal]:
     return amount.quantize(Decimal("0.01")) if Decimal("0") < amount < Decimal("10000000") else None
 
 
+def _line_price(value: typing.Any) -> typing.Optional[float]:
+    """A line's unit price as a number, like the distributors' lines (the read keeps the text as shown, e.g. "$650.00")."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    amount = _amount(value) if isinstance(value, str) else None
+    return float(amount) if amount is not None else None
+
+
 def _date(value: typing.Optional[str], sent_on: datetime.date) -> typing.Optional[datetime.date]:
     """A read date; one far from when the email was sent is a misread (a due date, a part number)."""
     try:
@@ -960,7 +968,7 @@ def refresh_email_order(row: src_models.ExternalPurchaseOrder) -> None:
                 "part_number": line.get("part_number"),
                 "description": line.get("description"),
                 "quantity": line.get("quantity"),
-                "unit_price": line.get("unit_price"),
+                "unit_price": _line_price(line.get("unit_price")),
             }
             for line in (lines[-1] if lines else [])
         ],
