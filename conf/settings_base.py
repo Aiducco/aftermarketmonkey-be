@@ -361,6 +361,16 @@ FEDEX_API_BASE_URL = os.environ.get("FEDEX_API_BASE_URL", "")
 # Our own daily call caps (the carriers' limits are far higher): 2 000 UPS Track calls, 5 000 FedEx requests a day.
 CARRIER_UPS_DAILY_BUDGET = int(os.environ.get("CARRIER_UPS_DAILY_BUDGET") or 2000)
 CARRIER_FEDEX_DAILY_BUDGET = int(os.environ.get("CARRIER_FEDEX_DAILY_BUDGET") or 5000)
+# Shippo (one key for many carriers). With SHIPPO_API_TOKEN set, the carriers in CARRIER_TRACKING_SHIPPO_CARRIERS (codes
+# of src.domain.carriers, comma separated) are tracked through Shippo instead of their own API; USPS and OnTrac only
+# through it. Shippo bills each tracking number not shipped through it once (polling it again is free).
+SHIPPO_API_TOKEN = os.environ.get("SHIPPO_API_TOKEN", "")
+SHIPPO_API_BASE_URL = os.environ.get("SHIPPO_API_BASE_URL", "https://api.goshippo.com")
+CARRIER_TRACKING_SHIPPO_CARRIERS = [
+    code.strip().upper()
+    for code in os.environ.get("CARRIER_TRACKING_SHIPPO_CARRIERS", "UPS,FEDEX,USPS,ONTRAC").split(",")
+    if code.strip()
+]
 
 TURN14_BASE_URL = "https://api.turn14.com/v1"
 

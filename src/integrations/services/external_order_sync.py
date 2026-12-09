@@ -697,7 +697,9 @@ def _apply_results(
 # Re-checks of stored, non-terminal Keystone/Meyer/Premier orders younger than this, at most this many per account per
 # run (Keystone 1 call each, Meyer 2, Premier 1), charged to the connection's hour cap.
 EXTERNAL_RECHECKS_PER_RUN = 20
-EXTERNAL_RECHECK_MAX_AGE_DAYS = 30
+# 90, not 30: a line that ships weeks late (Keystone 1516781: one part still only picked after 6 weeks) must keep being
+# read, or the order freezes on what the distributor said a month ago.
+EXTERNAL_RECHECK_MAX_AGE_DAYS = 90
 _RECHECK_KINDS = (
     src_enums.BrandProviderKind.KEYSTONE.value,
     src_enums.BrandProviderKind.MEYER.value,
@@ -728,7 +730,7 @@ def _recheck_external_orders(
     skip_numbers: typing.Set[str],
 ) -> int:
     """Asks the distributor again about stored orders the listing did not just refresh (tracked plans; Keystone, Meyer
-    and Premier; not resolved; younger than 30 days). Least recently re-checked first, at most
+    and Premier; not resolved; younger than EXTERNAL_RECHECK_MAX_AGE_DAYS). Least recently re-checked first, at most
     EXTERNAL_RECHECKS_PER_RUN per account. Returns the distributor calls made."""
     from src.integrations import rate_limit
     from src.integrations.services import confirmed_purchase_order_sync
