@@ -819,6 +819,26 @@ def has_inventory_management(company_id: Optional[int]) -> bool:
     return bool(_plan_features(_plan_key(company)).get("inventory_management", False))
 
 
+def has_order_tracking(company_id: Optional[int]) -> bool:
+    """Whether this company's plan includes order tracking (events, packages, tracking rollups, new response keys):
+    Hunter, Pack and a Hunter trial (`_plan_key` counts trialing). The `order_tracking` key exists only in those PLANS
+    entries, so Scout/Tracker read False. A binary plan gate; never raises."""
+    if company_id is None:
+        return False
+    company_id = billing_company_id(company_id)
+    company = (
+        src_models.Company.objects.filter(id=company_id)
+        .only(
+            "subscription_plan",
+            "subscription_status",
+        )
+        .first()
+    )
+    if not company:
+        return False
+    return bool(_plan_features(_plan_key(company)).get("order_tracking", False))
+
+
 # ---------------------------------------------------------------------------
 # Webhook event handlers
 # ---------------------------------------------------------------------------

@@ -290,6 +290,34 @@ class PurchaseOrderLineItemStatus(enum.Enum):
     CANCELLED = 7
 
 
+class OrderEventKind(enum.Enum):
+    """What happened on an order (OrderEvent.kind). Things that happened, never states: "Shipped" and "Delivered"
+    without "Package" are order states and are not events. Order-level kinds first, then package-level kinds (the
+    event then carries a package)."""
+
+    ORDERED = 1
+    CONFIRMED = 2
+    BACKORDERED = 3
+    PICKED = 4
+    INVOICED = 5
+    CANCELLED = 6
+    STATUS_CORRECTED = 7
+    LABEL_CREATED = 20
+    PACKAGE_SHIPPED = 21
+    IN_TRANSIT = 22
+    OUT_FOR_DELIVERY = 23
+    PACKAGE_DELIVERED = 24
+    EXCEPTION = 25
+
+
+class OrderEventSource(enum.Enum):
+    """Who reported an OrderEvent (OrderEvent.source); the specific name (distributor or carrier) is source_name."""
+
+    DISTRIBUTOR = 1
+    CARRIER = 2
+    AFTERMARKETSCOUT = 3
+
+
 class PurchaseOrderSource(enum.Enum):
     """Where a PurchaseOrder originated. Only STAFF_MANUAL is used today; the others are
     reserved for a future shop-management-system webhook / public API integration."""

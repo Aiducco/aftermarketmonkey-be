@@ -49,6 +49,16 @@ GET_PER_DAY = 30000
 QUOTE_PER_SECOND = 2
 TOKEN_PER_MINUTE_PER_IP = 10
 
+# Order tracking's own share of the GET budget (docs/plans/order-tracking.md, "Turn 14 per credential"): 5% of the
+# hourly limit and 8% of the daily one. Every order-read call (orders, invoices, order lookups) takes one slot here
+# BEFORE it takes one from the shared t14:get buckets, so tracking can never spend more than this share, and a
+# tracking attempt that is refused here never charges t14:get.
+TRACK_PER_HOUR = 250
+TRACK_PER_DAY = 2500
+# Courtesy, not a guarantee: tracking sweeps skip a credential whose shared t14:get hour count is already above this
+# (half of the hourly limit), so they never compete with the catalog and pricing syncs for the last of the hour.
+TRACKING_COURTESY_SKIP_HOUR_USAGE = 2500
+
 # Refresh a token this long before it actually expires, so a request never races the boundary.
 TOKEN_EXPIRATION_BUFFER_SECONDS = 60
 
@@ -63,6 +73,15 @@ def get_buckets(client_id: str) -> typing.List[rate_limit.Bucket]:
         rate_limit.Bucket("t14:get:hour", identity, GET_PER_HOUR, 3600),
         rate_limit.Bucket("t14:get:minute", identity, GET_PER_MINUTE, 60),
         rate_limit.Bucket("t14:get:second", identity, GET_PER_SECOND, 1),
+    ]
+
+
+def order_tracking_buckets(client_id: str) -> typing.List[rate_limit.Bucket]:
+    """Tracking's own cap, ordered day -> hour. Acquired before ``get_buckets`` for every order read."""
+    identity = rate_limit.identity_for(client_id)
+    return [
+        rate_limit.Bucket("t14:track:day", identity, TRACK_PER_DAY, 86400),
+        rate_limit.Bucket("t14:track:hour", identity, TRACK_PER_HOUR, 3600),
     ]
 
 
@@ -87,9 +106,18 @@ def token_buckets() -> typing.List[rate_limit.Bucket]:
 
 def hourly_bucket(client_id: str) -> rate_limit.Bucket:
     """The bucket worth reporting on -- the one that actually governs sweep throughput."""
-    return rate_limit.Bucket(
-        "t14:get:hour", rate_limit.identity_for(client_id), GET_PER_HOUR, 3600
-    )
+    return rate_limit.Bucket("t14:get:hour", rate_limit.identity_for(client_id), GET_PER_HOUR, 3600)
+
+
+def shared_hour_usage(client_id: str) -> int:
+    """Current t14:get hour count of this credential: one read-only SELECT, for the tracking courtesy skip. Returns 0
+    when it cannot be read; the track cap is the guarantee, this is only a courtesy."""
+    try:
+        bucket = hourly_bucket(client_id)
+        return bucket.limit - rate_limit.remaining(bucket)
+    except Exception as e:
+        logger.warning("{} Could not read the hour usage, not skipping: {}.".format(_LOG_PREFIX, e))
+        return 0
 
 
 def parse_retry_after_seconds(response: requests.Response) -> typing.Optional[float]:

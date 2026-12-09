@@ -228,11 +228,7 @@ def parse_order_raw_response(raw_response: typing.Optional[typing.Dict]) -> typi
     line_item_status = "shipped" if invoiced == "Yes" else "confirmed"
 
     ship_method = raw_response.get("ShipMethod")
-    tracking = [
-        {"tracking_number": t, "method": ship_method}
-        for t in (raw_response.get("Tracking") or [])
-        if t
-    ]
+    tracking = [{"tracking_number": t, "method": ship_method} for t in (raw_response.get("Tracking") or []) if t]
 
     line_items = [
         {
@@ -280,6 +276,128 @@ def _load_meyer_warehouse_names() -> typing.Dict[str, str]:
         if label:
             names[external_id] = label
     return names
+
+
+# -- Order tracking (docs/plans/order-tracking.md, BE-7) ------------------------------------------
+
+
+def _meyer_literal_date(value: typing.Optional[str]) -> typing.Optional[datetime.date]:
+    """A real calendar date from a Meyer ETA/delivery field (M/D/YYYY or ISO). Business-day estimates ("3-5 Business
+    Days") are not dates and are deliberately not turned into one here: a date computed from today would move on every
+    check."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    for fmt in ("%m/%d/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.datetime.strptime(text[:10], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _meyer_row_delivered(row: typing.Dict[str, typing.Any]) -> bool:
+    """SalesTracking: DeliveryDate is filled for a delivered Meyer Truck shipment, and DeliveryETA reads "Delivered"
+    once a carrier shipment is delivered (confirmed on a live SalesOrderDetail, order C002193454)."""
+    return (
+        bool((row.get("DeliveryDate") or "").strip()) or (row.get("DeliveryETA") or "").strip().lower() == "delivered"
+    )
+
+
+def build_tracked_status(
+    order: typing.Dict[str, typing.Any], tracking_rows: typing.List[typing.Dict[str, typing.Any]]
+) -> base.DistributorOrderStatus:
+    """One Meyer order for the order tracking writer, from its SalesOrderDetail entry and its SalesTracking rows (the
+    latter may be empty, e.g. when that call failed). Meyer gives no per-line shipment detail, so no lines: the writer
+    decides on the whole order (tracking -> partially shipped; delivered or fully invoiced -> shipped). Kept from
+    SalesTracking: ETA, DeliveryDate, delivered, ShipMethod."""
+    order_number = order.get("OrderNumber", "")
+    ship_method = (order.get("ShipMethod") or "").strip() or None
+    invoiced = order.get("Invoiced") == "Yes"
+    rows_by_number: typing.Dict[str, typing.Dict[str, typing.Any]] = {}
+    for row in tracking_rows:
+        number = (row.get("TrackingNumber") or "").strip()
+        if number:
+            rows_by_number[number] = row
+    numbers = sorted({t for t in (order.get("Tracking") or []) if t} | set(rows_by_number))
+    order_delivered = _meyer_row_delivered(order)
+
+    packages: typing.List[base.PackageInfo] = []
+    events: typing.List[base.StatusEvent] = []
+    try:
+        created: typing.Optional[datetime.date] = datetime.date.fromisoformat(str(order.get("CreateDate") or "")[:10])
+    except ValueError:
+        created = None
+    if created:
+        events.append(
+            base.StatusEvent(
+                kind=src_enums.OrderEventKind.ORDERED,
+                occurred_at=datetime.datetime.combine(created, datetime.time(0, 0)),
+                time_basis="date",
+                dedup_token="created",
+            )
+        )
+    box_keys = list(numbers)
+    truck = "TRUCK" in (ship_method or "").upper()
+    if not numbers and truck and (invoiced or order_delivered or any(_meyer_row_delivered(r) for r in tracking_rows)):
+        box_keys = [None]  # a Meyer truck run has no carrier number until Meyer reports one: one truck box
+    all_delivered = bool(box_keys)
+    etas: typing.List[datetime.date] = []
+    for number in box_keys:
+        row = rows_by_number.get(number or "", {})
+        delivered = _meyer_row_delivered(row) or order_delivered
+        all_delivered = all_delivered and delivered
+        delivered_on = _meyer_literal_date(row.get("DeliveryDate"))
+        eta = _meyer_literal_date(row.get("DeliveryETA"))
+        if eta and not delivered:
+            etas.append(eta)
+        key = number or "truck:{}".format(order_number)
+        packages.append(
+            base.PackageInfo(
+                tracking_number=number,
+                carrier_raw=(row.get("ShipMethod") or "").strip() or ship_method,
+                delivered_at=datetime.datetime.combine(delivered_on, datetime.time(0, 0)) if delivered_on else None,
+                delivery_status="delivered" if delivered else "in_transit",
+                is_distributor_truck=number is None,
+            )
+        )
+        events.append(
+            base.StatusEvent(
+                kind=src_enums.OrderEventKind.PACKAGE_SHIPPED,
+                detail="Distributor truck" if number is None else "Tracking {}".format(number),
+                dedup_token=key,
+                tracking_number=key,
+            )
+        )
+        if delivered:
+            events.append(
+                base.StatusEvent(
+                    kind=src_enums.OrderEventKind.PACKAGE_DELIVERED,
+                    occurred_at=datetime.datetime.combine(delivered_on, datetime.time(0, 0)) if delivered_on else None,
+                    time_basis="date",
+                    dedup_token=key,
+                    tracking_number=key,
+                )
+            )
+    if all_delivered:
+        delivery_status: typing.Optional[str] = "delivered"
+    elif box_keys or order_delivered:
+        delivery_status = "in_transit"
+    else:
+        delivery_status = None
+    return base.DistributorOrderStatus(
+        distributor_order_number=order_number,
+        status_code="INVOICED" if invoiced else "OPEN",
+        tracking_numbers=numbers,
+        carrier=ship_method,
+        raw_response=order,
+        estimated_delivery_date=min(etas) if etas else None,
+        delivery_status=delivery_status,
+        packages=packages,
+        events=events,
+        order_date=created,
+        closed=invoiced,
+    )
 
 
 class MeyerOrderAdapter(base.DistributorOrderAdapter):
@@ -370,9 +488,7 @@ class MeyerOrderAdapter(base.DistributorOrderAdapter):
         try:
             addresses = self._client.get_account_addresses(self._client.customer_number)
         except meyer_client_exceptions.MeyerException:
-            logger.warning(
-                "{} AccountAddresses failed; Meyer Truck won't be offered this round.".format(_LOG_PREFIX)
-            )
+            logger.warning("{} AccountAddresses failed; Meyer Truck won't be offered this round.".format(_LOG_PREFIX))
             return None
 
         for address in addresses:
@@ -473,9 +589,7 @@ class MeyerOrderAdapter(base.DistributorOrderAdapter):
                 if not ship_to.is_shop_address:
                     # See _MEYER_LOGISTICS_SHIP_METHOD_CODE -- Meyer quotes it for any address
                     # but CreateOrder rejects it outside a shop destination.
-                    raw_options = [
-                        o for o in raw_options if o.service_level_code != _MEYER_LOGISTICS_SHIP_METHOD_CODE
-                    ]
+                    raw_options = [o for o in raw_options if o.service_level_code != _MEYER_LOGISTICS_SHIP_METHOD_CODE]
                 if meyer_truck_option is not None:
                     # Listed first, not appended -- it's Meyer's own preferred/free route, not
                     # just another carrier option buried among everything else.
@@ -566,8 +680,7 @@ class MeyerOrderAdapter(base.DistributorOrderAdapter):
                 # it going uncollected). No field on PurchaseOrder sources a real answer today.
                 "CollectedSalesTax": "No",
                 "Items": [
-                    {"ItemNumber": li.provider_part.provider_external_id, "Quantity": li.quantity}
-                    for li in line_items
+                    {"ItemNumber": li.provider_part.provider_external_id, "Quantity": li.quantity} for li in line_items
                 ],
             }
         )
@@ -591,14 +704,16 @@ class MeyerOrderAdapter(base.DistributorOrderAdapter):
                     )
                 )
             data["AddressCode"] = route["address_code"]
-        elif purchase_order.ship_method.strip().upper() == _MEYER_LOGISTICS_SHIP_METHOD_CODE and not ship_to.is_shop_address:
+        elif (
+            purchase_order.ship_method.strip().upper() == _MEYER_LOGISTICS_SHIP_METHOD_CODE
+            and not ship_to.is_shop_address
+        ):
             # Belt-and-suspenders: get_shipping_quote already excludes this option outside a
             # shop destination, but a stale quote or a direct ship_method override could still
             # reach here. CreateOrder rejects it unconditionally in that case (ErrorCode 60051)
             # -- fail loudly before spending a real API call on a guaranteed rejection.
             raise order_exceptions.OrderValidationError(
-                "Meyer Logistics can only be used when shipping to one of this shop's own "
-                "addresses."
+                "Meyer Logistics can only be used when shipping to one of this shop's own " "addresses."
             )
 
         try:
@@ -639,9 +754,7 @@ class MeyerOrderAdapter(base.DistributorOrderAdapter):
 
             if not order_numbers:
                 raise order_exceptions.OrderValidationError(
-                    "Unexpected/empty order response shape from Meyer. Raw response: {}".format(
-                        repr(response)[:2000]
-                    ),
+                    "Unexpected/empty order response shape from Meyer. Raw response: {}".format(repr(response)[:2000]),
                     request_payload=request_payload,
                 )
         except order_exceptions.OrderValidationError:
@@ -704,9 +817,7 @@ class MeyerOrderAdapter(base.DistributorOrderAdapter):
                             "unavailable this round.".format(_LOG_PREFIX, order_number)
                         )
                     else:
-                        tracking_numbers.update(
-                            t for t in (r.get("TrackingNumber") for r in tracking_rows) if t
-                        )
+                        tracking_numbers.update(t for t in (r.get("TrackingNumber") for r in tracking_rows) if t)
                         estimated_delivery_date, delivery_status = _summarize_meyer_tracking(tracking_rows)
 
                 results.append(
@@ -727,6 +838,65 @@ class MeyerOrderAdapter(base.DistributorOrderAdapter):
             )
         return base.OrderStatusResult(orders=results)
 
+    def get_order_snapshot(
+        self, order_number: str, before_call: typing.Optional[typing.Callable[[], None]] = None
+    ) -> typing.Tuple[typing.Optional[base.DistributorOrderStatus], int]:
+        """Order tracking: SalesOrderDetail + SalesTracking for ONE Meyer order number -> (tracked status or None when
+        Meyer has no such order, calls made). SalesTracking is best effort (a failure keeps the order's own Tracking[]
+        and ETA-less state, as get_order_status_by_reference does); both calls are charged through ``before_call``."""
+        calls = 0
+        if before_call is not None:
+            before_call()
+        calls += 1
+        try:
+            orders = self._client.get_sales_order_detail(
+                order_number=order_number, customer_number=self._client.customer_number
+            )
+        except meyer_client_exceptions.MeyerException as e:
+            self._handle_error(e)
+        try:
+            order = next((o for o in orders if o.get("OrderNumber") == order_number), None)
+            if order is None:
+                return None, calls
+            if before_call is not None:
+                before_call()
+            calls += 1
+            try:
+                tracking_rows = self._client.get_sales_tracking(
+                    customer_number=self._client.customer_number, order_number=order_number
+                )
+            except meyer_client_exceptions.MeyerException:
+                logger.warning(
+                    "{} SalesTracking failed for order_number={}; delivery date/status "
+                    "unavailable this round.".format(_LOG_PREFIX, order_number)
+                )
+                tracking_rows = []
+            return build_tracked_status(order, tracking_rows), calls
+        except (AttributeError, TypeError, KeyError, IndexError) as e:
+            raise order_exceptions.OrderValidationError(
+                "Unexpected order-status response shape from Meyer ({}: {}). Raw response: {}".format(
+                    type(e).__name__, e, repr(orders)[:2000]
+                )
+            )
+
+    def get_invoices_by_order_number(
+        self, order_number: str, before_call: typing.Optional[typing.Callable[[], None]] = None
+    ) -> typing.List[base.DistributorInvoice]:
+        """GET /Invoice for one real Meyer OrderNumber (one call). Empty while nothing has invoiced yet."""
+        if before_call is not None:
+            before_call()
+        try:
+            raw_invoices = self._client.get_invoice(
+                order_number=order_number, customer_number=self._client.customer_number
+            )
+        except meyer_client_exceptions.MeyerOrderValidationError as e:
+            if e.code in _NO_INVOICE_YET_CODES:
+                return []
+            self._handle_error(e)
+        except meyer_client_exceptions.MeyerException as e:
+            self._handle_error(e)
+        return self._parse_invoices(raw_invoices)
+
     def supports_invoices(self) -> bool:
         return True
 
@@ -742,6 +912,10 @@ class MeyerOrderAdapter(base.DistributorOrderAdapter):
         except meyer_client_exceptions.MeyerException as e:
             self._handle_error(e)
 
+        return self._parse_invoices(raw_invoices)
+
+    @staticmethod
+    def _parse_invoices(raw_invoices: typing.List[typing.Dict]) -> typing.List[base.DistributorInvoice]:
         try:
             invoices: typing.List[base.DistributorInvoice] = []
             for inv in raw_invoices:

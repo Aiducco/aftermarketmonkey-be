@@ -60,9 +60,7 @@ class Turn14OrderApiClient(object):
         # meters, since both authenticate as the same credential set against the same host.
         # The testing host is a separate system with its own tokens and counters, so it gets a
         # separate identity rather than spending production's budget.
-        self._identity = (
-            self.client_id if environment == "production" else "{}@testing".format(self.client_id)
-        )
+        self._identity = self.client_id if environment == "production" else "{}@testing".format(self.client_id)
 
     # -- Auth (same client-credentials flow as the read-only client) --------------------
 
@@ -114,13 +112,18 @@ class Turn14OrderApiClient(object):
         params: typing.Optional[dict] = None,
         retry_on_401: bool = True,
         buckets: typing.Optional[typing.List[rate_limit_base.Bucket]] = None,
+        track: bool = False,
     ) -> typing.Dict:
         # This client had no rate limiting at all, while spending the same per-credential
         # allowance as the catalog client. ``buckets`` lets create_quote substitute Turn 14's
         # tighter 2/second quote limit for the ordinary 5/second one.
-        rate_limit_base.acquire(
-            buckets or turn14_rate_limit.get_buckets(self._identity), meter_key="t14:get"
-        )
+        #
+        # ``track`` marks an order read (orders, invoices, order lookups). Those take a slot from order tracking's
+        # own t14:track buckets FIRST: if that cap is spent this raises before anything is charged to the shared
+        # t14:get buckets, so tracking can never eat the budget the rest of the platform needs.
+        if track:
+            rate_limit_base.acquire(turn14_rate_limit.order_tracking_buckets(self._identity), meter_key="t14:track")
+        rate_limit_base.acquire(buckets or turn14_rate_limit.get_buckets(self._identity), meter_key="t14:get")
 
         url = "{}/{}".format(self.api_base_url, endpoint)
         headers = {
@@ -147,7 +150,7 @@ class Turn14OrderApiClient(object):
         if response.status_code == 401 and retry_on_401:
             self._clear_token_cache()
             return self._request(
-                endpoint, method, payload=payload, params=params, retry_on_401=False, buckets=buckets
+                endpoint, method, payload=payload, params=params, retry_on_401=False, buckets=buckets, track=track
             )
 
         # See client.py's _request for why a 429 shuts the local bucket and defers, and for why
@@ -230,27 +233,33 @@ class Turn14OrderApiClient(object):
 
     # -- Status / tracking ----------------------------------------------------------------
 
-    def get_order(self, order_id: str) -> typing.Dict:
+    # ``track=True`` (order tracking's own code paths only) charges the t14:track buckets as well; every other
+    # caller (the legacy sweep, external order sync) reads without spending them.
+
+    def get_order(self, order_id: str, track: bool = False) -> typing.Dict:
         """GET /v1/orders/{order_id}."""
         return self._request(
             endpoint="orders/{}".format(order_id),
             method=common_enums.HttpMethod.GET,
+            track=track,
         )
 
-    def get_orders_by_po_number(self, po_number: str) -> typing.Dict:
+    def get_orders_by_po_number(self, po_number: str, track: bool = False) -> typing.Dict:
         """GET /v1/orders/po/{purchase_order_number}."""
         return self._request(
             endpoint="orders/po/{}".format(po_number),
             method=common_enums.HttpMethod.GET,
+            track=track,
         )
 
-    def get_invoices_by_po_number(self, po_number: str) -> typing.Dict:
+    def get_invoices_by_po_number(self, po_number: str, track: bool = False) -> typing.Dict:
         """GET /v1/invoices/po/{purchase_order_number}. Invoices are only created once items
         actually ship, so this can legitimately return an empty ``data`` list for a while
         after an order is placed."""
         return self._request(
             endpoint="invoices/po/{}".format(po_number),
             method=common_enums.HttpMethod.GET,
+            track=track,
         )
 
     # -- Bulk date-range sweeps ------------------------------------------------------------
@@ -307,7 +316,7 @@ class Turn14OrderApiClient(object):
             params=params or None,
         )
 
-    def get_invoices(self, start_date: str, end_date: str, page: int = 1) -> typing.Dict:
+    def get_invoices(self, start_date: str, end_date: str, page: int = 1, track: bool = False) -> typing.Dict:
         """
         GET /v1/invoices?start_date=&end_date=&page= -- paginated, same JSON:API shape as
         get_orders. Invoices only exist once items ship, and confirmed live that Turn 14's bulk
@@ -320,9 +329,10 @@ class Turn14OrderApiClient(object):
             endpoint="invoices",
             method=common_enums.HttpMethod.GET,
             params={"start_date": start_date, "end_date": end_date, "page": page},
+            track=track,
         )
 
-    def get_orders(self, start_date: str, end_date: str, page: int = 1) -> typing.Dict:
+    def get_orders(self, start_date: str, end_date: str, page: int = 1, track: bool = False) -> typing.Dict:
         """
         GET /v1/orders?start_date=&end_date=&page= -- every order placed in the range, paginated
         (confirmed live: same JSON:API {data, meta: {total_pages}, links} shape as the catalog
@@ -333,6 +343,7 @@ class Turn14OrderApiClient(object):
             endpoint="orders",
             method=common_enums.HttpMethod.GET,
             params={"start_date": start_date, "end_date": end_date, "page": page},
+            track=track,
         )
 
     def get_shipping_options(self) -> typing.Dict:

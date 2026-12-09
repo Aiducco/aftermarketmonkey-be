@@ -378,6 +378,17 @@ class MeyerOrderHistoryReader(history.OrderHistoryReader):
         freight = _to_decimal(invoice.get("Freight"))
         total = _to_decimal(invoice.get("Total"))
         result.distributor_invoice_numbers = invoice_numbers
+        # Meyer's GET /Invoice gives header amounts only (no lines), so the stored entries carry no line_items.
+        result.invoices = [
+            history.invoice_entry(
+                invoice_number=str(entry.get("InvoiceNumber") or "").strip(),
+                total_price=_to_decimal(entry.get("Total")),
+                freight=_to_decimal(entry.get("Freight")),
+                discount_amount=_to_decimal(entry.get("TradeDiscount")),
+            )
+            for entry in invoices
+            if str(entry.get("InvoiceNumber") or "").strip()
+        ]
         if freight is not None:
             result.freight = freight
         # Meyer's own Total already includes freight, tax and any trade discount, so it replaces
@@ -404,3 +415,38 @@ class MeyerOrderHistoryReader(history.OrderHistoryReader):
             _build_order_result(order_number, order_rows, "Open", warehouse_names)
             for order_number, order_rows in _group_rows_by_order(rows).items()
         ]
+
+    #: SalesOrderDetail + SalesTracking.
+    RECHECK_CALLS = 2
+
+    def recheck_order(self, row: src_models.ExternalPurchaseOrder) -> typing.Optional[history.ExternalOrderResult]:
+        """Two calls for a stored order: SalesOrderDetail (status, ETA, lines, freight; the same read a new order
+        gets) and SalesTracking (per-shipment ETA and delivery). Carries only what these return; the sync keeps the
+        rest of the stored row."""
+        result = history.ExternalOrderResult(
+            distributor_order_number=row.distributor_order_number,
+            customer_po_number=None,
+            order_date=None,
+            status=None,
+            ship_to=None,
+            subtotal=None,
+            freight=None,
+            total=None,
+            line_items=[],
+            raw_response={},
+        )
+        result = self._apply_order_detail(result)
+        try:
+            tracking_rows = self._client.get_sales_tracking(
+                self._client.customer_number, order_number=row.distributor_order_number
+            )
+        except meyer_client_exceptions.MeyerException:
+            tracking_rows = []
+        if tracking_rows:
+            result.raw_response = dict(result.raw_response or {}, sales_tracking=tracking_rows)
+            result.tracking = [
+                {"tracking_number": str(r.get("TrackingNumber")).strip(), "carrier": (r.get("ShipMethod") or None)}
+                for r in tracking_rows
+                if str(r.get("TrackingNumber") or "").strip()
+            ]
+        return result if result.raw_response else None
