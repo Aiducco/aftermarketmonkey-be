@@ -56,6 +56,15 @@ class Command(BaseCommand):
             "turning CARRIER_TRACKING_ENABLED off or on). Counts only unless --apply is given.",
         )
         parser.add_argument("--apply", action="store_true", help="With --recompute: write the recomputed rollups.")
+        parser.add_argument(
+            "--catch-up-company",
+            type=int,
+            help="One-off: ask the carrier once about this company's older stopped boxes (expired, or delivered by the "
+            "distributor) that were never checked, and write their history. With --dry-run: count them only.",
+        )
+        parser.add_argument(
+            "--days", type=int, default=120, help="With --catch-up-company: boxes shipped within this many days."
+        )
 
     def handle(self, *args, **options):
         if options["apply"] and not options["recompute"]:
@@ -73,6 +82,8 @@ class Command(BaseCommand):
                 )
             )
             return
+        if options["catch_up_company"] is not None:
+            return self._catch_up(options)
         if options["dry_run"]:
             return self._dry_run(options)
         if options["tracking_number"] or options["carrier"]:
@@ -114,6 +125,33 @@ class Command(BaseCommand):
                 "Selected {boxes_selected} box(es), {numbers} number(s): {calls} call(s), {updated} updated, "
                 "{not_found} not found, {failed} failed, {stopped} stopped, {events_created} event(s), "
                 "{rollups} rollup(s).".format(**summary)
+            )
+        )
+
+    def _catch_up(self, options):
+        company_id, days = options["catch_up_company"], options["days"]
+        if options["tracking_number"] or options["carrier"] or options["recompute"]:
+            raise CommandError("--catch-up-company takes no --carrier, --tracking-number or --recompute.")
+        if options["dry_run"]:
+            boxes = carrier_tracking.catch_up_candidates(company_id, days)
+            counts = {}
+            for pkg in boxes:
+                counts[pkg.carrier_code] = counts.get(pkg.carrier_code, 0) + 1
+            self.stdout.write(
+                "catch-up (dry run): company {} has {} box(es) to ask about: {}".format(
+                    company_id, len(boxes), json.dumps(counts, sort_keys=True)
+                )
+            )
+            return
+        if not settings.CARRIER_TRACKING_ENABLED:
+            self.stdout.write("CARRIER_TRACKING_ENABLED is false, exiting")
+            return
+        summary = carrier_tracking.catch_up(company_id, days).as_dict()
+        self.stdout.write(
+            self.style.SUCCESS(
+                "catch-up company {}: {{boxes_selected}} box(es), {{numbers}} number(s): {{calls}} call(s), "
+                "{{updated}} updated, {{not_found}} not found, {{failed}} failed, {{events_created}} event(s), "
+                "{{rollups}} rollup(s), skipped {{skipped_carriers}}.".format(company_id).format(**summary)
             )
         )
 
