@@ -522,7 +522,10 @@ def rerun_rollup(owner: typing.Tuple[str, int], now: datetime.datetime) -> None:
     else:
         row = src_models.ExternalPurchaseOrder.objects.select_related("company_provider__provider").get(pk=owner_id)
         # None = the stored evidence says nothing (nothing to recompute): complete, never retried forever.
-        order_tracking.apply_external_evidence(row, row.company_provider.provider.kind, now, record_seen=False)
+        if row.source == src_models.ExternalPurchaseOrder.SOURCE_EMAIL:
+            order_tracking.apply_email_evidence(row, now)
+        else:
+            order_tracking.apply_external_evidence(row, row.company_provider.provider.kind, now, record_seen=False)
     owner_kw = {"purchase_order_id": owner_id} if kind == "po" else {"external_purchase_order_id": owner_id}
     src_models.OrderPackage.objects.filter(carrier_changed_at__isnull=False, **owner_kw).update(carrier_changed_at=None)
 

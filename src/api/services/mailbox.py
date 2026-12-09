@@ -167,7 +167,8 @@ def finish_connect(code: str | None, state: str | None, error: str | None) -> st
 
 
 def disconnect(company_id: int, user: auth_models.User, delete_history: bool) -> dict:
-    """delete_history is accepted for Part 2 (delete what was read); nothing is read yet, so nothing to delete."""
+    """Stops reading the mailbox and revokes our Google access. delete_history: also delete what was read from it
+    (order_emails.delete_history)."""
     _require_admin_and_plan(user, company_id)
     connection = Connection.objects.filter(company_id=company_id).exclude(status=Connection.STATUS_DISCONNECTED).first()
     if connection is None:
@@ -183,6 +184,10 @@ def disconnect(company_id: int, user: auth_models.User, delete_history: bool) ->
         connection.messages_read = 0
         connection.disconnected_at = timezone.now()
         connection.save()
+        if delete_history:
+            from src.api.services import order_emails
+
+            order_emails.delete_history(company_id)
     if token:
         gmail.revoke(token)
     return _payload(company_id)

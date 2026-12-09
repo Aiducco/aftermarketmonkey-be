@@ -328,6 +328,10 @@ GMAIL_API_BASE_URL = os.environ.get("GMAIL_API_BASE_URL", "https://gmail.googlea
 # API's /api/integrations/email/google/callback/ (register it on the client), and its own Fernet key for the token.
 MAILBOX_GOOGLE_REDIRECT_URI = os.environ.get("MAILBOX_GOOGLE_REDIRECT_URI", "")
 MAILBOX_FERNET_KEY = os.environ.get("MAILBOX_FERNET_KEY", "")
+# Order emails Part 2: Claude reads the supplier emails of a connected mailbox. Unset = nothing is read (the mailbox
+# stays connected). The base URL is only for a local fake.
+ORDER_EMAIL_ANTHROPIC_API_KEY = os.environ.get("ORDER_EMAIL_ANTHROPIC_API_KEY", "")
+ORDER_EMAIL_ANTHROPIC_BASE_URL = os.environ.get("ORDER_EMAIL_ANTHROPIC_BASE_URL") or None
 
 # Always CC'd on every purchase-order email sent via EmailOrderAdapter, in addition to whichever
 # cc_email an order account itself configures (src/integrations/orders/email_order.py). Empty

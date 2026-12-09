@@ -302,6 +302,8 @@ class OrderEventKind(enum.Enum):
     INVOICED = 5
     CANCELLED = 6
     STATUS_CORRECTED = 7
+    # A credit or return the supplier reported (order emails).
+    CREDITED = 8
     LABEL_CREATED = 20
     PACKAGE_SHIPPED = 21
     IN_TRANSIT = 22
@@ -316,6 +318,8 @@ class OrderEventSource(enum.Enum):
     DISTRIBUTOR = 1
     CARRIER = 2
     AFTERMARKETSCOUT = 3
+    # The supplier's email, read from the company's connected mailbox (order emails).
+    EMAIL = 4
 
 
 class PurchaseOrderSource(enum.Enum):
@@ -338,6 +342,8 @@ class ExternalOrderOriginSignal(enum.Enum):
     # Every other distributor (Premier, Keystone, Turn 14): neither distributor_order_number
     # nor customer_po_number matched anything of ours.
     NO_MATCH = 2
+    # Found only in the company's mailbox (order emails): no distributor API reported it.
+    EMAIL = 3
 
 
 class PurchaseOrderOperation(enum.Enum):

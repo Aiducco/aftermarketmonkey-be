@@ -101,7 +101,9 @@ class Command(BaseCommand):
         po_qs = src_models.PurchaseOrder.objects.filter(
             status__in=_PLACED, submitted_at__gte=since, distributor_orders__isnull=False
         ).distinct()
-        ext_qs = src_models.ExternalPurchaseOrder.objects.filter(order_date__gte=since.date())
+        ext_qs = src_models.ExternalPurchaseOrder.objects.filter(order_date__gte=since.date()).exclude(
+            source=src_models.ExternalPurchaseOrder.SOURCE_EMAIL
+        )
         if company_id:
             po_qs = po_qs.filter(company_id=company_id)
             ext_qs = ext_qs.filter(company_id=company_id)

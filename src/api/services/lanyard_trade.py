@@ -100,9 +100,12 @@ def orders(company_id: int, since: datetime.date | None = None) -> list[dict]:
             }
         )
 
-    ext_qs = src_models.ExternalPurchaseOrder.objects.filter(
-        company_id=company_id, order_date__isnull=False
-    ).select_related("company_provider__provider")
+    # Email orders are left out: Lanyard reads the mailbox itself (counted_email_events below).
+    ext_qs = (
+        src_models.ExternalPurchaseOrder.objects.filter(company_id=company_id, order_date__isnull=False)
+        .exclude(source=src_models.ExternalPurchaseOrder.SOURCE_EMAIL)
+        .select_related("company_provider__provider")
+    )
     if since:
         ext_qs = ext_qs.filter(order_date__gte=since)
     for order in ext_qs:

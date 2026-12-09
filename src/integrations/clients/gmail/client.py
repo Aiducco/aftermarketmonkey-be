@@ -159,6 +159,13 @@ class GmailClient:
     def message(self, message_id: str) -> dict:
         return self._get("messages/{}".format(message_id), {"format": "full"})
 
+    def message_headers(self, message_id: str) -> dict:
+        """{id, threadId, internalDate, payload: {headers}} with only From, To, Cc and Subject: no body."""
+        return self._get(
+            "messages/{}".format(message_id),
+            {"format": "metadata", "metadataHeaders": ["From", "To", "Cc", "Subject"]},
+        )
+
     def attachment(self, message_id: str, attachment_id: str) -> bytes:
         result = self._get("messages/{}/attachments/{}".format(message_id, attachment_id))
         return decode_body(result.get("data", ""))
