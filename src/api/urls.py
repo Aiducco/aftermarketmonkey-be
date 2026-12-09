@@ -102,6 +102,12 @@ from src.api.views.integrations import (
     ProviderConnectView,
     ProvidersCatalogView,
 )
+from src.api.views.integrations_email import (
+    MailboxCallbackView,
+    MailboxConnectView,
+    MailboxDisconnectView,
+    MailboxView,
+)
 from src.api.views.lanyard import (
     LanyardBrandQuestionReplyView,
     LanyardBusinessView,
@@ -255,6 +261,10 @@ urlpatterns = [
         CompanyDestinationsView.as_view(),
         name="company_destinations",
     ),
+    path("integrations/email/", MailboxView.as_view(), name="mailbox"),
+    path("integrations/email/connect/", MailboxConnectView.as_view(), name="mailbox_connect"),
+    path("integrations/email/google/callback/", MailboxCallbackView.as_view(), name="mailbox_google_callback"),
+    path("integrations/email/disconnect/", MailboxDisconnectView.as_view(), name="mailbox_disconnect"),
     path(
         "integrations/catalog/",
         ProvidersCatalogView.as_view(),

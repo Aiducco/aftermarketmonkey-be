@@ -1,4 +1,4 @@
-"""Gmail REST client for Lanyard trade history: OAuth (read-only, offline) and the few calls the sync needs.
+"""Gmail REST client (Lanyard trade history, order emails): OAuth (read-only, offline) and the few calls the sync needs.
 
 Plain REST over requests so the base URLs can point at a local fake (settings.GMAIL_API_BASE_URL,
 GOOGLE_OAUTH_TOKEN_URL). Nothing here stores anything: the service keeps the refresh token (encrypted) and the parsed
@@ -31,10 +31,10 @@ def is_configured() -> bool:
     return bool(settings.GOOGLE_OAUTH_CLIENT_ID and settings.GOOGLE_OAUTH_CLIENT_SECRET)
 
 
-def auth_url(state: str, login_hint: str | None = None) -> str:
+def auth_url(state: str, login_hint: str | None = None, redirect_uri: str | None = None) -> str:
     params = {
         "client_id": settings.GOOGLE_OAUTH_CLIENT_ID,
-        "redirect_uri": settings.GOOGLE_OAUTH_REDIRECT_URI,
+        "redirect_uri": redirect_uri or settings.GOOGLE_OAUTH_REDIRECT_URI,
         "response_type": "code",
         "scope": " ".join(SCOPES),
         "access_type": "offline",
@@ -60,14 +60,14 @@ def _token_request(data: dict) -> dict:
     return response.json()
 
 
-def exchange_code(code: str) -> dict:
+def exchange_code(code: str, redirect_uri: str | None = None) -> dict:
     """{refresh_token, access_token, scope, id_token...} for an authorization code."""
     return _token_request(
         {
             "code": code,
             "client_id": settings.GOOGLE_OAUTH_CLIENT_ID,
             "client_secret": settings.GOOGLE_OAUTH_CLIENT_SECRET,
-            "redirect_uri": settings.GOOGLE_OAUTH_REDIRECT_URI,
+            "redirect_uri": redirect_uri or settings.GOOGLE_OAUTH_REDIRECT_URI,
             "grant_type": "authorization_code",
         }
     )

@@ -1362,6 +1362,39 @@ class LanyardEmailConnection(django_db_models.Model):
         db_table = "lanyard_email_connections"
 
 
+class MailboxConnection(django_db_models.Model):
+    """A company's mailbox connected read-only (Gmail) so order emails can fill order tracking. One per company,
+    separate from LanyardEmailConnection. The refresh token is a Fernet token (MAILBOX_FERNET_KEY). history_id is where
+    the next sync starts."""
+
+    STATUS_CONNECTED = "connected"
+    STATUS_NEEDS_RECONNECT = "needs_reconnect"
+    STATUS_DISCONNECTED = "disconnected"
+
+    company = django_db_models.OneToOneField(
+        Company, on_delete=django_db_models.CASCADE, related_name="mailbox_connection"
+    )
+    kind = django_db_models.CharField(max_length=16, default="gmail")
+    email = django_db_models.CharField(max_length=255)
+    refresh_token_encrypted = django_db_models.TextField(null=True, blank=True)
+    status = django_db_models.CharField(max_length=24, default=STATUS_CONNECTED)
+    status_reason = django_db_models.CharField(max_length=255, null=True, blank=True)
+    connected_by = django_db_models.ForeignKey(
+        auth_models.User, on_delete=django_db_models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    connected_at = django_db_models.DateTimeField()
+    history_id = django_db_models.CharField(max_length=32, null=True, blank=True)
+    backfill_done_at = django_db_models.DateTimeField(null=True, blank=True)
+    last_sync_at = django_db_models.DateTimeField(null=True, blank=True)
+    messages_read = django_db_models.PositiveIntegerField(default=0)
+    disconnected_at = django_db_models.DateTimeField(null=True, blank=True)
+    created_at = django_db_models.DateTimeField(auto_now_add=True)
+    updated_at = django_db_models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "mailbox_connections"
+
+
 class LanyardTradeEvent(django_db_models.Model):
     """A supplier email read into an order event (Lanyard trade history). Only these fields and the message id are
     kept, never the email. matched: the order is one we already know (placed in the app or reported by the
