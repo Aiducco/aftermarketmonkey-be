@@ -71,7 +71,7 @@ _EVENT_KIND = {
     base.STATUS_DELIVERED: src_enums.OrderEventKind.PACKAGE_DELIVERED,
     base.STATUS_EXCEPTION: src_enums.OrderEventKind.EXCEPTION,
 }
-_CARRIER_NAMES = {carriers.UPS: "UPS", carriers.FEDEX: "FedEx"}
+_CARRIER_NAMES = {carriers.UPS: "UPS", carriers.FEDEX: "FedEx", carriers.USPS: "USPS", carriers.ONTRAC: "OnTrac"}
 
 
 @dataclasses.dataclass

@@ -324,6 +324,10 @@ GOOGLE_OAUTH_AUTH_URL = os.environ.get("GOOGLE_OAUTH_AUTH_URL", "https://account
 GOOGLE_OAUTH_TOKEN_URL = os.environ.get("GOOGLE_OAUTH_TOKEN_URL", "https://oauth2.googleapis.com/token")
 GOOGLE_OAUTH_REVOKE_URL = os.environ.get("GOOGLE_OAUTH_REVOKE_URL", "https://oauth2.googleapis.com/revoke")
 GMAIL_API_BASE_URL = os.environ.get("GMAIL_API_BASE_URL", "https://gmail.googleapis.com/gmail/v1")
+# Order emails (mailbox connection, independent of Lanyard): the same Google client with its own redirect URI, this
+# API's /api/integrations/email/google/callback/ (register it on the client), and its own Fernet key for the token.
+MAILBOX_GOOGLE_REDIRECT_URI = os.environ.get("MAILBOX_GOOGLE_REDIRECT_URI", "")
+MAILBOX_FERNET_KEY = os.environ.get("MAILBOX_FERNET_KEY", "")
 
 # Always CC'd on every purchase-order email sent via EmailOrderAdapter, in addition to whichever
 # cc_email an order account itself configures (src/integrations/orders/email_order.py). Empty
@@ -353,6 +357,16 @@ FEDEX_API_BASE_URL = os.environ.get("FEDEX_API_BASE_URL", "")
 # Our own daily call caps (the carriers' limits are far higher): 2 000 UPS Track calls, 5 000 FedEx requests a day.
 CARRIER_UPS_DAILY_BUDGET = int(os.environ.get("CARRIER_UPS_DAILY_BUDGET") or 2000)
 CARRIER_FEDEX_DAILY_BUDGET = int(os.environ.get("CARRIER_FEDEX_DAILY_BUDGET") or 5000)
+# Shippo (one key for many carriers). With SHIPPO_API_TOKEN set, the carriers in CARRIER_TRACKING_SHIPPO_CARRIERS (codes
+# of src.domain.carriers, comma separated) are tracked through Shippo instead of their own API; USPS and OnTrac only
+# through it. Shippo bills each tracking number not shipped through it once (polling it again is free).
+SHIPPO_API_TOKEN = os.environ.get("SHIPPO_API_TOKEN", "")
+SHIPPO_API_BASE_URL = os.environ.get("SHIPPO_API_BASE_URL", "https://api.goshippo.com")
+CARRIER_TRACKING_SHIPPO_CARRIERS = [
+    code.strip().upper()
+    for code in os.environ.get("CARRIER_TRACKING_SHIPPO_CARRIERS", "UPS,FEDEX,USPS,ONTRAC").split(",")
+    if code.strip()
+]
 
 TURN14_BASE_URL = "https://api.turn14.com/v1"
 
