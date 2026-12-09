@@ -239,7 +239,10 @@ def _candidate(meta: dict, mailbox_address: str, learned: typing.Set[str]) -> _C
     to_header = ", ".join(v for v in (gmail.header(meta, "To"), gmail.header(meta, "Cc")) if v)
     sender = _address(sender_header)
     outgoing = sender == mailbox_address.lower()
-    sent_at = datetime.datetime.fromtimestamp(int(meta.get("internalDate") or "0") / 1000, tz=datetime.timezone.utc)
+    # Naive UTC, like every stored datetime here (USE_TZ is off).
+    sent_at = _naive(
+        datetime.datetime.fromtimestamp(int(meta.get("internalDate") or "0") / 1000, tz=datetime.timezone.utc)
+    )
     if outgoing:
         own = _domain(mailbox_address.lower())
         domains = [_domain(a) for a in _addresses(to_header) if _domain(a) and _domain(a) != own]
@@ -760,6 +763,17 @@ class _Applier:
                 External.objects.filter(id=owner.ext.id).update(email_refs=owner.ext.email_refs)
                 self._index(owner.ext)
 
+        if kind == "delivered" and not tracking and self._can_box(owner):
+            # "Your order was delivered" names no tracking number: it is about the one box still on its way, if there
+            # is exactly one (with several, the email can't say which).
+            open_boxes = [
+                p
+                for p in self._packages_of(owner)
+                if p.tracking_number and p.distributor_status != "delivered" and p.carrier_status != "delivered"
+            ]
+            if len(open_boxes) == 1:
+                tracking = [open_boxes[0].tracking_number]
+
         packages: typing.Dict[str, src_models.OrderPackage] = {}
         if tracking and kind in ("shipped", "out_for_delivery", "delivered", "invoiced") and self._can_box(owner):
             delivered = kind == "delivered"
@@ -784,6 +798,13 @@ class _Applier:
                 external=owner.ext if owner.kind == "ext" else None,
             )
             self.report.packages += len(set(packages) - before)
+
+        # An ETA the distributor didn't give (only adds; the email order's own ETA comes from refresh_email_order).
+        if eta and not owner.is_email and kind not in ("delivered", "cancelled", "credited"):
+            target = owner.pdo if owner.kind == "po" else owner.ext
+            if target is not None and target.estimated_delivery_date is None:
+                target.estimated_delivery_date = eta
+                type(target).objects.filter(id=target.id).update(estimated_delivery_date=eta)
 
         if kind == "invoiced" and nums["invoice"] and owner.kind == "po":
             src_models.PurchaseOrderInvoice.objects.get_or_create(
