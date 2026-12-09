@@ -15,6 +15,9 @@ class UpdateCompanySettingsSchema(Schema):
     city = fields.String(required=False, allow_none=True, validate=validate.Length(max=128))
     postal_code = fields.String(required=False, allow_none=True, validate=validate.Length(max=32))
     tax_id = fields.String(required=False, allow_none=True, validate=validate.Length(max=64))
+    # Shared with Lanyard's Business section.
+    phone = fields.String(required=False, allow_none=True, validate=validate.Length(max=32))
+    website = fields.String(required=False, allow_none=True, validate=validate.Length(max=255))
 
 
 class AddCompanyUserSchema(Schema):

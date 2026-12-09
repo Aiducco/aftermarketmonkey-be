@@ -44,6 +44,10 @@ EXCLUDED_TABLES = {
     "connection_attempts",
     "part_request_audit",
     "live_inventory_house_account_audit",
+    # Direct-brand raw tables: re-derived from the brand's files by sync_demon after each refresh (refresh-catalog.sh).
+    "direct_brand_parts",
+    "direct_brand_fitments",
+    "direct_brand_fitment_owners",
 }
 # Copied whole even when large: vehicle search and fitment display need the full vehicle tables.
 ALWAYS_WHOLE = {

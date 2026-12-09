@@ -201,6 +201,129 @@ SUPPORT_EMAIL_RECIPIENT_LIST = ["hajdukbet@gmail.com"]
 # Resend (transactional notification emails, e.g. "first sync completed") — https://resend.com
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 NOTIFICATIONS_FROM_EMAIL = os.environ.get("NOTIFICATIONS_FROM_EMAIL", "no-reply@aftermarketscout.com")
+# Staging only: every Resend email goes to this one inbox instead (see notifications._post_to_resend). Always empty
+# in production, whatever the environment says.
+EMAIL_REDIRECT_TO = ""
+
+# Direct brands (Demon etc.): inbound spreadsheet email webhook and file store. Addresses are per environment
+# (production files@inbound.aftermarketscout.com; staging has its own). "" file store: get_file_store raises.
+RESEND_INBOUND_WEBHOOK_SECRET = os.environ.get("RESEND_INBOUND_WEBHOOK_SECRET", "")
+# Base URL of Resend's API for fetching received emails and their attachments (a local fake in verification).
+RESEND_API_BASE_URL = os.environ.get("RESEND_API_BASE_URL", "https://api.resend.com")
+# authserv-id our receiver stamps on the Authentication-Results header it adds. Only that header is trusted for the
+# sender's DKIM/SPF result; "" (unset) means no inbound mail passes (fail closed).
+RESEND_INBOUND_AUTHSERV_ID = os.environ.get("RESEND_INBOUND_AUTHSERV_ID", "")
+DIRECT_BRANDS_INBOUND_ADDRESS = os.environ.get("DIRECT_BRANDS_INBOUND_ADDRESS", "")
+DIRECT_BRANDS_FILE_STORE = os.environ.get("DIRECT_BRANDS_FILE_STORE", "")
+DIRECT_BRANDS_STAGING_ORDER_EMAIL = os.environ.get("DIRECT_BRANDS_STAGING_ORDER_EMAIL", "")
+
+# Lanyard (src.api.services.lanyard). Each outside provider runs only when its key is set; without one its check stays
+# pending for our review and the shop is never blocked.
+# Fernet key (urlsafe base64, 32 bytes) that encrypts EINs at rest; "" refuses to store an EIN.
+LANYARD_FERNET_KEY = os.environ.get("LANYARD_FERNET_KEY", "")
+# Level 3 holds while there is an order in this many days (levels review CR-4).
+LANYARD_TRADE_CURRENT_DAYS = int(os.environ.get("LANYARD_TRADE_CURRENT_DAYS", "90"))
+# CR-11: Level 2 follows the business type (an online store needs no Google listing but a checked main channel; a
+# dropship store's photos can be marked not needed). Off until Step 5 (new shops); on for staging to review.
+# Lanyard on/off for the whole product: off hides it (its API answers 404, GET /api/features/ tells the fe, the Lanyard
+# commands do nothing and direct-brand requests skip its minimum). Off unless set; staging turns it on.
+LANYARD_ENABLED = os.environ.get("LANYARD_ENABLED", "").lower() in ("1", "true", "yes")
+LANYARD_TYPE_LEVELS = os.environ.get("LANYARD_TYPE_LEVELS", "").lower() in ("1", "true", "yes")
+# CR-1 / CR-11: "Confirm you run this business" (control) joins Level 2 for every type. Run lanyard_control_backfill
+# first (existing Level 2 shops keep their level for 30 days while they confirm), then turn it on.
+LANYARD_CONTROL_CHECK = os.environ.get("LANYARD_CONTROL_CHECK", "").lower() in ("1", "true", "yes")
+# Mail anyone can sign up for, and site builders a shop can't get mail at: neither proves it runs a website.
+LANYARD_FREE_MAIL_DOMAINS = [
+    "gmail.com", "googlemail.com", "yahoo.com", "ymail.com", "outlook.com", "hotmail.com", "live.com", "msn.com",
+    "aol.com", "icloud.com", "me.com", "mac.com", "proton.me", "protonmail.com", "gmx.com", "mail.com", "zoho.com",
+    "yandex.com", "comcast.net", "att.net", "sbcglobal.net", "verizon.net",
+]  # fmt: skip
+LANYARD_SITE_BUILDER_DOMAINS = [
+    "wixsite.com", "wix.com", "business.site", "square.site", "squarespace.com", "weebly.com", "godaddysites.com",
+    "myshopify.com", "shopify.com", "wordpress.com", "blogspot.com", "sites.google.com", "google.com", "facebook.com",
+    "instagram.com", "linktr.ee", "carrd.co", "webflow.io", "ebay.com", "amazon.com", "walmart.com", "etsy.com",
+]  # fmt: skip
+# CR-11 website read: domain age from RDAP. Only public addresses are read; the local stack allows private ones.
+LANYARD_RDAP_URL = os.environ.get("LANYARD_RDAP_URL", "https://rdap.org/domain/")
+LANYARD_WEBSITE_ALLOW_PRIVATE = os.environ.get("LANYARD_WEBSITE_ALLOW_PRIVATE", "").lower() in ("1", "true", "yes")
+# Days between scheduled re-checks (lanyard_rechecks), by check key (CR-9). Certificates run daily on their own.
+LANYARD_RECHECK_DAYS = {
+    "sanctions": 30,
+    "business_registration": 180,
+    "google_listing": 30,
+    "phone_line": 180,
+    "people_sanctions": 30,
+}
+# The Treasury SDN list, loaded weekly by lanyard_ofac_refresh and matched locally (primary names, then aliases).
+LANYARD_OFAC_SDN_URL = os.environ.get(
+    "LANYARD_OFAC_SDN_URL", "https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.CSV"
+)
+LANYARD_OFAC_ALT_URL = os.environ.get(
+    "LANYARD_OFAC_ALT_URL", "https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/ALT.CSV"
+)
+# What staff check photos against, shown on the case page's photos card.
+LANYARD_PHOTO_RUBRIC = [
+    "The storefront shows the business name, or a sign or vehicle that matches it.",
+    "The building matches the address: compare with Street View where there is coverage.",
+    "Inside or bay photos show real work: lifts, tools, tires or parts, not a stock photo (try a reverse image search).",
+    "Photos are recent: current signage, no seasonal mismatch with the upload date.",
+    "Nothing in a photo belongs to a different business (another name, logo or phone number).",
+    "Online stores: the fulfillment photos show stock or packing, not a home with nothing in it.",
+]
+# Google Places API (New), server-side key: business search, listing details and the listing check.
+GOOGLE_PLACES_API_KEY = os.environ.get("GOOGLE_PLACES_API_KEY", "")
+GOOGLE_PLACES_BASE_URL = os.environ.get("GOOGLE_PLACES_BASE_URL", "https://places.googleapis.com/v1")
+# Street View Static API on the same Google key (Level 4: the address next to the shop's storefront photo).
+GOOGLE_STREETVIEW_BASE_URL = os.environ.get(
+    "GOOGLE_STREETVIEW_BASE_URL", "https://maps.googleapis.com/maps/api/streetview"
+)
+# Smarty US Street Address API: commercial or residential, and mailbox store, for the address check.
+SMARTY_AUTH_ID = os.environ.get("SMARTY_AUTH_ID", "")
+SMARTY_AUTH_TOKEN = os.environ.get("SMARTY_AUTH_TOKEN", "")
+SMARTY_BASE_URL = os.environ.get("SMARTY_BASE_URL", "https://us-street.api.smarty.com")
+# Twilio Lookup v2 (line type) for Lanyard's phone check. Unset: the phone check waits for our review.
+TWILIO_ACCOUNT_SID = os.environ.get("TWILIO_ACCOUNT_SID", "")
+TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN", "")
+TWILIO_LOOKUP_BASE_URL = os.environ.get("TWILIO_LOOKUP_BASE_URL", "https://lookups.twilio.com")
+# Twilio Verify, for Lanyard's "Confirm you run this business" by the number on the Google listing. Unset: that method
+# shows as unavailable and the shop uses its website or asks us to call.
+TWILIO_VERIFY_SERVICE_SID = os.environ.get("TWILIO_VERIFY_SERVICE_SID", "")
+TWILIO_VERIFY_BASE_URL = os.environ.get("TWILIO_VERIFY_BASE_URL", "https://verify.twilio.com")
+# Private storage for certificates and photos. A bucket (any S3-compatible service) in staging and production; a
+# local folder for development, served through signed links on LANYARD_FILE_BASE_URL (this API's origin).
+LANYARD_S3_BUCKET = os.environ.get("LANYARD_S3_BUCKET", "")
+LANYARD_S3_ENDPOINT_URL = os.environ.get("LANYARD_S3_ENDPOINT_URL", "")
+LANYARD_S3_REGION = os.environ.get("LANYARD_S3_REGION", "")
+LANYARD_S3_ACCESS_KEY_ID = os.environ.get("LANYARD_S3_ACCESS_KEY_ID", "")
+LANYARD_S3_SECRET_ACCESS_KEY = os.environ.get("LANYARD_S3_SECRET_ACCESS_KEY", "")
+LANYARD_FILE_STORE = os.environ.get("LANYARD_FILE_STORE", "")
+LANYARD_FILE_BASE_URL = os.environ.get("LANYARD_FILE_BASE_URL", "")
+# Cobalt Intelligence: state registry, IRS EIN match and sanctions screening for the business checks.
+COBALT_API_KEY = os.environ.get("COBALT_API_KEY", "")
+COBALT_BASE_URL = os.environ.get("COBALT_BASE_URL", "https://apigateway.cobaltintelligence.com")
+# Anthropic API key for reading certificates (src.integrations.services.lanyard_ai); "" means the shop types them in.
+LANYARD_ANTHROPIC_API_KEY = os.environ.get("LANYARD_ANTHROPIC_API_KEY", "")
+# Only for verification against a local fake; unset uses Anthropic's API.
+LANYARD_ANTHROPIC_BASE_URL = os.environ.get("LANYARD_ANTHROPIC_BASE_URL") or None
+# 6.5c reputation report (claude-sonnet-5-5 with web search): days between runs once a person settled one, and the
+# list prices used to record each run's cost (USD). Check them against the first real runs and the console's bill.
+LANYARD_REPUTATION_DAYS = int(os.environ.get("LANYARD_REPUTATION_DAYS", "90"))
+LANYARD_REPUTATION_PRICES = {
+    "input_per_mtok": 2.0,
+    "cache_read_per_mtok": 0.10,
+    "output_per_mtok": 10.0,
+    "search_per_1000": 10.0,
+}
+# Gmail (read-only) for Lanyard trade history: a web OAuth client in our Google Cloud project, gmail.readonly scope.
+# "" client id: Connect Gmail is offered as "not available yet". The redirect URI is this API's
+# lanyard/email/google/callback/ and must be registered on the client. Base URLs point at a local fake in verification.
+GOOGLE_OAUTH_CLIENT_ID = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")
+GOOGLE_OAUTH_CLIENT_SECRET = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "")
+GOOGLE_OAUTH_REDIRECT_URI = os.environ.get("GOOGLE_OAUTH_REDIRECT_URI", "")
+GOOGLE_OAUTH_AUTH_URL = os.environ.get("GOOGLE_OAUTH_AUTH_URL", "https://accounts.google.com/o/oauth2/v2/auth")
+GOOGLE_OAUTH_TOKEN_URL = os.environ.get("GOOGLE_OAUTH_TOKEN_URL", "https://oauth2.googleapis.com/token")
+GOOGLE_OAUTH_REVOKE_URL = os.environ.get("GOOGLE_OAUTH_REVOKE_URL", "https://oauth2.googleapis.com/revoke")
+GMAIL_API_BASE_URL = os.environ.get("GMAIL_API_BASE_URL", "https://gmail.googleapis.com/gmail/v1")
 
 # Always CC'd on every purchase-order email sent via EmailOrderAdapter, in addition to whichever
 # cc_email an order account itself configures (src/integrations/orders/email_order.py). Empty

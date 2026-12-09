@@ -14,6 +14,7 @@ from src import constants as src_constants
 from src import enums as src_enums
 from src import models as src_models
 from src.api.services import billing as billing_services
+from src.api.services import direct_brands as direct_brands_services
 from src.api.services import spaces as spaces_services
 from src.domain import tire_spec_display, wheel_spec_display
 from src.integrations import credentials as credentials_helper
@@ -168,13 +169,18 @@ def _company_provider_info(cp: src_models.CompanyProviders) -> typing.Dict[str, 
 
 
 def _feed_cost_and_stock(
-    pp: src_models.ProviderPart, inv_obj: typing.Optional[src_models.ProviderPartInventory], pricing_company_id: int
+    pp: src_models.ProviderPart,
+    inv_obj: typing.Optional[src_models.ProviderPartInventory],
+    pricing_company_id: int,
+    cost_company_id: typing.Optional[int],
 ) -> typing.Tuple[typing.Optional[float], typing.Optional[int], typing.Optional[bool]]:
     """(cost, warehouse_total_qty, in_stock) of one feed for a provider part, as get_part_detail shows them: the
-    pricing company's price row, and the stock (ATD's own entry for that company, else the shared total)."""
+    pricing company's price row, and the stock (ATD's own entry for that company, else the shared total).
+    ``cost_company_id`` is the company whose price row is read (the connection's own, or the direct-brand resolver's
+    answer; None means no cost); ``pricing_company_id`` keeps deciding the stock."""
     cost = None
     for row in pp.company_pricing.all():
-        if row.company_id == pricing_company_id:
+        if row.company_id == cost_company_id:
             cost = float(row.cost) if row.cost else None
             break
     if inv_obj is None:
@@ -423,6 +429,78 @@ def _build_wheel_specs(
     return wheel_spec_display.build_wheel_specs(row)
 
 
+def _decimal_text(value: typing.Optional[decimal.Decimal]) -> typing.Optional[str]:
+    return None if value is None else str(value)
+
+
+def _direct_brand_content(row: src_models.DirectBrandPart) -> typing.Dict[str, typing.Any]:
+    """The direct brand's own content for a part (never the master's). Carries no price: shown to every shop."""
+    features = [f for f in ((line.strip() for line in (row.bullet_features or "").splitlines())) if f]
+    images = (
+        [row.image_url.strip()]
+        if row.image_url and row.image_url.strip().lower().startswith(("http://", "https://"))
+        else []
+    )
+    direct_brand = src_models.DirectBrand.objects.filter(provider_id=row.provider_id).first()
+    return {
+        "line": row.line or None,
+        "category": row.category or None,
+        "short_description": row.description or None,
+        "description": row.long_description or None,
+        "features": features,
+        "images": images,
+        "upc": row.upc or None,
+        "msrp": _decimal_text(row.msrp),
+        "weight_kg": _decimal_text(row.weight),
+        "length_cm": _decimal_text(row.length),
+        "width_cm": _decimal_text(row.width),
+        "height_cm": _decimal_text(row.height),
+        "fitment_summary": row.one_line_fitment or None,
+        "shipping_policy": direct_brands_services.shipping_policy_payload(direct_brand or src_models.DirectBrand()),
+    }
+
+
+def _direct_brand_line_and_fitments(
+    provider_parts: typing.List[src_models.ProviderPart],
+) -> typing.Tuple[
+    typing.Optional[str], typing.List[typing.Dict[str, typing.Any]], typing.Optional[typing.Dict[str, typing.Any]]
+]:
+    """
+    The direct brand's product line, raw fitment rows and own content for a part, read through the direct brand's
+    ProviderPart (its external id is the SKU). ``provider_parts`` already omits no-price and dropped rows, so a part
+    the brand does not offer gets (None, [], None). Shown to every shop (no price). Year "All" rows are never returned
+    (plan OQ-10).
+    """
+    for pp in provider_parts:
+        if not (pp.provider and (src_constants.catalog_entry_for_kind(pp.provider.kind) or {}).get("direct_brand")):
+            continue
+        sku = pp.provider_external_id
+        if not sku:
+            continue
+        db_part = src_models.DirectBrandPart.objects.filter(provider_id=pp.provider_id, sku=sku).first()
+        line = db_part.line if db_part else None
+        fitments = [
+            {
+                "year_start": f.year_start,
+                "year_end": f.year_end,
+                "all_years": f.all_years,
+                "make": f.make,
+                "model_group": f.model_group,
+                "model": f.model,
+                "submodel": f.submodel,
+                "vehicle_type": f.vehicle_type,
+                "position": f.position,
+                "note": f.note,
+                "provider_id": f.provider_id,
+            }
+            for f in src_models.DirectBrandFitment.objects.filter(
+                provider_id=pp.provider_id, sku=sku, all_years=False
+            ).order_by("year_start", "make", "model", "id")
+        ]
+        return line or None, fitments, _direct_brand_content(db_part) if db_part else None
+    return None, [], None
+
+
 def get_part_detail(
     master_part_id: int,
     company_id: typing.Optional[int] = None,
@@ -600,6 +678,7 @@ def get_part_detail(
 
     provider_parts = list(
         src_models.ProviderPart.objects.filter(master_part=part)
+        .exclude(is_discontinued=True, provider__kind__in=src_constants.direct_brand_kind_values())
         .select_related("provider")
         .prefetch_related("inventory", "company_pricing")
     )
@@ -638,7 +717,9 @@ def get_part_detail(
             # Flagged "all": every connection a visible space uses is a feed; the row reads from the best one.
             feeds, row_cp, _picked = _pick_all_mode_connection(
                 all_mode_candidates.get(pp.provider_id, []),
-                lambda cp: _feed_cost_and_stock(pp, inv_obj, cp.company_id),
+                lambda cp: _feed_cost_and_stock(
+                    pp, inv_obj, cp.company_id, direct_brands_services.pricing_company_id(cp)
+                ),
             )
             company_provider_objs.pop(pp.provider_id, None)
             company_provider_map.pop(pp.provider_id, None)
@@ -766,6 +847,9 @@ def get_part_detail(
                     else None
                 ),
             },
+            "direct_brand": bool((src_constants.catalog_entry_for_kind(pp.provider.kind) or {}).get("direct_brand"))
+            if pp.provider
+            else False,
             "is_discontinued": pp.is_discontinued,
             "is_special_order": pp.is_special_order,
             "inventory": None,
@@ -779,6 +863,7 @@ def get_part_detail(
             # Prices and ATD stock are read with the connection's own company: the real company for every
             # unflagged connection, a feed tenant for a space's own feed.
             pricing_company_id = company_provider_objs[pp.provider_id].company_id
+            price_company_id = direct_brands_services.pricing_company_id(company_provider_objs[pp.provider_id])
             provider_info["product_details"] = pp.product_details
             if inv_obj:
                 wh_avail = inv_obj.warehouse_availability
@@ -806,7 +891,7 @@ def get_part_detail(
             pricing_row = None
             if company_id is not None:
                 for p in pp.company_pricing.all():
-                    if p.company_id == pricing_company_id:
+                    if p.company_id == price_company_id:
                         pricing_row = p
                         break
             if pricing_row:
@@ -836,6 +921,11 @@ def get_part_detail(
         )
     )
 
+    (
+        base["direct_brand_line"],
+        base["direct_brand_fitments"],
+        base["direct_brand_content"],
+    ) = _direct_brand_line_and_fitments(provider_parts)
     base["provider_image_urls"] = _get_all_provider_image_urls()
     base["providers"] = providers_data
     return base
@@ -923,27 +1013,32 @@ def get_parts_bulk_pricing(
     for cp in connections.by_provider.values():
         if not (cp.credentials or {}).get("feed"):
             continue
-        pricing_company_by_provider[cp.provider_id] = cp.company_id
+        pricing_company_by_provider[cp.provider_id] = direct_brands_services.pricing_company_id(cp)
         (paused_provider_ids if cp.paused_at is not None else connected_provider_ids).add(cp.provider_id)
-    pricing_company_ids = set(pricing_company_by_provider.values())
+    pricing_company_ids = {cid for cid in pricing_company_by_provider.values() if cid is not None}
     for provider_id, candidates in (connections.candidates or {}).items():
         for cp, _spaces in candidates:
             if not (cp.credentials or {}).get("feed"):
                 continue
             if cp.paused_at is None:
                 connected_provider_ids.add(provider_id)
-                pricing_company_ids.add(cp.company_id)
+                cost_company_id = direct_brands_services.pricing_company_id(cp)
+                if cost_company_id is not None:
+                    pricing_company_ids.add(cost_company_id)
             else:
                 paused_provider_ids.add(provider_id)
     # A distributor with a usable feed is connected; the paused ones only lock a row that has none.
     paused_provider_ids -= connected_provider_ids
 
     provider_parts = list(
-        src_models.ProviderPart.objects.filter(master_part_id__in=ids).values(
+        src_models.ProviderPart.objects.filter(master_part_id__in=ids)
+        .exclude(is_discontinued=True, provider__kind__in=src_constants.direct_brand_kind_values())
+        .values(
             "id",
             "master_part_id",
             "provider_id",
             "provider__name",
+            "provider__kind",
             "provider__kind_name",
         )
     )
@@ -970,8 +1065,12 @@ def get_parts_bulk_pricing(
         ).values("provider_part_id", "warehouse_total_qty", "warehouse_availability")
     }
 
-    def _stock(pp: dict, stock_company_id: int) -> int:
-        qty, wh_avail = qty_by_provider_part_id.get(pp["id"]) or (0, None)
+    def _stock(pp: dict, stock_company_id: int) -> typing.Optional[int]:
+        inventory = qty_by_provider_part_id.get(pp["id"])
+        if inventory is None and (src_constants.catalog_entry_for_kind(pp["provider__kind"]) or {}).get("direct_brand"):
+            # A direct brand with no inventory row has not reported stock yet: unknown, not zero.
+            return None
+        qty, wh_avail = inventory or (0, None)
         qty = qty or 0
         if pp["provider__kind_name"] == "ATD":
             _, atd_total = _atd_company_inventory(wh_avail, stock_company_id)
@@ -987,9 +1086,9 @@ def get_parts_bulk_pricing(
             feeds, row_cp, picked = _pick_all_mode_connection(
                 connections.candidates.get(pp["provider_id"], []),
                 lambda cp: (
-                    cost_by_provider_part_id.get((pp["id"], cp.company_id)),
+                    cost_by_provider_part_id.get((pp["id"], direct_brands_services.pricing_company_id(cp))),
                     _stock(pp, cp.company_id),
-                    _stock(pp, cp.company_id) > 0,
+                    (_stock(pp, cp.company_id) or 0) > 0,
                 ),
             )
             connected = picked is not None
@@ -1003,7 +1102,9 @@ def get_parts_bulk_pricing(
             stock_company_id = pricing_company_by_provider.get(pp["provider_id"], company_id)
             cost = cost_by_provider_part_id.get((pp["id"], stock_company_id)) if connected else None
             qty = _stock(pp, stock_company_id)
-        in_stock = qty > 0
+        in_stock = (qty or 0) > 0
+        direct_brand = bool((src_constants.catalog_entry_for_kind(pp["provider__kind"]) or {}).get("direct_brand"))
+        hide_stock = locked or (direct_brand and not connected)
         entry = result[mpid]
         row = {
             "provider_id": pp["provider_id"],
@@ -1012,15 +1113,17 @@ def get_parts_bulk_pricing(
             "connected": connected,
             "locked": locked,
             "cost": float(cost) if cost is not None else None,
-            "in_stock": None if locked else in_stock,
-            "warehouse_total_qty": None if locked else qty,
+            "direct_brand": direct_brand,
+            # A direct brand's stock is shown only to shops with access; before any stock file it is unknown (None).
+            "in_stock": None if hide_stock or qty is None else in_stock,
+            "warehouse_total_qty": None if hide_stock else qty,
         }
         if feeds is not None:
             row["feeds"] = feeds
         entry["providers"].append(row)
         if cost is None:
             continue
-        candidate_key = (0 if in_stock else 1, float(cost), -qty)
+        candidate_key = (0 if in_stock else 1, float(cost), -(qty or 0))
         if mpid not in best_key_by_mpid or candidate_key < best_key_by_mpid[mpid]:
             best_key_by_mpid[mpid] = candidate_key
             entry["best_cost"] = float(cost)

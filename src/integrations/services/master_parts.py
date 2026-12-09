@@ -28,6 +28,7 @@ from src.integrations.services import randys as randys_services
 from src.integrations.services import wps as wps_services
 from src.integrations.utils import images as image_utils
 from src.integrations.utils import master_part_matching as mp_matching
+from src.integrations.utils.fitment_writes import upsert_master_part_fitments
 from src.integrations.services.vossen import dealer_cost_from_price as vossen_dealer_cost_from_price
 from src.integrations.services.wheelpros import dealer_cost_from_msrp
 
@@ -3640,8 +3641,7 @@ def sync_master_part_fitments_from_thoroughbred() -> None:
             to_upsert = _dedupe_master_part_fitments_for_upsert(
                 to_upsert, context="Thoroughbred fitment batch={}".format(batch_num)
             )
-            pgbulk.upsert(
-                src_models.MasterPartFitment,
+            upsert_master_part_fitments(
                 to_upsert,
                 unique_fields=[
                     "master_part", "year_start", "year_end", "make", "model",
@@ -3946,8 +3946,7 @@ def sync_master_part_fitments_from_rough_country() -> None:
                 to_upsert = _dedupe_master_part_fitments_for_upsert(
                     to_upsert, context="Rough Country fitment batch={}".format(batch_num)
                 )
-                pgbulk.upsert(
-                    src_models.MasterPartFitment,
+                upsert_master_part_fitments(
                     to_upsert,
                     unique_fields=[
                         "master_part", "year_start", "year_end", "make", "model",
@@ -4152,8 +4151,7 @@ def sync_master_part_fitments_from_turn14_vcdb() -> None:
                 to_upsert = _dedupe_master_part_fitments_for_upsert(
                     to_upsert, context="Turn14 VCdb fitment [{}] batch={}".format(worker_label, batch_num)
                 )
-                pgbulk.upsert(
-                    src_models.MasterPartFitment,
+                upsert_master_part_fitments(
                     to_upsert,
                     unique_fields=[
                         "master_part", "year_start", "year_end", "make", "model",
@@ -4344,8 +4342,7 @@ def sync_master_part_fitments_from_pace_catalog_vcdb(
             to_upsert = _dedupe_master_part_fitments_for_upsert(
                 to_upsert, context="PaceCatalog VCdb fitment batch={}".format(batch_num)
             )
-            pgbulk.upsert(
-                src_models.MasterPartFitment,
+            upsert_master_part_fitments(
                 to_upsert,
                 unique_fields=[
                     "master_part", "year_start", "year_end", "make", "model",
@@ -15609,8 +15606,7 @@ def sync_master_part_fitments_from_sb() -> None:
                 to_upsert = _dedupe_master_part_fitments_for_upsert(
                     to_upsert, context="S&B fitment batch={}".format(batch_num)
                 )
-                pgbulk.upsert(
-                    src_models.MasterPartFitment,
+                upsert_master_part_fitments(
                     to_upsert,
                     unique_fields=[
                         "master_part", "year_start", "year_end", "make", "model",
@@ -15833,6 +15829,24 @@ def sync_derived_from_sb(*, reindex_meilisearch: bool = False, skip_master_parts
     logger.info("{} Completed S&B-only derived sync.".format(_LOG_PREFIX))
 
 
+def sync_derived_from_demon() -> typing.List[str]:
+    """
+    Propagate Demon's raw tables (DirectBrandPart / DirectBrandFitment) into MasterPart, ProviderPart,
+    ProviderPartInventory, the house company's ProviderPartCompanyPricing and MasterPartFitment, under the shared-brand
+    ownership rules (see src.integrations.services.demon). The house price is written in this same call, right after
+    the ProviderPart upsert, so there is no separate pricing step and no per-company pricing job for Demon.
+    Returns the summary lines.
+    """
+    from src.integrations.services import demon as demon_services
+
+    logger.info("{} Starting Demon derived sync.".format(_LOG_PREFIX))
+    lines = demon_services.propagate_demon()
+    for line in lines:
+        logger.info("{} Demon: {}".format(_LOG_PREFIX, line))
+    logger.info("{} Completed Demon derived sync.".format(_LOG_PREFIX))
+    return lines
+
+
 def sync_all_master_parts() -> None:
     """
     Run each distributor's derived sync in order (master + provider parts, then inventory, then pricing
@@ -15971,6 +15985,7 @@ def sync_all_master_parts_global() -> None:
         ("tristate", lambda: sync_derived_from_tristate(skip_pricing=True)),
         ("allpro", lambda: sync_derived_from_allpro(skip_pricing=True)),
         ("sb", lambda: sync_derived_from_sb(skip_pricing=True)),
+        ("demon", lambda: sync_derived_from_demon()),
         ("atd", lambda: sync_derived_from_atd(skip_pricing=True)),
         ("thoroughbred", lambda: sync_derived_from_thoroughbred(skip_pricing=True)),
         ("xdp", lambda: sync_derived_from_xdp(skip_pricing=True)),
@@ -17439,8 +17454,7 @@ def sync_master_part_fitments_from_xdp() -> None:
             to_upsert = _dedupe_master_part_fitments_for_upsert(
                 to_upsert, context="XDP fitment batch={}".format(batch_num)
             )
-            pgbulk.upsert(
-                src_models.MasterPartFitment,
+            upsert_master_part_fitments(
                 to_upsert,
                 unique_fields=[
                     "master_part", "year_start", "year_end", "make", "model",
@@ -18004,8 +18018,7 @@ def sync_master_part_fitments_from_randys() -> None:
             to_upsert = _dedupe_master_part_fitments_for_upsert(
                 to_upsert, context="RANDYS fitment batch={}".format(batch_num)
             )
-            pgbulk.upsert(
-                src_models.MasterPartFitment,
+            upsert_master_part_fitments(
                 to_upsert,
                 unique_fields=[
                     "master_part", "year_start", "year_end", "make", "model",

@@ -13,6 +13,7 @@ from django import http, views
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
 
+from src.api.services import direct_brands as direct_brands_services
 from src.api.services import tire_search as tire_search_services
 from src.api.services import wheel_search as wheel_search_services
 from src.audit import parts as audit_parts
@@ -129,6 +130,9 @@ class SearchView(views.View):
                 user_id=request.user.id if request.user else None,
                 action="search",
                 search_query=(body.get("q") or "")[:512] or None,
+                direct_brand_provider_id=direct_brands_services.direct_brand_provider_id_for_results(
+                    payload.get("results")
+                ),
             )
 
         return _json(payload)

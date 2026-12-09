@@ -7,12 +7,11 @@ import typing
 
 import simplejson
 from django import http, views
-from django.views.decorators.csrf import csrf_exempt
 from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_exempt
 
 from common import exceptions as common_exceptions
 from common import utils as common_utils
-
 from src import models as src_models
 from src.api.schemas import company_settings as company_settings_schema
 from src.api.services import billing as billing_services
@@ -140,6 +139,8 @@ class CompanySettingsView(views.View):
             city=validated.get("city"),
             postal_code=validated.get("postal_code"),
             tax_id=validated.get("tax_id"),
+            phone=validated.get("phone"),
+            website=validated.get("website"),
         )
         if data is None:
             return _json_response({"message": "Company not found"}, status=404)

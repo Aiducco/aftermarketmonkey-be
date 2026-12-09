@@ -9,6 +9,7 @@ from django.db import transaction
 from src import models as src_models
 from src.api.services import billing as billing_services
 from src.api.services import feature_flags as feature_flags_services
+from src.api.services import lanyard, lanyard_certificates
 from src.api.services import spaces as spaces_services
 
 logger = logging.getLogger(__name__)
@@ -105,6 +106,8 @@ def get_company_settings(company_id: int, user) -> dict | None:
         "city": company.city,
         "postal_code": company.postal_code,
         "tax_id": company.tax_id,
+        "phone": company.phone,
+        "website": company.website,
         "is_admin": profile.is_company_admin,
     }
 
@@ -119,8 +122,10 @@ def update_company_settings(
     city: str | None = None,
     postal_code: str | None = None,
     tax_id: str | None = None,
+    phone: str | None = None,
+    website: str | None = None,
 ) -> dict | None:
-    """Update company. User must be company admin."""
+    """Update company. User must be company admin. Phone and website are shared with Lanyard's Business section."""
     ok, err = _is_company_admin(user, company_id)
     if not ok:
         return None
@@ -144,6 +149,10 @@ def update_company_settings(
         company.postal_code = postal_code.strip() or None
     if tax_id is not None:
         company.tax_id = tax_id.strip() or None
+    if phone is not None:
+        company.phone = phone.strip() or None
+    if website is not None:
+        company.website = website.strip() or None
     company.save()
 
     return get_company_settings(company_id, user)
@@ -368,8 +377,14 @@ def update_company_user_role(
         if admin_count <= 1:
             return "Cannot remove the last company admin"
 
+    was_admin = profile.is_company_admin
     profile.is_company_admin = is_company_admin
     profile.save()
+    if was_admin and not is_company_admin:
+        # Resale certificates they signed for the company need an owner or admin to sign them again.
+        lanyard_certificates.signer_lost_authority(company_id, target_user_id, admin_user)
+    if was_admin != is_company_admin:
+        lanyard.on_members_changed(company_id)  # who can act for the shop's Lanyard (Level 1)
 
     return {
         "id": profile.user_id,
@@ -413,6 +428,8 @@ def remove_company_user(
     profile.save()
     # Space rows belong to the company the profile left.
     profile.spaces.clear()
+    lanyard_certificates.signer_lost_authority(company_id, target_user_id, admin_user)
+    lanyard.on_members_changed(company_id)  # who can act for the shop's Lanyard (Level 1)
 
     return None
 

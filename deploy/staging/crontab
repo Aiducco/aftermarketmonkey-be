@@ -13,3 +13,12 @@ LOG=/home/deploy/logs
 0  7 * * *  $DC exec -T app python manage.py index_tires_meilisearch --rebuild >> $LOG/index_tires.log 2>&1
 15 7 * * *  $DC exec -T app python manage.py index_wheels_meilisearch --rebuild >> $LOG/index_wheels.log 2>&1
 30 7 * * *  $DC exec -T app python manage.py demote_expired_trials       >> $LOG/demote_expired_trials.log 2>&1
+45 7 * * *  $DC exec -T app python manage.py lanyard_certificates_daily  >> $LOG/lanyard_certificates_daily.log 2>&1
+0  8 * * *  $DC exec -T app python manage.py refresh_lanyard_levels      >> $LOG/refresh_lanyard_levels.log 2>&1
+15 8 * * *  $DC exec -T app python manage.py lanyard_rechecks            >> $LOG/lanyard_rechecks.log 2>&1
+# Lanyard sanctions: the Treasury SDN list, then every submitted shop screened (CR-9); weekly, Mondays
+30 7 * * 1  $DC exec -T app python manage.py lanyard_ofac_refresh        >> $LOG/lanyard_ofac_refresh.log 2>&1
+# Lanyard trade history: new supplier email from connected Gmail mailboxes; every 15 minutes
+*/15 * * * *  $DC exec -T app python manage.py sync_lanyard_email        >> $LOG/sync_lanyard_email.log 2>&1
+# Inbound direct-brand email (Resend webhook rows -> file store); every 10 minutes
+*/10 * * * *  $DC exec -T app python manage.py process_inbound_emails     >> $LOG/process_inbound_emails.log 2>&1

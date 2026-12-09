@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta http-equiv="X-UA-Compatible" content="IE=edge" />
+<title>AftermarketScout</title>
+<!--[if mso]>
+<noscript>
+<xml>
+<o:OfficeDocumentSettings>
+<o:PixelsPerInch>96</o:PixelsPerInch>
+</o:OfficeDocumentSettings>
+</xml>
+</noscript>
+<![endif]-->
+<style>
+  body, table, td, a { -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%; }
+  table, td { mso-table-lspace: 0pt; mso-table-rspace: 0pt; }
+  img { -ms-interpolation-mode: bicubic; border: 0; height: auto; line-height: 100%; outline: none; text-decoration: none; }
+  body { margin: 0; padding: 0; width: 100% !important; height: 100% !important; }
+  a { text-decoration: none; }
+
+  @media only screen and (max-width: 600px) {
+    .container { width: 100% !important; }
+    .stack { display: block !important; width: 100% !important; }
+    .px { padding-left: 20px !important; padding-right: 20px !important; }
+  }
+</style>
+</head>
+<body style="margin:0; padding:0; background-color:#F5EFE8; font-family:'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;">
+
+<span style="display:none; font-size:1px; color:#F5EFE8; line-height:1px; max-height:0; max-width:0; opacity:0; overflow:hidden;">
+  {{ subject }} &nbsp;&#8203;&#847; &#8203;&#847; &#8203;&#847; &#8203;&#847;
+</span>
+
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#F5EFE8;">
+  <tr>
+    <td align="center" style="padding:32px 16px;">
+
+      <table role="presentation" class="container" width="600" cellpadding="0" cellspacing="0" border="0" style="width:600px; max-width:600px;">
+
+        <!-- Card -->
+        <tr>
+          <td style="background-color:#FFFFFF; border-radius:12px; padding:32px 40px; font-size:15px; line-height:24px; color:#4A4F5A;">
+            <div style="font-size:19px; font-weight:700; color:#1A1E27; padding-bottom:12px;">{{ subject }}</div>
+            {% for line in lines %}<div>{{ line }}</div>
+            {% endfor %}
+          </td>
+        </tr>
+
+        <tr>
+          <td align="center" style="padding:24px 20px 8px 20px; font-size:12px; line-height:18px; color:#A3A8B0;">
+            AftermarketScout &middot; direct brands staff notice
+          </td>
+        </tr>
+
+      </table>
+
+    </td>
+  </tr>
+</table>
+
+</body>
+</html>

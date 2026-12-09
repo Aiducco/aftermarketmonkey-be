@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.contrib import admin
 from django.urls import include, path
 
@@ -25,6 +26,21 @@ from src.api.views.admin import (
     AdminSpaceAllowanceView,
     AdminUnpauseIntegrationView,
 )
+from src.api.views.admin_lanyard import (
+    AdminLanyardCaseView,
+    AdminLanyardCertificatePdfView,
+    AdminLanyardChannelView,
+    AdminLanyardCheckRerunView,
+    AdminLanyardCheckView,
+    AdminLanyardFlagView,
+    AdminLanyardNotVerifiedView,
+    AdminLanyardQueueView,
+    AdminLanyardRequestCloseView,
+    AdminLanyardRequestsView,
+    AdminLanyardTemplatePdfView,
+    AdminLanyardTemplatesView,
+    AdminLanyardTemplateView,
+)
 from src.api.views.apollo import ApolloPhoneWebhookView
 from src.api.views.authentication import ChangePasswordView, LoginView
 from src.api.views.billing import (
@@ -50,6 +66,24 @@ from src.api.views.company_settings import (
     DeleteCompanyDataView,
     ProfileView,
 )
+from src.api.views.direct_brands import (
+    BrandPortalActivityView,
+    BrandPortalAlertsView,
+    BrandPortalCertificatePdfView,
+    BrandPortalCertificatesView,
+    BrandPortalCertificatesZipView,
+    BrandPortalRequestActionView,
+    BrandPortalRequestAskView,
+    BrandPortalRequestLanyardView,
+    BrandPortalRequestsView,
+    BrandPortalRequestView,
+    BrandPortalSettingsView,
+    DirectBrandCatalogView,
+    DirectBrandRequestAccessView,
+    DirectBrandShareView,
+)
+from src.api.views.features import FeaturesView
+from src.api.views.inbound_email import ResendInboundWebhookView
 from src.api.views.integrations import (
     BrandsWithProvidersView,
     CompanyDestinationDetailView,
@@ -67,6 +101,53 @@ from src.api.views.integrations import (
     ProviderConnectionView,
     ProviderConnectView,
     ProvidersCatalogView,
+)
+from src.api.views.lanyard import (
+    LanyardBrandQuestionReplyView,
+    LanyardBusinessView,
+    LanyardCertificatePdfView,
+    LanyardCertificatePreviewView,
+    LanyardCertificateRevokeView,
+    LanyardCertificateSignedCopyView,
+    LanyardCertificateSignView,
+    LanyardCertificatesView,
+    LanyardChannelsView,
+    LanyardConnectionsView,
+    LanyardControlHelpView,
+    LanyardControlOptionsView,
+    LanyardControlStartView,
+    LanyardControlVerifyView,
+    LanyardDocumentFileView,
+    LanyardDocumentsView,
+    LanyardDocumentView,
+    LanyardEmailCallbackView,
+    LanyardEmailConfirmView,
+    LanyardEmailConnectView,
+    LanyardEmailDisconnectView,
+    LanyardEmailResendView,
+    LanyardEmailSenderExcludeView,
+    LanyardEmailSendersView,
+    LanyardFactsView,
+    LanyardFileView,
+    LanyardLevelsView,
+    LanyardLocationListingView,
+    LanyardLocationsView,
+    LanyardLocationView,
+    LanyardPeopleView,
+    LanyardPersonView,
+    LanyardPlacesAutocompleteView,
+    LanyardProfileView,
+    LanyardRelatedDecideView,
+    LanyardRelatedItemView,
+    LanyardRelatedView,
+    LanyardRequestReplyView,
+    LanyardShareRevokeView,
+    LanyardSharesView,
+    LanyardSubmitView,
+    LanyardTaxDetailsView,
+    LanyardTradeView,
+    LanyardWebsiteCodeView,
+    LanyardWebsiteConfirmView,
 )
 from src.api.views.onboarding import (
     CompanyDetailsView,
@@ -140,6 +221,7 @@ from src.api.views.support import SupportTicketsView
 from src.api.views.turn14_locations import Turn14LocationsView
 
 urlpatterns = [
+    path("features/", FeaturesView.as_view(), name="features"),
     path("auth/login/", LoginView.as_view(), name="login"),
     path(
         "onboarding/register/",
@@ -702,4 +784,350 @@ urlpatterns = [
         ApolloPhoneWebhookView.as_view(),
         name="apollo_phone_webhook",
     ),
+    path(
+        "direct-brands/catalog/",
+        DirectBrandCatalogView.as_view(),
+        name="direct_brands_catalog",
+    ),
+    path(
+        "direct-brands/<int:provider_id>/request-access/",
+        DirectBrandRequestAccessView.as_view(),
+        name="direct_brands_request_access",
+    ),
+    path(
+        "direct-brands/<int:provider_id>/share/",
+        DirectBrandShareView.as_view(),
+        name="direct_brands_share",
+    ),
+    path(
+        "brand-portal/requests/",
+        BrandPortalRequestsView.as_view(),
+        name="brand_portal_requests",
+    ),
+    path(
+        "brand-portal/requests/<int:request_id>/",
+        BrandPortalRequestView.as_view(),
+        name="brand_portal_request",
+    ),
+    path(
+        "brand-portal/requests/<int:request_id>/lanyard/",
+        BrandPortalRequestLanyardView.as_view(),
+        name="brand_portal_request_lanyard",
+    ),
+    path(
+        "brand-portal/requests/<int:request_id>/ask/",
+        BrandPortalRequestAskView.as_view(),
+        name="brand_portal_request_ask",
+    ),
+    path(
+        "brand-portal/requests/<int:request_id>/approve/",
+        BrandPortalRequestActionView.as_view(),
+        {"action": "approve"},
+        name="brand_portal_request_approve",
+    ),
+    path(
+        "brand-portal/requests/<int:request_id>/decline/",
+        BrandPortalRequestActionView.as_view(),
+        {"action": "decline"},
+        name="brand_portal_request_decline",
+    ),
+    path(
+        "brand-portal/requests/<int:request_id>/revoke/",
+        BrandPortalRequestActionView.as_view(),
+        {"action": "revoke"},
+        name="brand_portal_request_revoke",
+    ),
+    path(
+        "brand-portal/settings/",
+        BrandPortalSettingsView.as_view(),
+        name="brand_portal_settings",
+    ),
+    path(
+        "brand-portal/activity/",
+        BrandPortalActivityView.as_view(),
+        name="brand_portal_activity",
+    ),
+    path(
+        "brand-portal/alerts/",
+        BrandPortalAlertsView.as_view(),
+        name="brand_portal_alerts",
+    ),
+    path(
+        "brand-portal/alerts/read/",
+        BrandPortalAlertsView.as_view(),
+        name="brand_portal_alerts_read",
+    ),
+    path(
+        "brand-portal/certificates/",
+        BrandPortalCertificatesView.as_view(),
+        name="brand_portal_certificates",
+    ),
+    path(
+        "brand-portal/certificates/zip/",
+        BrandPortalCertificatesZipView.as_view(),
+        name="brand_portal_certificates_zip",
+    ),
+    path(
+        "brand-portal/certificates/<int:certificate_id>/pdf/",
+        BrandPortalCertificatePdfView.as_view(),
+        name="brand_portal_certificate_pdf",
+    ),
+    path(
+        "inbound-email/resend/",
+        ResendInboundWebhookView.as_view(),
+        name="inbound_email_resend",
+    ),
+    path(
+        "lanyard/",
+        LanyardProfileView.as_view(),
+        name="lanyard_profile",
+    ),
+    path(
+        "lanyard/business/",
+        LanyardBusinessView.as_view(),
+        name="lanyard_business",
+    ),
+    path(
+        "lanyard/tax-details/",
+        LanyardTaxDetailsView.as_view(),
+        name="lanyard_tax_details",
+    ),
+    path("lanyard/certificates/", LanyardCertificatesView.as_view(), name="lanyard_certificates"),
+    path(
+        "lanyard/certificates/preview/",
+        LanyardCertificatePreviewView.as_view(),
+        name="lanyard_certificates_preview",
+    ),
+    path("lanyard/certificates/sign/", LanyardCertificateSignView.as_view(), name="lanyard_certificates_sign"),
+    path(
+        "lanyard/certificates/<int:certificate_id>/pdf/",
+        LanyardCertificatePdfView.as_view(),
+        name="lanyard_certificate_pdf",
+    ),
+    path(
+        "lanyard/certificates/<int:certificate_id>/signed-copy/",
+        LanyardCertificateSignedCopyView.as_view(),
+        name="lanyard_certificate_signed_copy",
+    ),
+    path(
+        "lanyard/certificates/<int:certificate_id>/revoke/",
+        LanyardCertificateRevokeView.as_view(),
+        name="lanyard_certificate_revoke",
+    ),
+    path(
+        "lanyard/places/autocomplete/",
+        LanyardPlacesAutocompleteView.as_view(),
+        name="lanyard_places_autocomplete",
+    ),
+    path(
+        "lanyard/locations/",
+        LanyardLocationsView.as_view(),
+        name="lanyard_locations",
+    ),
+    path(
+        "lanyard/people/",
+        LanyardPeopleView.as_view(),
+        name="lanyard_people",
+    ),
+    path(
+        "lanyard/people/<int:person_id>/",
+        LanyardPersonView.as_view(),
+        name="lanyard_person",
+    ),
+    path("lanyard/facts/", LanyardFactsView.as_view(), name="lanyard_facts"),
+    path("lanyard/channels/", LanyardChannelsView.as_view(), name="lanyard_channels"),
+    path("lanyard/related/", LanyardRelatedView.as_view(), name="lanyard_related"),
+    path("lanyard/related/<int:link_id>/", LanyardRelatedItemView.as_view(), name="lanyard_related_item"),
+    path(
+        "lanyard/related/<int:link_id>/confirm/",
+        LanyardRelatedDecideView.as_view(confirm=True),
+        name="lanyard_related_confirm",
+    ),
+    path(
+        "lanyard/related/<int:link_id>/decline/",
+        LanyardRelatedDecideView.as_view(confirm=False),
+        name="lanyard_related_decline",
+    ),
+    path("lanyard/control/options/", LanyardControlOptionsView.as_view(), name="lanyard_control_options"),
+    path("lanyard/control/start/", LanyardControlStartView.as_view(), name="lanyard_control_start"),
+    path("lanyard/control/verify/", LanyardControlVerifyView.as_view(), name="lanyard_control_verify"),
+    path("lanyard/control/help/", LanyardControlHelpView.as_view(), name="lanyard_control_help"),
+    path("lanyard/levels/", LanyardLevelsView.as_view(), name="lanyard_levels"),
+    path("lanyard/email/resend/", LanyardEmailResendView.as_view(), name="lanyard_email_resend"),
+    path("lanyard/email/confirm/", LanyardEmailConfirmView.as_view(), name="lanyard_email_confirm"),
+    path(
+        "lanyard/website/code/",
+        LanyardWebsiteCodeView.as_view(),
+        name="lanyard_website_code",
+    ),
+    path(
+        "lanyard/website/confirm/",
+        LanyardWebsiteConfirmView.as_view(),
+        name="lanyard_website_confirm",
+    ),
+    path(
+        "lanyard/locations/<int:location_id>/",
+        LanyardLocationView.as_view(),
+        name="lanyard_location",
+    ),
+    path(
+        "lanyard/locations/<int:location_id>/listing/",
+        LanyardLocationListingView.as_view(),
+        name="lanyard_location_listing",
+    ),
+    path(
+        "lanyard/documents/",
+        LanyardDocumentsView.as_view(),
+        name="lanyard_documents",
+    ),
+    path(
+        "lanyard/documents/<int:document_id>/",
+        LanyardDocumentView.as_view(),
+        name="lanyard_document",
+    ),
+    path(
+        "lanyard/documents/<int:document_id>/file/",
+        LanyardDocumentFileView.as_view(),
+        name="lanyard_document_file",
+    ),
+    path(
+        "lanyard/files/<str:token>/",
+        LanyardFileView.as_view(),
+        name="lanyard_file",
+    ),
+    path(
+        "lanyard/submit/",
+        LanyardSubmitView.as_view(),
+        name="lanyard_submit",
+    ),
+    path(
+        "lanyard/requests/<int:request_id>/reply/",
+        LanyardRequestReplyView.as_view(),
+        name="lanyard_request_reply",
+    ),
+    path("lanyard/shares/", LanyardSharesView.as_view(), name="lanyard_shares"),
+    path(
+        "lanyard/shares/<int:provider_id>/revoke/",
+        LanyardShareRevokeView.as_view(),
+        name="lanyard_share_revoke",
+    ),
+    path(
+        "lanyard/brand-questions/<int:question_id>/reply/",
+        LanyardBrandQuestionReplyView.as_view(),
+        name="lanyard_brand_question_reply",
+    ),
+    path(
+        "lanyard/connections/",
+        LanyardConnectionsView.as_view(),
+        name="lanyard_connections",
+    ),
+    path(
+        "lanyard/email/connect/",
+        LanyardEmailConnectView.as_view(),
+        name="lanyard_email_connect",
+    ),
+    path(
+        "lanyard/email/google/callback/",
+        LanyardEmailCallbackView.as_view(),
+        name="lanyard_email_google_callback",
+    ),
+    path(
+        "lanyard/email/disconnect/",
+        LanyardEmailDisconnectView.as_view(),
+        name="lanyard_email_disconnect",
+    ),
+    path(
+        "lanyard/email/senders/",
+        LanyardEmailSendersView.as_view(),
+        name="lanyard_email_senders",
+    ),
+    path(
+        "lanyard/email/senders/exclude/",
+        LanyardEmailSenderExcludeView.as_view(),
+        name="lanyard_email_sender_exclude",
+    ),
+    path(
+        "lanyard/trade/",
+        LanyardTradeView.as_view(),
+        name="lanyard_trade",
+    ),
+    path(
+        "admin/lanyard/",
+        AdminLanyardQueueView.as_view(),
+        name="admin_lanyard_queue",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/",
+        AdminLanyardCaseView.as_view(),
+        name="admin_lanyard_case",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/checks/<int:check_id>/",
+        AdminLanyardCheckView.as_view(),
+        name="admin_lanyard_check",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/checks/<int:check_id>/rerun/",
+        AdminLanyardCheckRerunView.as_view(),
+        name="admin_lanyard_check_rerun",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/requests/",
+        AdminLanyardRequestsView.as_view(),
+        name="admin_lanyard_requests",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/requests/<int:request_id>/close/",
+        AdminLanyardRequestCloseView.as_view(),
+        name="admin_lanyard_request_close",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/not-verified/",
+        AdminLanyardNotVerifiedView.as_view(),
+        name="admin_lanyard_not_verified",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/channels/<int:channel_id>/",
+        AdminLanyardChannelView.as_view(),
+        name="admin_lanyard_channel",
+    ),
+    path(
+        "admin/lanyard/<int:profile_id>/flags/<int:flag_id>/",
+        AdminLanyardFlagView.as_view(),
+        name="admin_lanyard_flag",
+    ),
+    path(
+        "admin/lanyard/certificate-templates/",
+        AdminLanyardTemplatesView.as_view(),
+        name="admin_lanyard_certificate_templates",
+    ),
+    path(
+        "admin/lanyard/certificate-templates/<int:template_id>/",
+        AdminLanyardTemplateView.as_view(),
+        name="admin_lanyard_certificate_template",
+    ),
+    path(
+        "admin/lanyard/certificate-templates/<int:template_id>/pdf/",
+        AdminLanyardTemplatePdfView.as_view(),
+        name="admin_lanyard_certificate_template_pdf",
+    ),
+    path(
+        "admin/lanyard/certificates/<int:certificate_id>/pdf/",
+        AdminLanyardCertificatePdfView.as_view(),
+        name="admin_lanyard_certificate_pdf",
+    ),
 ]
+
+
+def _is_lanyard_route(pattern) -> bool:
+    route = str(pattern.pattern)
+    return (
+        route.startswith(("lanyard/", "admin/lanyard/", "brand-portal/alerts/"))
+        or "/lanyard/" in route
+        or (route.startswith("direct-brands/") and route.endswith("/share/"))
+    )
+
+
+# Lanyard off (production for now): its endpoints don't exist.
+if not settings.LANYARD_ENABLED:
+    urlpatterns = [p for p in urlpatterns if not _is_lanyard_route(p)]

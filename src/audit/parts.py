@@ -11,6 +11,7 @@ def record_part_request(
     action: str,
     search_query: str | None = None,
     master_part_id: int | None = None,
+    direct_brand_provider_id: int | None = None,
 ) -> None:
     """
     Record a part request for audit (e.g. parts search or part detail view).
@@ -29,6 +30,7 @@ def record_part_request(
             action=action,
             search_query=search_query,
             master_part_id=master_part_id,
+            direct_brand_provider_id=direct_brand_provider_id,
         )
     except Exception:
         # Do not fail the request if audit write fails (e.g. log and ignore)

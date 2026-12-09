@@ -26,6 +26,7 @@ from src import enums as src_enums
 from src import models as src_models
 from src.api.services import address as address_services
 from src.api.services import billing as billing_services
+from src.api.services import direct_brands as direct_brands_services
 from src.api.services import spaces as spaces_services
 from src.integrations import credentials as credentials_helper
 from src.integrations.orders import base as order_base
@@ -522,6 +523,11 @@ def _get_company_provider(
             .first()
         )
     if not cp:
+        if direct_brands_services.is_direct_brand_provider(provider_id):
+            raise PurchaseOrderServiceError(
+                "Access to this brand is not active for your company.",
+                error_code=direct_brands_services.ERROR_ACCESS_REQUIRED,
+            )
         raise PurchaseOrderServiceError("This distributor isn't connected for your company.")
     if cp.paused_at is not None:
         # Paused for plan limits (see plan_lifecycle): reuse the plan-limit 402 mapping.
@@ -762,7 +768,7 @@ def _get_or_create_draft(
 
 def _add_or_increment_line_item(
     po: src_models.PurchaseOrder,
-    pricing_company_id: int,
+    pricing_company_id: typing.Optional[int],
     provider_part: src_models.ProviderPart,
     quantity: int,
     kit_source_provider_part: typing.Optional[src_models.ProviderPart] = None,
@@ -773,9 +779,13 @@ def _add_or_increment_line_item(
     add_cart_item) -- shared between adding a single part directly and adding each component of
     an expanded kit, so both go through the identical select_for_update/create-or-increment path.
     """
-    pricing = src_models.ProviderPartCompanyPricing.objects.filter(
-        provider_part=provider_part, company_id=pricing_company_id
-    ).first()
+    pricing = (
+        src_models.ProviderPartCompanyPricing.objects.filter(
+            provider_part=provider_part, company_id=pricing_company_id
+        ).first()
+        if pricing_company_id is not None
+        else None
+    )
     unit_cost = pricing.cost if pricing else None
 
     li = (
@@ -851,6 +861,7 @@ def add_cart_item(
         raise PurchaseOrderServiceError("Quantity must be a positive integer.")
 
     cp = _get_company_provider(company_id, provider_id, scope, space_id)
+    direct_brands_services.require_active_access(cp, master_part_id)
     order_account = _resolve_order_account(cp, order_account_id)
     _ensure_account_in_space(scope, cp, order_account, space_id)
     if order_registry.get_adapter(cp, order_account) is None:
@@ -872,13 +883,13 @@ def add_cart_item(
             for component in kit_components:
                 _add_or_increment_line_item(
                     po,
-                    cp.company_id,
+                    direct_brands_services.pricing_company_id(cp),
                     component.component_part,
                     quantity * component.quantity,
                     kit_source_provider_part=provider_part,
                 )
         else:
-            _add_or_increment_line_item(po, cp.company_id, provider_part, quantity)
+            _add_or_increment_line_item(po, direct_brands_services.pricing_company_id(cp), provider_part, quantity)
 
     return get_cart(company_id, scope)
 
@@ -944,6 +955,7 @@ def set_cart_order_account(
     if not po:
         raise PurchaseOrderServiceError("Cart not found.")
     spaces_services.ensure_visible(scope, po.space_id)
+    direct_brands_services.require_active_access(po.company_provider)
 
     order_account = _resolve_order_account(po.company_provider, order_account_id)
     _ensure_account_in_space(scope, po.company_provider, order_account, po.space_id)
@@ -1684,6 +1696,7 @@ def submit_purchase_order(
     if not po:
         raise PurchaseOrderServiceError("Purchase order not found.")
     spaces_services.ensure_visible(scope, po.space_id)
+    direct_brands_services.require_active_access(po.company_provider)
     _ensure_account_in_space(scope, po.company_provider, po.order_account, po.space_id)
     if ship_method is not None:
         po.ship_method = ship_method
@@ -1799,6 +1812,7 @@ def requote_purchase_order(company_id: int, scope: spaces_services.SpaceScope, p
         )
     if not po.ship_to_address1:
         raise PurchaseOrderServiceError("Purchase order has no ship-to address on file yet — review the cart first.")
+    direct_brands_services.require_active_access(po.company_provider)
     _ensure_account_in_space(scope, po.company_provider, po.order_account, po.space_id)
     quoted_po = purchase_order_jobs.run_quote_synchronously(po.id)
     return _serialize_purchase_order(quoted_po, scope=scope)
@@ -1848,6 +1862,7 @@ def submit_purchase_order_group(
     for group_po in group.purchase_orders.select_related("company_provider", "order_account"):
         spaces_services.ensure_visible(scope, group_po.space_id)
         if group_po.status == src_enums.PurchaseOrderStatus.QUOTED.value:
+            direct_brands_services.require_active_access(group_po.company_provider)
             _ensure_account_in_space(scope, group_po.company_provider, group_po.order_account, group_po.space_id)
     quoted_ids = list(
         group.purchase_orders.filter(status=src_enums.PurchaseOrderStatus.QUOTED.value)
