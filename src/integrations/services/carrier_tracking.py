@@ -709,3 +709,102 @@ def recompute_orders(apply: bool, batch_size: int = 100) -> typing.Dict[str, int
                 result["failed"] += 1
                 logger.exception("{} Recompute failed for {} {}; continuing.".format(_LOG_PREFIX, owner[0], owner[1]))
     return result
+
+
+CATCH_UP_REASONS = ("expired", "delivered")
+
+
+def catch_up_candidates(
+    company_id: int, days: int, now: typing.Optional[datetime.datetime] = None
+) -> typing.List[src_models.OrderPackage]:
+    """Stopped UPS/FedEx boxes of one tracked company that the carrier was never asked about: stopped ``expired``
+    (older than the 30-day window) or ``delivered`` (by the distributor), first seen or shipped within ``days``."""
+    now = now or timezone.now()
+    if not _tracked_company_ids([company_id]):
+        return []
+    since = now - datetime.timedelta(days=days)
+    boxes = src_models.OrderPackage.objects.filter(
+        company_id=company_id,
+        carrier_code__in=registry.tracked_carrier_codes(),
+        carrier_stopped_reason__in=CATCH_UP_REASONS,
+        carrier_checked_at__isnull=True,
+        tracking_number__isnull=False,
+    ).filter(Q(ship_date__gte=since.date()) | Q(ship_date__isnull=True, created_at__gte=since))
+    return [b for b in boxes.order_by("id") if valid_number(b.tracking_number)]
+
+
+def catch_up(company_id: int, days: int, now: typing.Optional[datetime.datetime] = None) -> RunSummary:
+    """One-off: ask the carrier ONCE about each ``catch_up_candidates`` box and write the answer (status, delivered
+    time, scan events), then re-run the owners' rollups. The boxes stay stopped (``apply_result`` stops a delivered
+    box as ``delivered`` and an old one as ``expired``), so the regular run never selects them again. A failed request
+    leaves its boxes unchecked, so running it again retries them. No per-company cap; carrier budgets still apply."""
+    now = now or timezone.now()
+    summary = RunSummary()
+    boxes = catch_up_candidates(company_id, days, now)
+    summary.boxes_selected = len(boxes)
+    groups: typing.Dict[typing.Tuple[str, str], typing.List[src_models.OrderPackage]] = {}
+    for pkg in boxes:
+        groups.setdefault((pkg.carrier_code, _number(pkg)), []).append(pkg)
+    summary.numbers = len(groups)
+    by_carrier: typing.Dict[str, typing.List[str]] = {}
+    for carrier_code, number in groups:
+        by_carrier.setdefault(carrier_code, []).append(number)
+
+    owners_to_roll: typing.Set[typing.Tuple[str, int]] = set()
+    for carrier_code, numbers in by_carrier.items():
+        provider = registry.provider_for(carrier_code)
+        if provider is None or not provider.is_configured():
+            summary.skipped_carriers.append(carrier_code)
+            continue
+        for batch in _chunks(numbers, provider.max_batch):
+            try:
+                results = provider.track(batch)
+                summary.calls += 1
+            except RateBudgetExhausted as e:
+                logger.warning("{} {} budget spent ({}); catch-up stops.".format(_LOG_PREFIX, carrier_code, e.scope))
+                summary.budget_stopped.append(carrier_code)
+                break
+            except Exception as e:
+                summary.failed += len(batch)
+                logger.warning(
+                    "{} catch-up {} call failed for {} number(s): {}".format(
+                        _LOG_PREFIX, carrier_code, len(batch), type(e).__name__
+                    )
+                )
+                if getattr(e, "stops_carrier", False):
+                    summary.carriers_stopped.append(carrier_code)
+                    break
+                continue
+            for number in batch:
+                result = results.get(number)
+                if result is None:
+                    summary.failed += 1
+                    continue
+                if result.status == base.STATUS_NOT_FOUND:
+                    summary.not_found += 1
+                for pkg in groups[(carrier_code, number)]:
+                    reason = pkg.carrier_stopped_reason
+                    try:
+                        with transaction.atomic():
+                            changed, created = apply_result(pkg, provider.key, result, now)
+                            if pkg.carrier_stopped_at is None:
+                                # Distributor-delivered but recent and still moving per the carrier: keep it stopped
+                                # as it was; the distributor's delivered stands.
+                                _stop(pkg, now, reason)
+                    except Exception:
+                        summary.failed += 1
+                        logger.exception("{} Could not store the answer for package_id={}".format(_LOG_PREFIX, pkg.id))
+                        continue
+                    summary.updated += 1
+                    summary.events_created += created
+                    if changed:
+                        owners_to_roll.add(_owner(pkg))
+
+    for owner in sorted(owners_to_roll):
+        try:
+            rerun_rollup(owner, now)
+            summary.rollups += 1
+        except Exception:
+            summary.rollup_failures += 1
+            logger.exception("{} Rollup failed for {} {}; continuing.".format(_LOG_PREFIX, owner[0], owner[1]))
+    return summary
