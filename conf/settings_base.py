@@ -225,6 +225,9 @@ LANYARD_FERNET_KEY = os.environ.get("LANYARD_FERNET_KEY", "")
 LANYARD_TRADE_CURRENT_DAYS = int(os.environ.get("LANYARD_TRADE_CURRENT_DAYS", "90"))
 # CR-11: Level 2 follows the business type (an online store needs no Google listing but a checked main channel; a
 # dropship store's photos can be marked not needed). Off until Step 5 (new shops); on for staging to review.
+# Lanyard on/off for the whole product: off hides it (its API answers 404, GET /api/features/ tells the fe, the Lanyard
+# commands do nothing and direct-brand requests skip its minimum). Off unless set; staging turns it on.
+LANYARD_ENABLED = os.environ.get("LANYARD_ENABLED", "").lower() in ("1", "true", "yes")
 LANYARD_TYPE_LEVELS = os.environ.get("LANYARD_TYPE_LEVELS", "").lower() in ("1", "true", "yes")
 # CR-1 / CR-11: "Confirm you run this business" (control) joins Level 2 for every type. Run lanyard_control_backfill
 # first (existing Level 2 shops keep their level for 30 days while they confirm), then turn it on.

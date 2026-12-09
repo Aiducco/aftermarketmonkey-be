@@ -9,6 +9,7 @@ becomes needs_reconnect (the shop sees Reconnect) and is skipped until the shop 
 
 import logging
 
+from django.conf import settings
 from django.core.management.base import BaseCommand
 
 from src import models as src_models
@@ -24,6 +25,9 @@ class Command(BaseCommand):
         parser.add_argument("--company", type=int, help="Only this company.")
 
     def handle(self, *args, **options):
+        if not settings.LANYARD_ENABLED:
+            self.stdout.write("Lanyard is off (LANYARD_ENABLED); nothing to do.")
+            return
         lanyard.SEND_IN_THREAD = False
         connections = src_models.LanyardEmailConnection.objects.filter(
             status=src_models.LanyardEmailConnection.STATUS_CONNECTED

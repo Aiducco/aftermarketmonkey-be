@@ -38,6 +38,9 @@ class Command(BaseCommand):
         parser.add_argument("--company", type=int, help="Only this company.")
 
     def handle(self, *args, **options):
+        if not settings.LANYARD_ENABLED:
+            self.stdout.write("Lanyard is off (LANYARD_ENABLED); nothing to do.")
+            return
         lanyard.SEND_IN_THREAD = False
         if not options["skip_load"]:
             try:
