@@ -71,3 +71,15 @@ class MailboxDisconnectView(views.View):
             lambda company_id, data: mailbox.disconnect(company_id, request.user, data.get("delete_history", False)),
             read_body=True,
         )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class MailboxSendersView(views.View):
+    """GET /api/integrations/email/senders/ — the suppliers found in the mailbox; POST {key, included} includes or
+    excludes one (exclude also removes what its emails added)."""
+
+    def get(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(request, lambda company_id, data: mailbox.senders(company_id, request.user))
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        return _json_call(request, lambda company_id, data: mailbox.set_sender(company_id, request.user, data), True)

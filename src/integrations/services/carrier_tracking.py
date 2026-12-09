@@ -243,6 +243,24 @@ def reactivate_upgraded(now: datetime.datetime) -> int:
     )
 
 
+def reactivate_undelivered(now: datetime.datetime) -> int:
+    """Boxes stopped ``delivered`` on the distributor's word that the distributor no longer reports delivered (a wrong
+    report it later corrected, e.g. Meyer's DeliveryDate "Unavailable") and the carrier never saw delivered: the stop
+    is cleared, so they are polled again (``expire_old_boxes`` still stops them past the 30-day window)."""
+    return (
+        src_models.OrderPackage.objects.filter(
+            carrier_code__in=registry.tracked_carrier_codes(),
+            carrier_stopped_reason="delivered",
+            carrier_stopped_at__isnull=False,
+            distributor_delivered_at__isnull=True,
+            carrier_delivered_at__isnull=True,
+        )
+        .exclude(distributor_status="delivered")
+        .exclude(carrier_status="delivered")
+        .update(carrier_stopped_at=None, carrier_stopped_reason=None, carrier_next_check_at=None, updated_at=now)
+    )
+
+
 def expire_old_boxes(now: datetime.datetime, summary: RunSummary) -> typing.Set[typing.Tuple[str, int]]:
     """Stop (reason ``expired``) every still-polled UPS/FedEx box of a tracked company that is older than 30 days
     without a delivered signal. Returns the owners whose rollup must be re-run."""
@@ -504,7 +522,10 @@ def rerun_rollup(owner: typing.Tuple[str, int], now: datetime.datetime) -> None:
     else:
         row = src_models.ExternalPurchaseOrder.objects.select_related("company_provider__provider").get(pk=owner_id)
         # None = the stored evidence says nothing (nothing to recompute): complete, never retried forever.
-        order_tracking.apply_external_evidence(row, row.company_provider.provider.kind, now, record_seen=False)
+        if row.source == src_models.ExternalPurchaseOrder.SOURCE_EMAIL:
+            order_tracking.apply_email_evidence(row, now)
+        else:
+            order_tracking.apply_external_evidence(row, row.company_provider.provider.kind, now, record_seen=False)
     owner_kw = {"purchase_order_id": owner_id} if kind == "po" else {"external_purchase_order_id": owner_id}
     src_models.OrderPackage.objects.filter(carrier_changed_at__isnull=False, **owner_kw).update(carrier_changed_at=None)
 
@@ -529,7 +550,7 @@ def run(now: typing.Optional[datetime.datetime] = None, limit: typing.Optional[i
     started = time.monotonic()
     summary = RunSummary()
     owners_to_roll: typing.Set[typing.Tuple[str, int]] = set()
-    for step in (stop_delivered_boxes, stop_not_in_plan, reactivate_upgraded):
+    for step in (stop_delivered_boxes, stop_not_in_plan, reactivate_upgraded, reactivate_undelivered):
         try:
             step(now)
         except Exception:

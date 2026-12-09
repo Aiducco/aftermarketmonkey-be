@@ -27,6 +27,7 @@ ERROR_ADMIN_REQUIRED = "admin_required"
 ERROR_NOT_IN_PLAN = "order_tracking_not_in_plan"
 ERROR_NOT_CONFIGURED = "not_configured"
 ERROR_NOT_CONNECTED = "not_connected"
+ERROR_INVALID = "invalid_payload"
 
 Connection = src_models.MailboxConnection
 
@@ -167,7 +168,8 @@ def finish_connect(code: str | None, state: str | None, error: str | None) -> st
 
 
 def disconnect(company_id: int, user: auth_models.User, delete_history: bool) -> dict:
-    """delete_history is accepted for Part 2 (delete what was read); nothing is read yet, so nothing to delete."""
+    """Stops reading the mailbox and revokes our Google access. delete_history: also delete what was read from it
+    (order_emails.delete_history)."""
     _require_admin_and_plan(user, company_id)
     connection = Connection.objects.filter(company_id=company_id).exclude(status=Connection.STATUS_DISCONNECTED).first()
     if connection is None:
@@ -183,9 +185,46 @@ def disconnect(company_id: int, user: auth_models.User, delete_history: bool) ->
         connection.messages_read = 0
         connection.disconnected_at = timezone.now()
         connection.save()
+        if delete_history:
+            from src.api.services import order_emails
+
+            order_emails.delete_history(company_id)
     if token:
         gmail.revoke(token)
     return _payload(company_id)
+
+
+def senders(company_id: int, user) -> dict:
+    """The suppliers found in the mailbox (order_emails.senders)."""
+    _require_admin_and_plan(user, company_id)
+    from src.api.services import order_emails
+
+    return {"suppliers": [_serialize_supplier(r) for r in order_emails.senders(company_id)]}
+
+
+def set_sender(company_id: int, user, data: dict) -> dict:
+    """{"key": str, "included": bool}: include or exclude one supplier (order_emails.set_supplier_included)."""
+    _require_admin_and_plan(user, company_id)
+    key, included = data.get("key"), data.get("included")
+    if not isinstance(key, str) or not key.strip() or len(key) > 128 or not isinstance(included, bool):
+        raise MailboxError("Invalid payload parameters", ERROR_INVALID, 400)
+    if not Connection.objects.filter(company_id=company_id).exclude(status=Connection.STATUS_DISCONNECTED).exists():
+        raise MailboxError("No mailbox is connected", ERROR_NOT_CONNECTED, 404)
+    from src.api.services import order_emails
+
+    order_emails.set_supplier_included(company_id, key.strip(), included)
+    return senders(company_id, user)
+
+
+def _serialize_supplier(row: dict) -> dict:
+    return {
+        "key": row["key"],
+        "name": row["name"],
+        "emails": row["emails"],
+        "orders": row["orders"],
+        "last_email_at": _iso(row["last_email_at"]),
+        "included": row["included"],
+    }
 
 
 def _refresh_token(connection: Connection) -> str | None:

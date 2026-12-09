@@ -147,10 +147,11 @@ def _summarize_meyer_tracking(
     ever populates DeliveryDate for a delivered Meyer Truck shipment (per its docs) — treated as
     the strongest signal available; otherwise fall back to the earliest parsed DeliveryETA across
     rows (reusing _parse_meyer_delivery, the same ETA-string parsing quote-time already uses) as
-    an in-transit estimate. Meyer never gives an actual ship date, only these two."""
+    an in-transit estimate. Meyer never gives an actual ship date, only these two. DeliveryDate
+    counts only when it is a date: Meyer sends "Unavailable" for a box not delivered yet."""
     if not rows:
         return None, None
-    if any((r.get("DeliveryDate") or "").strip() for r in rows):
+    if any(_meyer_literal_date(r.get("DeliveryDate")) for r in rows):
         return None, "delivered"
     etas = [d for d, _ in (_parse_meyer_delivery(r.get("DeliveryETA")) for r in rows) if d]
     return (min(etas) if etas else None), ("in_transit" if etas else None)
@@ -297,10 +298,13 @@ def _meyer_literal_date(value: typing.Optional[str]) -> typing.Optional[datetime
 
 
 def _meyer_row_delivered(row: typing.Dict[str, typing.Any]) -> bool:
-    """SalesTracking: DeliveryDate is filled for a delivered Meyer Truck shipment, and DeliveryETA reads "Delivered"
-    once a carrier shipment is delivered (confirmed on a live SalesOrderDetail, order C002193454)."""
+    """SalesTracking: DeliveryDate holds a date for a delivered Meyer Truck shipment, and DeliveryETA reads "Delivered"
+    once a carrier shipment is delivered (confirmed on a live SalesOrderDetail, order C002193454). DeliveryDate also
+    reads "Unavailable" on a box not delivered yet (live order C002210100, FedEx label only): only a real date counts.
+    """
     return (
-        bool((row.get("DeliveryDate") or "").strip()) or (row.get("DeliveryETA") or "").strip().lower() == "delivered"
+        _meyer_literal_date(row.get("DeliveryDate")) is not None
+        or (row.get("DeliveryETA") or "").strip().lower() == "delivered"
     )
 
 
