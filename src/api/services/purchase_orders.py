@@ -19,7 +19,7 @@ import typing
 from django.conf import settings
 from django.core.cache import cache
 from django.db import IntegrityError, transaction
-from django.db.models import Count, F, Prefetch
+from django.db.models import Count, F, Prefetch, Q
 from django.utils import timezone as django_timezone
 
 from src import enums as src_enums
@@ -28,22 +28,23 @@ from src.api.services import address as address_services
 from src.api.services import billing as billing_services
 from src.api.services import direct_brands as direct_brands_services
 from src.api.services import spaces as spaces_services
+from src.domain import carriers as carriers_domain
+from src.domain import tracking_state as tracking_state_domain
 from src.integrations import credentials as credentials_helper
 from src.integrations.orders import base as order_base
 from src.integrations.orders import history_registry as order_history_registry
 from src.integrations.orders import raw_response_parsers
 from src.integrations.orders import registry as order_registry
-from src.integrations.services import (
-    confirmed_purchase_order_sync,
-    purchase_order_jobs,
-    purchase_order_pdf,
-)
+from src.integrations.services import confirmed_purchase_order_sync
+from src.integrations.services import order_tracking as order_tracking_services
+from src.integrations.services import purchase_order_jobs, purchase_order_pdf
 
 logger = logging.getLogger(__name__)
 _LOG_PREFIX = "[PURCHASE-ORDERS-API]"
 
 ERROR_MIXED_SPACES = "mixed_spaces"
 ERROR_ORDER_ACCOUNT_NOT_IN_SPACE = "order_account_not_in_space"
+ERROR_ORDER_TRACKING_NOT_IN_PLAN = "order_tracking_not_in_plan"
 
 _REQUIRED_SHIP_TO_FIELDS = ("name", "address1", "city", "state", "postal_code", "country")
 
@@ -430,6 +431,7 @@ def _serialize_purchase_order_list_item(
     distributor_order_status_name: typing.Optional[str] = None,
     fulfillment_channel: str = "api",
     scope: typing.Optional[spaces_services.SpaceScope] = None,
+    tracked: bool = False,
 ) -> typing.Dict:
     """
     Lean row shape for GET /purchase-orders/ (the order-history table) -- exactly the columns
@@ -473,6 +475,8 @@ def _serialize_purchase_order_list_item(
         "submitted_at": po.submitted_at.isoformat() if po.submitted_at else None,
         "created_at": po.created_at.isoformat(),
     }
+    if tracked:
+        row.update(_tracking_row_fields(po))
     return _add_space_fields(row, po.space_id, scope)
 
 
@@ -1375,7 +1379,7 @@ def get_confirmed_purchase_order_detail(
     provider = po.company_provider.provider
     provider_kind = provider.kind
     fulfillment_channel = _po_fulfillment_channel(po)
-    return {
+    detail = {
         "id": po.id,
         "po_internal_number": po.po_number,
         "po_number": order_base.resolve_po_number(po),
@@ -1405,6 +1409,9 @@ def get_confirmed_purchase_order_detail(
             else [_serialize_confirmed_distributor_order(pdo, provider_kind) for pdo in po.distributor_orders.all()]
         ),
     }
+    if _tracking_access(company_id):
+        _add_tracked_confirmed_detail(detail, po, fulfillment_channel)
+    return detail
 
 
 def _parse_status_filter(value: typing.Optional[typing.Union[int, str]]) -> typing.Optional[int]:
@@ -1445,6 +1452,7 @@ def list_purchase_orders(
     scope: spaces_services.SpaceScope,
     status: typing.Optional[typing.Union[int, str]] = None,
     company_provider_id: typing.Optional[int] = None,
+    tracking_state: typing.Optional[str] = None,
 ) -> typing.List[typing.Dict]:
     """Order history: everything that isn't still cart territory (see _cart_queryset) — a
     quote, even a stale one, is never "an order" here on its own, and neither is a failed
@@ -1466,15 +1474,15 @@ def list_purchase_orders(
     columns needed), scoped to only the page's own PO ids, rather than reintroducing that
     prefetch. See _serialize_purchase_order_list_item for exactly what this response shape
     carries."""
+    tracked = _tracking_access(company_id)
     qs = (
-        src_models.PurchaseOrder.objects.filter(company_id=company_id)
-        .exclude(id__in=_cart_queryset(company_id, None).values("id"))
-        .exclude(status=src_enums.PurchaseOrderStatus.DISCARDED.value)
+        _placed_orders_queryset(company_id, scope)
         .select_related("company_provider__provider", "order_account")
         .order_by("-created_at")
     )
-    if scope.enabled:
-        qs = qs.filter(space_id__in=scope.list_space_ids)
+    if tracked:
+        # Untracked plans ignore the parameter so it cannot reveal tracking state.
+        qs = _filter_by_tracking_state(qs, tracking_state)
     if isinstance(status, str) and status.strip().lower() == "open":
         qs = qs.filter(status__in=_OPEN_STATUSES)
     else:
@@ -1509,9 +1517,23 @@ def list_purchase_orders(
             distributor_status_by_po_id.get(po.id),
             fulfillment_channel_by_po_id.get(po.id, "api"),
             scope,
+            tracked,
         )
         for po in pos
     ]
+
+
+def _placed_orders_queryset(company_id: int, scope: spaces_services.SpaceScope):
+    """The orders GET /purchase-orders/ lists (and the tracking-state counts count): not cart territory, not discarded,
+    inside the caller's space scope."""
+    qs = (
+        src_models.PurchaseOrder.objects.filter(company_id=company_id)
+        .exclude(id__in=_cart_queryset(company_id, None).values("id"))
+        .exclude(status=src_enums.PurchaseOrderStatus.DISCARDED.value)
+    )
+    if scope.enabled:
+        qs = qs.filter(space_id__in=scope.list_space_ids)
+    return qs
 
 
 def list_purchase_order_invoices(
@@ -2026,6 +2048,416 @@ def _claim_refresh_slot(purchase_order_id: int) -> bool:
         return True
 
 
+# -- Order tracking read side (tracked plans only; database only, never a distributor or carrier call) ------------
+
+_TRACKING_BACKORDERED = "backordered"
+_TRACKING_FILTER_VALUES = tracking_state_domain.DELIVERY_STATES + (_TRACKING_BACKORDERED,)
+_TRACKING_SUMMARY_KEYS = (
+    "packages",
+    "packages_in_transit",
+    "packages_delivered",
+    "packages_not_tracked",
+    "lines_backordered",
+    "lines_cancelled",
+)
+_INVOICE_KEYS = (
+    "invoice_number",
+    "invoice_date",
+    "distributor_order_number",
+    "website_order_number",
+    "total_price",
+    "freight",
+    "discount_amount",
+    "paid_amount",
+    "amount_due",
+    "tracking",
+    "line_items",
+    "comments",
+)
+
+
+def _public_summary(summary: typing.Any) -> typing.Dict[str, int]:
+    """The six counters of `tracking_summary`, as ints (0 when unknown). Never the internal `baseline_facts`."""
+    data = summary if isinstance(summary, dict) else {}
+    return {key: order_tracking_services._int(data.get(key)) for key in _TRACKING_SUMMARY_KEYS}
+
+
+def _tracking_row_fields(
+    row: typing.Union[src_models.PurchaseOrder, src_models.ExternalPurchaseOrder]
+) -> typing.Dict[str, typing.Any]:
+    """The five list-row keys (a list row never carries packages or events)."""
+    return {
+        "tracking_state": row.tracking_state,
+        "has_backorder": bool(row.has_backorder),
+        "tracking_eta": row.tracking_eta.isoformat() if row.tracking_eta else None,
+        "tracking_delivered_at": _iso_utc_z(row.tracking_delivered_at),
+        "tracking_summary": _public_summary(row.tracking_summary),
+    }
+
+
+def _filter_by_tracking_state(qs, tracking_state: typing.Optional[str]):
+    """`tracking_state` list filter (tracked plans): a delivery state, or `backordered` (= `has_backorder`)."""
+    value = (tracking_state or "").strip().lower()
+    if not value:
+        return qs
+    if value == _TRACKING_BACKORDERED:
+        return qs.filter(has_backorder=True)
+    if value in tracking_state_domain.DELIVERY_STATES:
+        return qs.filter(tracking_state=value)
+    raise PurchaseOrderServiceError(
+        "Unknown tracking_state '{}'. Valid values: {}.".format(tracking_state, ", ".join(_TRACKING_FILTER_VALUES))
+    )
+
+
+def get_tracking_state_counts(
+    company_id: int, scope: spaces_services.SpaceScope, source: typing.Optional[str] = None
+) -> typing.Dict[str, int]:
+    """GET /purchase-orders/tracking-states/: one count per filter pill over every order the list would return with no
+    filter (same space scope, no row cap). 403-style error (error_code order_tracking_not_in_plan) for untracked plans.
+    """
+    if not _tracking_access(company_id):
+        raise PurchaseOrderServiceError(
+            "Order tracking is not included in your plan.", error_code=ERROR_ORDER_TRACKING_NOT_IN_PLAN
+        )
+    source = (source or "placed").strip().lower()
+    if source == "placed":
+        qs = _placed_orders_queryset(company_id, scope)
+    elif source == "external":
+        qs = _external_orders_queryset(company_id, scope)
+    else:
+        raise PurchaseOrderServiceError("Unknown source '{}'. Valid values: placed, external.".format(source))
+    counts = {"all": Count("id")}
+    for state in tracking_state_domain.DELIVERY_STATES:
+        counts[state] = Count("id", filter=Q(tracking_state=state))
+    counts[_TRACKING_BACKORDERED] = Count("id", filter=Q(has_backorder=True))
+    return qs.order_by().aggregate(**counts)
+
+
+def _event_time(event: src_models.OrderEvent) -> typing.Optional[str]:
+    """utc: the instant with a Z; local: as the distributor reported it (no zone is known); date: that day."""
+    if event.time_basis == "utc":
+        return _iso_utc_z(event.occurred_at)
+    if event.time_basis == "date":
+        return event.occurred_at.date().isoformat()
+    return event.occurred_at.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _serialize_timeline_event(event: src_models.OrderEvent, package_ids: typing.Set[int]) -> typing.Dict:
+    try:
+        source = src_enums.OrderEventSource(event.source).name.lower()
+    except ValueError:
+        source = None
+    # Never `data` or `dedup_key`.
+    return {
+        "id": event.id,
+        "kind": (event.kind_name or "").lower(),
+        "label": event.label,
+        "detail": event.detail,
+        "occurred_at": _event_time(event),
+        "time_basis": event.time_basis,
+        "seen": bool(event.seen),
+        "source": source,
+        "source_name": event.source_name,
+        "package_id": event.package_id if event.package_id in package_ids else None,
+    }
+
+
+def _carrier_event_time(value: typing.Any, time_basis: typing.Optional[str]) -> typing.Optional[str]:
+    """The stored `carrier_last_event.occurred_at` (an ISO string written by DjangoJSONEncoder) in the same form as a
+    timeline event time."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    if time_basis == "date":
+        return parsed.date().isoformat()
+    if time_basis == "local":
+        return parsed.strftime("%Y-%m-%dT%H:%M:%S")
+    return _iso_utc_z(parsed)
+
+
+def _package_state(
+    pkg: src_models.OrderPackage, resolved: bool, today: datetime.date
+) -> typing.Tuple[str, typing.Optional[str]]:
+    """(state, state_source) of one box. The writer's own box rule (`order_tracking._package_facts`: a live carrier
+    status wins, a delivered signal from the carrier or the distributor is delivered, UPS/FedEx without news is in
+    transit, a box nobody reports on for long enough is "delivery not tracked"), except that a distributor truck is in
+    transit rather than "no carrier updates"."""
+    state = order_tracking_services._package_facts(pkg, today=today, resolved=resolved, distributor_eta=None).state
+    if (
+        state == tracking_state_domain.PACKAGE_NO_CARRIER_UPDATES
+        and pkg.carrier_code == carriers_domain.DISTRIBUTOR_TRUCK
+    ):
+        state = tracking_state_domain.PACKAGE_IN_TRANSIT
+    if state == tracking_state_domain.PACKAGE_DELIVERED:
+        carrier_delivered = pkg.carrier_delivered_at is not None or pkg.carrier_status == "delivered"
+        return state, "carrier" if carrier_delivered else "distributor"
+    carrier_live = (
+        bool(settings.CARRIER_TRACKING_ENABLED)
+        and pkg.carrier_code in (carriers_domain.UPS, carriers_domain.FEDEX)
+        and pkg.carrier_status in order_tracking_services._CARRIER_LIVE_STATUSES
+        and not (
+            pkg.carrier_stopped_at is not None
+            and pkg.carrier_stopped_reason in order_tracking_services._CARRIER_ENDED_REASONS
+        )
+    )
+    if carrier_live and state in (
+        tracking_state_domain.PACKAGE_LABEL_CREATED,
+        tracking_state_domain.PACKAGE_IN_TRANSIT,
+        tracking_state_domain.PACKAGE_OUT_FOR_DELIVERY,
+        tracking_state_domain.PACKAGE_EXCEPTION,
+    ):
+        return state, "carrier"
+    if pkg.distributor_status == "in_transit" and state == tracking_state_domain.PACKAGE_IN_TRANSIT:
+        return state, "distributor"
+    return state, None
+
+
+def _serialize_order_package(pkg: src_models.OrderPackage, resolved: bool, today: datetime.date) -> typing.Dict:
+    """One box. Never `carrier_tracking_raw`, the distributor's own `distributor_status` word or the carrier stop and
+    polling fields."""
+    carrier = carriers_domain.normalize_carrier(pkg.carrier_raw, pkg.tracking_number)
+    same_carrier = carrier.code == pkg.carrier_code
+    state, state_source = _package_state(pkg, resolved, today)
+    last_event = pkg.carrier_last_event if isinstance(pkg.carrier_last_event, dict) else None
+    return {
+        "id": pkg.id,
+        "tracking_number": pkg.tracking_number,
+        "carrier": pkg.carrier_code,
+        "carrier_label": carrier.label if same_carrier else (pkg.carrier_raw or pkg.carrier_code),
+        "carrier_raw": pkg.carrier_raw,
+        "tracking_url": carrier.tracking_url if same_carrier else None,
+        "service": pkg.service,
+        "ship_date": pkg.ship_date.isoformat() if pkg.ship_date else None,
+        "items": [
+            {"part_number": item.get("part_number"), "quantity": item.get("quantity")}
+            for item in (pkg.items or [])
+            if isinstance(item, dict)
+        ],
+        "state": state,
+        "state_source": state_source,
+        "distributor_delivered_at": _iso_utc_z(pkg.distributor_delivered_at),
+        "carrier_status": pkg.carrier_status,
+        "carrier_status_detail": pkg.carrier_status_detail,
+        "carrier_eta": pkg.carrier_eta.isoformat() if pkg.carrier_eta else None,
+        "carrier_delivered_at": _iso_utc_z(pkg.carrier_delivered_at),
+        "carrier_last_event": (
+            {
+                "description": last_event.get("detail"),
+                "location": last_event.get("location"),
+                "occurred_at": _carrier_event_time(last_event.get("occurred_at"), last_event.get("time_basis")),
+                "time_basis": last_event.get("time_basis"),
+            }
+            if last_event
+            else None
+        ),
+        "carrier_checked_at": _iso_utc_z(pkg.carrier_checked_at),
+    }
+
+
+def _refresh_available_at(purchase_order_id: int) -> typing.Optional[str]:
+    """When the next distributor refresh of this PO is allowed (last attempt + 5 min), null when it is allowed now.
+    Read from the throttle's cache key (see `_claim_refresh_slot`); a cache error reads as allowed."""
+    try:
+        raw = cache.get(_REFRESH_THROTTLE_KEY.format(purchase_order_id))
+        attempted = datetime.datetime.fromisoformat(str(raw)) if raw else None
+    except Exception:
+        return None
+    if attempted is None:
+        return None
+    if attempted.tzinfo is not None:
+        attempted = attempted.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    available = attempted + datetime.timedelta(seconds=_REFRESH_THROTTLE_SECONDS)
+    return _iso_utc_z(available) if available > django_timezone.now() else None
+
+
+def _tracking_detail(
+    order: typing.Union[src_models.PurchaseOrder, src_models.ExternalPurchaseOrder],
+) -> typing.Tuple[
+    typing.Dict, typing.List[typing.Dict], typing.List[typing.Dict], typing.List[src_models.OrderPackage]
+]:
+    """(tracking block, packages, timeline, package rows) of one order from stored rows. Packages and events are
+    scoped by the order's company and by the order itself."""
+    is_placed = isinstance(order, src_models.PurchaseOrder)
+    owner = {"purchase_order": order} if is_placed else {"external_purchase_order": order}
+    pkgs = list(src_models.OrderPackage.objects.filter(company_id=order.company_id, **owner).order_by("id"))
+    events = list(
+        src_models.OrderEvent.objects.filter(company_id=order.company_id, **owner).order_by("-sort_at", "-id")
+    )
+    # Same inputs the writer used for the rollup: the order stopped being polled, or it rolls up to "not tracked".
+    resolved = (is_placed and order.tracking_resolved_at is not None) or (
+        order.tracking_state == tracking_state_domain.STATE_DELIVERY_NOT_TRACKED
+    )
+    today = django_timezone.now().date()
+    packages = [_serialize_order_package(pkg, resolved, today) for pkg in pkgs]
+    if is_placed:
+        try:
+            fulfilment = tracking_state_domain.fulfilment_label(src_enums.PurchaseOrderStatus(order.status))
+        except ValueError:
+            fulfilment = None
+        distributor_checked = order.distributor_status_checked_at or order.tracking_updated_at
+        refresh_available_at = _refresh_available_at(order.id)
+    else:
+        fulfilment = order.fulfillment_state
+        distributor_checked = order.distributor_rechecked_at or order.last_synced_at
+        refresh_available_at = None
+    carrier_checks: typing.Dict[str, datetime.datetime] = {}
+    for pkg in pkgs:
+        if pkg.carrier_code in (carriers_domain.UPS, carriers_domain.FEDEX) and pkg.carrier_checked_at:
+            if pkg.carrier_code not in carrier_checks or pkg.carrier_checked_at > carrier_checks[pkg.carrier_code]:
+                carrier_checks[pkg.carrier_code] = pkg.carrier_checked_at
+    tracking = {
+        "state": order.tracking_state,
+        "fulfilment": fulfilment,
+        "has_backorder": bool(order.has_backorder),
+        "eta": order.tracking_eta.isoformat() if order.tracking_eta else None,
+        "delivered_at": _iso_utc_z(order.tracking_delivered_at),
+        "summary": _public_summary(order.tracking_summary),
+        "last_checked": {
+            "distributor": _iso_utc_z(distributor_checked),
+            "carriers": {code: _iso_utc_z(at) for code, at in carrier_checks.items()},
+        },
+        "refresh_available_at": refresh_available_at,
+    }
+    package_ids = {pkg.id for pkg in pkgs}
+    timeline = [_serialize_timeline_event(event, package_ids) for event in events]
+    return tracking, packages, timeline, pkgs
+
+
+def _line_package_ids(part_number: typing.Any, pkgs: typing.Sequence[src_models.OrderPackage]) -> typing.List[int]:
+    key = order_tracking_services._norm_key(part_number)
+    if not key:
+        return []
+    return [
+        pkg.id
+        for pkg in pkgs
+        if any(
+            isinstance(item, dict) and order_tracking_services._norm_key(item.get("part_number")) == key
+            for item in (pkg.items or [])
+        )
+    ]
+
+
+def _line_label_key(label: typing.Optional[str]) -> typing.Optional[str]:
+    """The contract's line enum has no "submitted"."""
+    return None if label == tracking_state_domain.FULFILMENT_SUBMITTED else label
+
+
+def _add_tracked_line_keys(
+    lines: typing.List[typing.Dict],
+    fulfillment_lines: typing.Optional[typing.List[typing.Dict]],
+    pkgs: typing.Sequence[src_models.OrderPackage],
+    fallback_status_by_part: typing.Optional[typing.Dict[str, int]] = None,
+) -> None:
+    """Add the tracked line keys in place. Quantities and the label come from the distributor order's stored
+    fulfilment lines (the latest full set the writer saved), matched by part; a line without one gets null, or, where
+    ``fallback_status_by_part`` is given (no raw parser: the lines are ours), the label of our own line status."""
+    _int = order_tracking_services._int
+    _norm = order_tracking_services._norm_key
+    raws = [raw for raw in (fulfillment_lines or []) if isinstance(raw, dict)]
+    for line in lines:
+        key = _norm(line.get("part_number"))
+        matched = [raw for raw in raws if key and key in (_norm(raw.get("part_key")), _norm(raw.get("part_number")))]
+        keys = {
+            "quantity_shipped": None,
+            "quantity_backordered": None,
+            "quantity_cancelled": None,
+            "estimated_ship_date": None,
+            "fulfillment_status": None,
+        }
+        if matched:
+            ordered = sum(_int(raw.get("quantity")) for raw in matched) or _int(line.get("quantity"))
+            estimates = [
+                est
+                for est in (order_tracking_services._parse_date(raw.get("estimated_ship_date")) for raw in matched)
+                if est
+            ]
+            facts = tracking_state_domain.LineFacts(
+                ordered=ordered,
+                shipped=sum(_int(raw.get("quantity_shipped")) for raw in matched),
+                backordered=sum(_int(raw.get("quantity_backordered")) for raw in matched),
+                cancelled=sum(_int(raw.get("quantity_cancelled")) for raw in matched),
+            )
+            keys.update(
+                quantity_shipped=facts.shipped,
+                quantity_backordered=facts.backordered,
+                quantity_cancelled=facts.cancelled,
+                estimated_ship_date=min(estimates).isoformat() if estimates else None,
+                fulfillment_status=_line_label_key(tracking_state_domain.line_label(facts)),
+            )
+        elif fallback_status_by_part is not None and key in fallback_status_by_part:
+            try:
+                status = src_enums.PurchaseOrderLineItemStatus(fallback_status_by_part[key])
+            except ValueError:
+                status = None
+            facts = tracking_state_domain.LineFacts(
+                ordered=_int(line.get("quantity")), status=status, has_quantities=False
+            )
+            keys["fulfillment_status"] = _line_label_key(tracking_state_domain.line_label(facts))
+        line.update(keys)
+        line["package_ids"] = _line_package_ids(line.get("part_number"), pkgs)
+
+
+def _add_tracked_confirmed_detail(detail: typing.Dict, po: src_models.PurchaseOrder, fulfillment_channel: str) -> None:
+    """Phase 3 keys of confirmed-details (and so of refresh-status), tracked plans only."""
+    tracking, packages, timeline, pkgs = _tracking_detail(po)
+    detail["tracking"] = tracking
+    detail["packages"] = packages
+    detail["timeline"] = timeline
+    detail["invoices"] = [_serialize_invoice(inv) for inv in po.invoices.order_by("invoice_date", "id")]
+    fallback = None
+    if fulfillment_channel in ("email", "edi"):
+        fallback = {
+            order_tracking_services._norm_key(li.provider_part.master_part.part_number): li.status
+            for li in po.line_items.select_related("provider_part__master_part")
+            if li.provider_part.master_part
+        }
+    for serialized, pdo in zip(detail["distributor_orders"], po.distributor_orders.all()):
+        serialized["ship_date"] = pdo.ship_date.isoformat() if pdo.ship_date else None
+        serialized["estimated_delivery_date"] = (
+            pdo.estimated_delivery_date.isoformat() if pdo.estimated_delivery_date else None
+        )
+        serialized["estimated_ship_date"] = pdo.estimated_ship_date.isoformat() if pdo.estimated_ship_date else None
+        serialized["delivery_status"] = pdo.delivery_status
+        _add_tracked_line_keys(serialized["line_items"], pdo.fulfillment_lines, pkgs, fallback)
+
+
+def _tracked_external_detail(order: src_models.ExternalPurchaseOrder) -> typing.Dict:
+    """Phase 3 keys of the external detail. The TrackingBlock is `tracking_block`: the row's existing `tracking` list of
+    {tracking_number, carrier} stays as it is for every plan. The rows keep no per-line quantities, so a line is
+    labelled only when the whole order is shipped or cancelled."""
+    tracking, packages, timeline, pkgs = _tracking_detail(order)
+    lines = [dict(line) for line in (order.line_items or []) if isinstance(line, dict)]
+    _add_tracked_line_keys(lines, None, pkgs)
+    if order.fulfillment_state in (
+        tracking_state_domain.FULFILMENT_SHIPPED,
+        tracking_state_domain.FULFILMENT_CANCELLED,
+    ):
+        for line in lines:
+            line["fulfillment_status"] = order.fulfillment_state
+            quantity = order_tracking_services._int(line.get("quantity"))
+            shipped = order.fulfillment_state == tracking_state_domain.FULFILMENT_SHIPPED
+            line["quantity_shipped"] = quantity if shipped else 0
+            line["quantity_backordered"] = 0
+            line["quantity_cancelled"] = 0 if shipped else quantity
+    invoices = [
+        {"id": None, **{key: invoice.get(key) for key in _INVOICE_KEYS}}
+        for invoice in (order.invoices or [])
+        if isinstance(invoice, dict)
+    ]
+    return {
+        "tracking_block": tracking,
+        "packages": packages,
+        "timeline": timeline,
+        "invoices": invoices,
+        "line_items": lines,
+    }
+
+
 # -- Capabilities ---------------------------------------------------------------------------
 
 
@@ -2192,7 +2624,9 @@ _SHIP_TO_REPORTABLE_KINDS = {
 
 
 def _serialize_external_purchase_order(
-    order: src_models.ExternalPurchaseOrder, scope: typing.Optional[spaces_services.SpaceScope] = None
+    order: src_models.ExternalPurchaseOrder,
+    scope: typing.Optional[spaces_services.SpaceScope] = None,
+    tracked: bool = False,
 ) -> typing.Dict:
     has_ship_to = any(
         [
@@ -2262,6 +2696,10 @@ def _serialize_external_purchase_order(
         "discovered_at": _iso_utc_z(order.discovered_at),
         "last_synced_at": _iso_utc_z(order.last_synced_at),
     }
+    if tracked:
+        row.update(_tracking_row_fields(order))
+        row["fulfillment_state"] = order.fulfillment_state
+        row["order_date_source"] = order.order_date_source
     row = _add_space_fields(row, order.space_id, scope)
     if scope is not None and scope.enabled:
         # Why the order sits in its space ("Why this space"); null for a row stored before the company was flagged.
@@ -2271,15 +2709,19 @@ def _serialize_external_purchase_order(
 
 
 def _serialize_external_purchase_order_detail(
-    order: src_models.ExternalPurchaseOrder, scope: typing.Optional[spaces_services.SpaceScope] = None
+    order: src_models.ExternalPurchaseOrder,
+    scope: typing.Optional[spaces_services.SpaceScope] = None,
+    tracked: bool = False,
 ) -> typing.Dict:
     """The list row plus everything only the detail screen needs. Mirrors what
     _serialize_confirmed_distributor_order gives an app-placed order, with one addition that has
     no app-placed equivalent: status_history. A PurchaseOrder carries a single current status,
     but Keystone returns one row per stage transition, so a discovered order can show its whole
     dated progression (RCV ORD -> ORDER -> PICK -> PACKAGE -> INVOICE -> OUT4DLV -> DELIVRD)."""
-    detail = _serialize_external_purchase_order(order, scope)
+    detail = _serialize_external_purchase_order(order, scope, tracked)
     detail["status_history"] = order.status_history or []
+    if tracked:
+        detail.update(_tracked_external_detail(order))
     return detail
 
 
@@ -2350,6 +2792,7 @@ def list_external_purchase_orders(
     scope: spaces_services.SpaceScope,
     provider: typing.Optional[str] = None,
     since: typing.Optional[str] = None,
+    tracking_state: typing.Optional[str] = None,
 ) -> typing.Dict:
     """
     GET /purchase-orders/external/'s result -- see contract.md for the full response shape.
@@ -2357,11 +2800,11 @@ def list_external_purchase_orders(
     optional filters on ``orders`` only; ``polled_connections`` always lists every active order
     account regardless of either filter, since it describes connections, not individual orders.
     """
-    qs = src_models.ExternalPurchaseOrder.objects.filter(company_id=company_id).select_related(
-        "company_provider__provider", "order_account"
-    )
-    if scope.enabled:
-        qs = qs.filter(space_id__in=scope.list_space_ids)
+    tracked = _tracking_access(company_id)
+    qs = _external_orders_queryset(company_id, scope).select_related("company_provider__provider", "order_account")
+    if tracked:
+        # Untracked plans ignore the parameter so it cannot reveal tracking state.
+        qs = _filter_by_tracking_state(qs, tracking_state)
     if provider:
         try:
             provider_kind = src_enums.BrandProviderKind[provider.strip().upper()].value
@@ -2381,13 +2824,22 @@ def list_external_purchase_orders(
     # the distributor has not dated yet (Premier before it invoices) is not the newest thing that
     # happened; discovered_at breaks ties and orders the undated ones among themselves.
     orders = [
-        _serialize_external_purchase_order(order, scope)
+        _serialize_external_purchase_order(order, scope, tracked)
         for order in qs.order_by(F("order_date").desc(nulls_last=True), "-discovered_at")
     ]
     result = {"orders": orders, "polled_connections": _polled_connections(company_id, scope)}
     if scope.enabled:
         result["space_summary"] = _external_space_summary(company_id, scope)
     return result
+
+
+def _external_orders_queryset(company_id: int, scope: spaces_services.SpaceScope):
+    """The orders GET /purchase-orders/external/ lists before its provider and date filters, inside the caller's
+    space scope (also what the tracking-state counts count)."""
+    qs = src_models.ExternalPurchaseOrder.objects.filter(company_id=company_id)
+    if scope.enabled:
+        qs = qs.filter(space_id__in=scope.list_space_ids)
+    return qs
 
 
 def _external_space_summary(company_id: int, scope: spaces_services.SpaceScope) -> typing.Dict:
@@ -2478,4 +2930,4 @@ def get_external_purchase_order(
     if order is None:
         raise PurchaseOrderServiceError("External order {} was not found.".format(external_order_id))
     spaces_services.ensure_visible(scope, order.space_id)
-    return _serialize_external_purchase_order_detail(order, scope)
+    return _serialize_external_purchase_order_detail(order, scope, _tracking_access(company_id))
