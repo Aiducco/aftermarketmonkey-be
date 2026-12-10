@@ -32,5 +32,10 @@ class TriStateFileNotFoundError(TriStateException):
     delivered it yet, or delivered it under a different name (see TRISTATE_*_REMOTE_FILE)."""
 
 
+class TriStateFeedNotYetDeliveredException(TriStateException):
+    """This connection has no PACE API credentials and the relay file import isn't built yet, so a
+    pricing run has nothing to price. Defers the job: COMPLETED would mark it CONNECTED."""
+
+
 class TriStateDataValidationError(TriStateException):
     """A delivered file was readable but its contents don't match what the parser expects."""

@@ -42,7 +42,7 @@ PROVIDER_DISPLAY_NAMES = {
     "NTW": "NTW",
     "SB": "S&B Filters",
     "RANDYS_WORLDWIDE": "RANDYS Worldwide",
-    "DEMON": "Demon",
+    "DEMON": "Demon Powersports",
 }
 
 # Provider kind_name -> image URL (used by parts API)
@@ -2962,7 +2962,7 @@ PROVIDER_CATALOG = [
     # Never self-connected (see the direct_brand refusals in the integrations service and views); never listed.
     {
         "kind": enums.BrandProviderKind.DEMON,
-        "name": "Demon",
+        "name": "Demon Powersports",
         "description": "Demon and Rugged powersports parts, sold direct to approved shops.",
         "icon_url": "https://api.aftermarketscout.com/uploads/demon_logo.png",
         "category": "Direct Brands",
