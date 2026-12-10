@@ -934,6 +934,60 @@ def get_part_detail(
 _BULK_PRICING_MAX_IDS = 50
 
 
+def get_fitment_conditions(
+    master_part_ids: typing.List[int], year: int, make: str, model: str
+) -> typing.Dict[int, typing.List[typing.Dict[str, str]]]:
+    """
+    For a page of search results and the vehicle the shop selected: the distinct (position, note) pairs of each part's
+    direct-brand (Demon) fitment rows for that vehicle, e.g. ``[{"position": "Rear Left|Rear Right", "note": "5 inch
+    Thumper Fab Long Travel Kit"}]``. Vehicle search filters on year|make|model only, so this is what tells a stock
+    axle from a lift-kit one on the results page. Rows match when ``year`` is within the row's range and make/model
+    are equal ignoring case (the search index's model is Demon's Model column, see reconcile_demon_fitment); Year
+    "All" rows never match. Parts without a direct brand or without matching rows are left out. Read-only, no billing.
+
+    Raises PartsServiceError (400) for no ids, too many ids, or a missing year/make/model.
+    """
+    ids = list(dict.fromkeys(master_part_ids or []))
+    if not ids:
+        raise PartsServiceError("master_part_ids is required.")
+    if len(ids) > _BULK_PRICING_MAX_IDS:
+        raise PartsServiceError("Too many ids: {} given, {} max.".format(len(ids), _BULK_PRICING_MAX_IDS))
+    make = (make or "").strip() if isinstance(make, str) else ""
+    model = (model or "").strip() if isinstance(model, str) else ""
+    if not isinstance(year, int) or isinstance(year, bool) or not make or not model:
+        raise PartsServiceError("year, make and model are required")
+
+    masters_by_key: typing.Dict[typing.Tuple[int, str], typing.List[int]] = {}
+    for pp in src_models.ProviderPart.objects.filter(master_part_id__in=ids).select_related("provider"):
+        entry = src_constants.catalog_entry_for_kind(pp.provider.kind) if pp.provider else None
+        if entry and entry.get("direct_brand") and pp.provider_external_id:
+            masters_by_key.setdefault((pp.provider_id, pp.provider_external_id), []).append(pp.master_part_id)
+
+    result: typing.Dict[int, typing.List[typing.Dict[str, str]]] = {}
+    for provider_id in sorted({provider_id for provider_id, _ in masters_by_key}):
+        skus = [sku for pid, sku in masters_by_key if pid == provider_id]
+        rows = (
+            src_models.DirectBrandFitment.objects.filter(
+                provider_id=provider_id,
+                sku__in=skus,
+                all_years=False,
+                year_start__lte=year,
+                year_end__gte=year,
+                make__iexact=make,
+                model__iexact=model,
+            )
+            .order_by("position", "note", "id")
+            .values_list("sku", "position", "note")
+        )
+        for sku, position, note in rows:
+            pair = {"position": " ".join((position or "").split()), "note": " ".join((note or "").split())}
+            for master_id in masters_by_key[(provider_id, sku)]:
+                pairs = result.setdefault(master_id, [])
+                if pair not in pairs:
+                    pairs.append(pair)
+    return result
+
+
 def get_parts_bulk_pricing(
     master_part_ids: typing.List[int],
     company_id: int,
