@@ -441,3 +441,22 @@ def parse_stock(data: bytes, filename: str = "") -> StockResult:
             continue
         totals[sku] = totals.get(sku, 0) + max(int(qty), 0)
     return StockResult(list(totals.items()), skipped_qty, warehouses)
+
+
+# The three product lines of Demon's own "Shop Product" menu (demonpowersports.com): the Xtreme (XHD) range, the
+# rest of the Demon range (heavy duty axles, lift kits, brake pads, ...) and the Rugged sub-brand. Used as the top
+# level of the Demon filters on parts search. Some XHD parts have no Product Category in the price file, so the SKU
+# is checked too.
+LINE_DEMON_XTREME = "Demon Xtreme"
+LINE_DEMON_HEAVY_DUTY = "Demon Heavy Duty"
+LINE_RUGGED = "Rugged"
+
+
+def demon_line(line: str, category: str, sku: str) -> str:
+    """Demon's website product line for one price-list row (``line`` is the file's Brand column, title-cased)."""
+    if (line or "").strip().lower() == "rugged":
+        return LINE_RUGGED
+    category_lower = (category or "").lower()
+    if "xtreme" in category_lower or "xhd" in category_lower or "XHD" in (sku or "").upper():
+        return LINE_DEMON_XTREME
+    return LINE_DEMON_HEAVY_DUTY

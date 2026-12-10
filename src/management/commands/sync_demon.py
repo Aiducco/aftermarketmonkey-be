@@ -9,6 +9,7 @@ from django.core.management.base import BaseCommand, CommandError
 from src.audit import scheduled_tasks as audit_scheduled_tasks
 from src.integrations.clients.demon import exceptions as demon_exceptions
 from src.integrations.services import demon, master_parts
+from src.search import direct_brands_index
 
 
 class Command(BaseCommand):
@@ -66,6 +67,15 @@ class Command(BaseCommand):
             for line in master_parts.sync_derived_from_demon():
                 self.stdout.write(line)
                 result.lines.append(line)
+            # Demon's own filters on parts search read the small direct-brand index; refresh it now so stock,
+            # prices and fitment match this import. A failure here must not fail the import itself.
+            try:
+                uploaded, deleted = direct_brands_index.reindex()
+                line = "direct-brand search index: {} parts, {} removed".format(uploaded, deleted)
+            except Exception as e:  # noqa: BLE001
+                line = "direct-brand search index refresh failed: {!s}".format(e)
+            self.stdout.write(line)
+            result.lines.append(line)
             audit_scheduled_tasks.mark_scheduled_task_completed(execution, message=" | ".join(result.lines)[:2000])
         except demon_exceptions.DemonException as e:
             audit_scheduled_tasks.mark_scheduled_task_failed(execution, error_message=str(e))
