@@ -22,6 +22,7 @@ def record_part_request(
         user = None
         if user_id:
             from django.contrib.auth import get_user_model
+
             User = get_user_model()
             user = User.objects.filter(id=user_id).first()
         src_models.PartRequestAudit.objects.create(

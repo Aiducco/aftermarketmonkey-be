@@ -11,13 +11,12 @@ import logging
 import typing
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import pgbulk
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q, QuerySet
 from django.db.models.functions import Upper
 from django.utils import timezone
-
-import pgbulk
 
 from src import enums as src_enums
 from src import models as src_models
@@ -106,9 +105,7 @@ def _match_unmapped_asap_brands() -> int:
     brands_by_upper: typing.Dict[str, src_models.Brands] = {}
     if name_upper_keys:
         for b in (
-            src_models.Brands.objects.annotate(_name_u=Upper("name"))
-            .filter(_name_u__in=name_upper_keys)
-            .order_by("id")
+            src_models.Brands.objects.annotate(_name_u=Upper("name")).filter(_name_u__in=name_upper_keys).order_by("id")
         ):
             ku = normalize_upper_words(b.name or "")
             if ku not in brands_by_upper:
@@ -254,8 +251,13 @@ def sync_asap_products_for_brand(asap_brand: src_models.AsapBrand, force: bool =
                 if completed % progress_every == 0 or completed == total:
                     logger.info(
                         "{} Brand {!r}: {}/{} fetched (matched={} unmatched={} fetch_failed={}).".format(
-                            _LOG_PREFIX, asap_brand.name, completed, total,
-                            stats["matched"], stats["unmatched"], stats["fetch_failed"],
+                            _LOG_PREFIX,
+                            asap_brand.name,
+                            completed,
+                            total,
+                            stats["matched"],
+                            stats["unmatched"],
+                            stats["fetch_failed"],
                         )
                     )
                 continue
@@ -275,8 +277,13 @@ def sync_asap_products_for_brand(asap_brand: src_models.AsapBrand, force: bool =
             if completed % progress_every == 0 or completed == total:
                 logger.info(
                     "{} Brand {!r}: {}/{} fetched (matched={} unmatched={} fetch_failed={}).".format(
-                        _LOG_PREFIX, asap_brand.name, completed, total,
-                        stats["matched"], stats["unmatched"], stats["fetch_failed"],
+                        _LOG_PREFIX,
+                        asap_brand.name,
+                        completed,
+                        total,
+                        stats["matched"],
+                        stats["unmatched"],
+                        stats["fetch_failed"],
                     )
                 )
 
@@ -310,14 +317,10 @@ def _process_asap_product(
     """
     mfg_sku = (product.get("mfg_original_sku") or "").strip()
     if not mfg_sku:
-        logger.debug(
-            "{} ASAP sku={} has no mfg_original_sku; skipping.".format(_LOG_PREFIX, product.get("sku"))
-        )
+        logger.debug("{} ASAP sku={} has no mfg_original_sku; skipping.".format(_LOG_PREFIX, product.get("sku")))
         return False
 
-    master_part = src_models.MasterPart.objects.filter(
-        brand_id=asap_brand.brand_id, part_number=mfg_sku
-    ).first()
+    master_part = src_models.MasterPart.objects.filter(brand_id=asap_brand.brand_id, part_number=mfg_sku).first()
     if master_part is None:
         logger.debug(
             "{} No MasterPart for brand_id={} part_number={!r} (ASAP sku={}); skipping.".format(
@@ -463,7 +466,16 @@ def _upsert_master_part_fitments(
     if rows:
         upsert_master_part_fitments(
             rows,
-            unique_fields=["master_part", "year_start", "year_end", "make", "model", "submodel", "engine", "drive_type"],
+            unique_fields=[
+                "master_part",
+                "year_start",
+                "year_end",
+                "make",
+                "model",
+                "submodel",
+                "engine",
+                "drive_type",
+            ],
             update_fields=["source_provider"],
         )
 

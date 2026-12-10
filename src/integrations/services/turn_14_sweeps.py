@@ -83,10 +83,7 @@ def _dedupe_by_external_id(
 
 def _brand_by_external_id() -> typing.Dict[str, src_models.Turn14Brand]:
     """Turn 14's numeric brand id -> our Turn14Brand. 464 rows; safe to hold for a sweep."""
-    return {
-        str(b.external_id): b
-        for b in src_models.Turn14Brand.objects.all()
-    }
+    return {str(b.external_id): b for b in src_models.Turn14Brand.objects.all()}
 
 
 def _brand_ids_for_items(item_external_ids: typing.Sequence[str]) -> typing.Dict[str, int]:
@@ -100,8 +97,9 @@ def _brand_ids_for_items(item_external_ids: typing.Sequence[str]) -> typing.Dict
     if not item_external_ids:
         return {}
     return dict(
-        src_models.Turn14Items.objects.filter(external_id__in=list(item_external_ids))
-        .values_list("external_id", "brand_id")
+        src_models.Turn14Items.objects.filter(external_id__in=list(item_external_ids)).values_list(
+            "external_id", "brand_id"
+        )
     )
 
 
@@ -163,16 +161,14 @@ def _sweep(
         if len(buffer) >= _BATCH_SIZE:
             written += flush(buffer)
             buffer = []
-            logger.info("{} {}: {} seen / {} written (page {}).".format(
-                _LOG_PREFIX, label, seen, written, page
-            ))
+            logger.info("{} {}: {} seen / {} written (page {}).".format(_LOG_PREFIX, label, seen, written, page))
 
         page = next_page
         if max_pages is not None and pages_fetched >= max_pages:
             if page is not None:
-                logger.info("{} {}: stopping after max_pages={} (more pages remain).".format(
-                    _LOG_PREFIX, label, max_pages
-                ))
+                logger.info(
+                    "{} {}: stopping after max_pages={} (more pages remain).".format(_LOG_PREFIX, label, max_pages)
+                )
             break
 
         if pace_seconds and page is not None:
@@ -189,8 +185,11 @@ def _sweep(
 # Global (shared) sweeps
 # ---------------------------------------------------------------------------------------
 
+
 def sweep_items(
-    client=None, max_pages: typing.Optional[int] = None, start_page: int = 1,
+    client=None,
+    max_pages: typing.Optional[int] = None,
+    start_page: int = 1,
     pace_seconds: typing.Optional[float] = None,
 ) -> typing.Tuple[int, int]:
     """GET /v1/items over the whole catalog into Turn14Items."""
@@ -215,19 +214,46 @@ def sweep_items(
             instances,
             unique_fields=["external_id"],
             update_fields=[
-                "brand", "product_name", "part_number", "mfr_part_number", "part_description",
-                "category", "subcategory", "external_brand_id", "brand_name", "price_group_id",
-                "price_group", "active", "born_on_date", "regular_stock",
-                "powersports_indicator", "dropship_controller_id", "air_freight_prohibited",
-                "not_carb_approved", "carb_acknowledgement_required", "ltl_freight_required",
-                "prop_65", "epa", "units_per_sku", "clearance_item", "thumbnail",
-                "barcode", "dimensions", "warehouse_availability", "updated_at",
+                "brand",
+                "product_name",
+                "part_number",
+                "mfr_part_number",
+                "part_description",
+                "category",
+                "subcategory",
+                "external_brand_id",
+                "brand_name",
+                "price_group_id",
+                "price_group",
+                "active",
+                "born_on_date",
+                "regular_stock",
+                "powersports_indicator",
+                "dropship_controller_id",
+                "air_freight_prohibited",
+                "not_carb_approved",
+                "carb_acknowledgement_required",
+                "ltl_freight_required",
+                "prop_65",
+                "epa",
+                "units_per_sku",
+                "clearance_item",
+                "thumbnail",
+                "barcode",
+                "dimensions",
+                "warehouse_availability",
+                "updated_at",
             ],
         )
         return len(instances)
 
     result = _sweep(
-        "items", client.get_items, flush, max_pages=max_pages, start_page=start_page, pace_seconds=pace_seconds,
+        "items",
+        client.get_items,
+        flush,
+        max_pages=max_pages,
+        start_page=start_page,
+        pace_seconds=pace_seconds,
     )
     if unknown_brands:
         # Turn 14 published items for a brand we have not mapped yet. Not fatal -- the next
@@ -241,7 +267,9 @@ def sweep_items(
 
 
 def sweep_items_data(
-    client=None, max_pages: typing.Optional[int] = None, start_page: int = 1,
+    client=None,
+    max_pages: typing.Optional[int] = None,
+    start_page: int = 1,
     pace_seconds: typing.Optional[float] = None,
 ) -> typing.Tuple[int, int]:
     """GET /v1/items/data over the whole catalog into Turn14BrandData (media + descriptions)."""
@@ -255,15 +283,17 @@ def sweep_items_data(
             brand_id = brand_ids.get(external_id)
             if not external_id or brand_id is None:
                 continue
-            instances.append(src_models.Turn14BrandData(
-                external_id=external_id,
-                brand_id=brand_id,
-                type=row.get("type"),
-                files=row.get("files"),
-                descriptions=row.get("descriptions"),
-                relationships=row.get("relationships"),
-                updated_at=timezone.now(),
-            ))
+            instances.append(
+                src_models.Turn14BrandData(
+                    external_id=external_id,
+                    brand_id=brand_id,
+                    type=row.get("type"),
+                    files=row.get("files"),
+                    descriptions=row.get("descriptions"),
+                    relationships=row.get("relationships"),
+                    updated_at=timezone.now(),
+                )
+            )
         if not instances:
             return 0
         instances = _dedupe_by_external_id(instances)
@@ -276,13 +306,19 @@ def sweep_items_data(
         return len(instances)
 
     return _sweep(
-        "items/data", client.get_items_data, flush,
-        max_pages=max_pages, start_page=start_page, pace_seconds=pace_seconds,
+        "items/data",
+        client.get_items_data,
+        flush,
+        max_pages=max_pages,
+        start_page=start_page,
+        pace_seconds=pace_seconds,
     )
 
 
 def sweep_inventory(
-    client=None, max_pages: typing.Optional[int] = None, start_page: int = 1,
+    client=None,
+    max_pages: typing.Optional[int] = None,
+    start_page: int = 1,
     pace_seconds: typing.Optional[float] = None,
 ) -> typing.Tuple[int, int]:
     """GET /v1/inventory over the whole catalog into Turn14BrandInventory."""
@@ -305,17 +341,19 @@ def sweep_inventory(
                     total += int(value)
                 except (TypeError, ValueError):
                     continue
-            instances.append(src_models.Turn14BrandInventory(
-                external_id=external_id,
-                brand_id=brand_ids.get(external_id),
-                type=row.get("type"),
-                inventory=inventory,
-                manufacturer=attributes.get("manufacturer"),
-                eta=attributes.get("eta"),
-                relationships=row.get("relationships"),
-                total_inventory=total,
-                updated_at=timezone.now(),
-            ))
+            instances.append(
+                src_models.Turn14BrandInventory(
+                    external_id=external_id,
+                    brand_id=brand_ids.get(external_id),
+                    type=row.get("type"),
+                    inventory=inventory,
+                    manufacturer=attributes.get("manufacturer"),
+                    eta=attributes.get("eta"),
+                    relationships=row.get("relationships"),
+                    total_inventory=total,
+                    updated_at=timezone.now(),
+                )
+            )
         if not instances:
             return 0
         instances = _dedupe_by_external_id(instances)
@@ -324,20 +362,32 @@ def sweep_inventory(
             instances,
             unique_fields=["external_id"],
             update_fields=[
-                "brand", "type", "inventory", "manufacturer", "eta", "relationships",
-                "total_inventory", "updated_at",
+                "brand",
+                "type",
+                "inventory",
+                "manufacturer",
+                "eta",
+                "relationships",
+                "total_inventory",
+                "updated_at",
             ],
         )
         return len(instances)
 
     return _sweep(
-        "inventory", client.get_inventory, flush,
-        max_pages=max_pages, start_page=start_page, pace_seconds=pace_seconds,
+        "inventory",
+        client.get_inventory,
+        flush,
+        max_pages=max_pages,
+        start_page=start_page,
+        pace_seconds=pace_seconds,
     )
 
 
 def sweep_fitment(
-    client=None, max_pages: typing.Optional[int] = None, start_page: int = 1,
+    client=None,
+    max_pages: typing.Optional[int] = None,
+    start_page: int = 1,
     pace_seconds: typing.Optional[float] = None,
 ) -> typing.Tuple[int, int]:
     """
@@ -383,7 +433,7 @@ def sweep_fitment(
                 continue
             attributes = row.get("attributes") or {}
             years_by_key: typing.Dict[typing.Tuple, typing.Set[int]] = {}
-            for vehicle_id in (attributes.get("vehicle_ids") or []):
+            for vehicle_id in attributes.get("vehicle_ids") or []:
                 try:
                     vehicle_id = int(vehicle_id)
                 except (TypeError, ValueError):
@@ -393,43 +443,56 @@ def sweep_fitment(
                     skipped_unknown_vehicle[0] += 1
                     continue
                 key = (
-                    vcdb["make"], vcdb["model"], vcdb["submodel"] or "",
-                    vcdb["engine"] or "", vcdb["drive_type"] or "",
+                    vcdb["make"],
+                    vcdb["model"],
+                    vcdb["submodel"] or "",
+                    vcdb["engine"] or "",
+                    vcdb["drive_type"] or "",
                 )
                 years_by_key.setdefault(key, set()).add(vcdb["year"])
 
             for (make, model, submodel, engine, drive_type), years in years_by_key.items():
                 for year_start, year_end in master_parts._collapse_years_to_ranges(years):
-                    to_upsert.append(src_models.MasterPartFitment(
-                        master_part_id=master_part_id,
-                        year_start=year_start,
-                        year_end=year_end,
-                        make=make,
-                        model=model,
-                        submodel=submodel,
-                        engine=engine,
-                        drive_type=drive_type,
-                        source_provider=ctx.turn14_provider,
-                    ))
+                    to_upsert.append(
+                        src_models.MasterPartFitment(
+                            master_part_id=master_part_id,
+                            year_start=year_start,
+                            year_end=year_end,
+                            make=make,
+                            model=model,
+                            submodel=submodel,
+                            engine=engine,
+                            drive_type=drive_type,
+                            source_provider=ctx.turn14_provider,
+                        )
+                    )
 
         if not to_upsert:
             return 0
-        to_upsert = master_parts._dedupe_master_part_fitments_for_upsert(
-            to_upsert, context="Turn14 fitment sweep"
-        )
+        to_upsert = master_parts._dedupe_master_part_fitments_for_upsert(to_upsert, context="Turn14 fitment sweep")
         upsert_master_part_fitments(
             to_upsert,
             unique_fields=[
-                "master_part", "year_start", "year_end", "make", "model",
-                "submodel", "engine", "drive_type",
+                "master_part",
+                "year_start",
+                "year_end",
+                "make",
+                "model",
+                "submodel",
+                "engine",
+                "drive_type",
             ],
             update_fields=["source_provider"],
         )
         return len(to_upsert)
 
     result = _sweep(
-        "items/fitment", client.get_items_fitment, flush,
-        max_pages=max_pages, start_page=start_page, pace_seconds=pace_seconds,
+        "items/fitment",
+        client.get_items_fitment,
+        flush,
+        max_pages=max_pages,
+        start_page=start_page,
+        pace_seconds=pace_seconds,
     )
     if skipped_unknown_item[0] or skipped_unknown_vehicle[0]:
         logger.warning(
@@ -439,9 +502,7 @@ def sweep_fitment(
     return result
 
 
-def sweep_dropship_controllers(
-    client=None, start_index: int = 0, pace_seconds: typing.Optional[float] = None
-) -> int:
+def sweep_dropship_controllers(client=None, start_index: int = 0, pace_seconds: typing.Optional[float] = None) -> int:
     """
     Resolve every distinct Turn14Items.dropship_controller_id through GET /v1/dropship/{id}.
 
@@ -462,8 +523,7 @@ def sweep_dropship_controllers(
 
     controller_ids = sorted(
         set(
-            src_models.Turn14Items.objects
-            .filter(dropship_controller_id__isnull=False)
+            src_models.Turn14Items.objects.filter(dropship_controller_id__isnull=False)
             .exclude(dropship_controller_id=0)
             .values_list("dropship_controller_id", flat=True)
             .distinct()
@@ -494,11 +554,13 @@ def sweep_dropship_controllers(
             e.checkpoint = i
             raise
         if data:
-            buffer.append(src_models.Turn14DropshipController(
-                external_id=str(controller_id),
-                charges=(data.get("attributes") or {}).get("charges"),
-                updated_at=timezone.now(),
-            ))
+            buffer.append(
+                src_models.Turn14DropshipController(
+                    external_id=str(controller_id),
+                    charges=(data.get("attributes") or {}).get("charges"),
+                    updated_at=timezone.now(),
+                )
+            )
         if pace_seconds and i < last_index:
             time.sleep(pace_seconds)
 
@@ -539,7 +601,9 @@ def sweep_shipping_options(client=None) -> int:
 
 
 def sweep_shipping_estimates(
-    client=None, max_pages: typing.Optional[int] = None, start_page: int = 1,
+    client=None,
+    max_pages: typing.Optional[int] = None,
+    start_page: int = 1,
     pace_seconds: typing.Optional[float] = None,
 ) -> typing.Tuple[int, int]:
     """
@@ -564,16 +628,18 @@ def sweep_shipping_estimates(
                 continue
             attributes = row.get("attributes") or {}
             rate = attributes.get("ground_continental_us_base_rate") or {}
-            instances.append(src_models.Turn14ItemShippingEstimate(
-                item_external_id=external_id,
-                brand_id=brand_ids.get(external_id),
-                can_ship=bool(rate.get("can_ship", False)),
-                min_rate=_to_decimal(rate.get("min")),
-                average_rate=_to_decimal(rate.get("average")),
-                max_rate=_to_decimal(rate.get("max")),
-                fees=attributes.get("fees"),
-                updated_at=timezone.now(),
-            ))
+            instances.append(
+                src_models.Turn14ItemShippingEstimate(
+                    item_external_id=external_id,
+                    brand_id=brand_ids.get(external_id),
+                    can_ship=bool(rate.get("can_ship", False)),
+                    min_rate=_to_decimal(rate.get("min")),
+                    average_rate=_to_decimal(rate.get("average")),
+                    max_rate=_to_decimal(rate.get("max")),
+                    fees=attributes.get("fees"),
+                    updated_at=timezone.now(),
+                )
+            )
         if not instances:
             return 0
         instances = _dedupe_by_external_id(instances, key_attr="item_external_id")
@@ -582,15 +648,24 @@ def sweep_shipping_estimates(
             instances,
             unique_fields=["item_external_id"],
             update_fields=[
-                "brand", "can_ship", "min_rate", "average_rate", "max_rate", "fees",
+                "brand",
+                "can_ship",
+                "min_rate",
+                "average_rate",
+                "max_rate",
+                "fees",
                 "updated_at",
             ],
         )
         return len(instances)
 
     return _sweep(
-        "shipping/item_estimation", client.get_item_shipping_estimates, flush,
-        max_pages=max_pages, start_page=start_page, pace_seconds=pace_seconds,
+        "shipping/item_estimation",
+        client.get_item_shipping_estimates,
+        flush,
+        max_pages=max_pages,
+        start_page=start_page,
+        pace_seconds=pace_seconds,
     )
 
 
@@ -610,15 +685,14 @@ def deactivate_items_missing_from_sweep(sweep_started_at) -> int:
     count = stale.count()
     if count:
         stale.update(active=False, updated_at=timezone.now())
-        logger.warning(
-            "{} Deactivated {} item(s) absent from the completed sweep.".format(_LOG_PREFIX, count)
-        )
+        logger.warning("{} Deactivated {} item(s) absent from the completed sweep.".format(_LOG_PREFIX, count))
     return count
 
 
 # ---------------------------------------------------------------------------------------
 # Customer-specific sweep
 # ---------------------------------------------------------------------------------------
+
 
 def _upsert_turn14_brand_pricing_skip_unchanged(
     instances: typing.List[src_models.Turn14BrandPricing],
@@ -676,7 +750,9 @@ def _upsert_turn14_brand_pricing_skip_unchanged(
                 IS DISTINCT FROM
                   (EXCLUDED.brand_id, EXCLUDED.type, EXCLUDED.purchase_cost, EXCLUDED.has_map,
                    EXCLUDED.can_purchase, EXCLUDED.pricelists)
-            """.format(placeholders),
+            """.format(
+                placeholders
+            ),
             params,
         )
     return len(instances)
@@ -710,9 +786,7 @@ def sweep_pricing_for_company_provider(
     from src.integrations.clients.turn_14 import client as turn_14_client
 
     company = company_provider.company
-    client = turn_14_client.Turn14ApiClient(
-        credentials=credentials_helper.get_feed_credentials(company_provider)
-    )
+    client = turn_14_client.Turn14ApiClient(credentials=credentials_helper.get_feed_credentials(company_provider))
     # Instance-level override, same mechanism as turn_14_global.get_global_client() -- lets
     # TURN14_GLOBAL_BASE_URL redirect pricing to Turn 14's sandbox during the temporary
     # integrator-credential validation window without touching the Turn14ApiClient class
@@ -732,16 +806,18 @@ def sweep_pricing_for_company_provider(
             attributes = row.get("attributes") or {}
             # updated_at is deliberately not set here -- _upsert_turn14_brand_pricing_skip_unchanged
             # computes and applies it itself, only when a row actually changes.
-            instances.append(src_models.Turn14BrandPricing(
-                external_id=external_id,
-                brand_id=brand_id,
-                company=company,
-                type=row.get("type"),
-                purchase_cost=_to_decimal(attributes.get("purchase_cost")),
-                has_map=bool(attributes.get("has_map", False)),
-                can_purchase=bool(attributes.get("can_purchase", False)),
-                pricelists=attributes.get("pricelists"),
-            ))
+            instances.append(
+                src_models.Turn14BrandPricing(
+                    external_id=external_id,
+                    brand_id=brand_id,
+                    company=company,
+                    type=row.get("type"),
+                    purchase_cost=_to_decimal(attributes.get("purchase_cost")),
+                    has_map=bool(attributes.get("has_map", False)),
+                    can_purchase=bool(attributes.get("can_purchase", False)),
+                    pricelists=attributes.get("pricelists"),
+                )
+            )
         if not instances:
             return 0
         instances = _dedupe_by_external_id(instances)
