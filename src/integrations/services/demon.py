@@ -557,6 +557,7 @@ def _ingest_stock(
         src_models.DirectBrandPart.objects.filter(provider=run.provider, active=True).values_list("sku", "id")
     )
     named = {sku: qty for sku, qty in result.rows if sku in active}
+    by_warehouse = result.warehouses or {}
     unknown = len(result.rows) - len(named)
     coverage = _pct(len(named), len(active))
     if not use_held and coverage < STOCK_COVERAGE_HOLD_PCT:
@@ -590,11 +591,14 @@ def _ingest_stock(
     parts = list(src_models.DirectBrandPart.objects.filter(provider=run.provider, active=True))
     for part in parts:
         part.stock_qty = named.get(part.sku, 0)
+        part.stock_by_warehouse = by_warehouse.get(part.sku, {}) if part.sku in named else {}
         part.stock_synced_at = synced_at
         part.stock_source_filename = stored.name[:255]
     with transaction.atomic():
         src_models.DirectBrandPart.objects.bulk_update(
-            parts, ["stock_qty", "stock_synced_at", "stock_source_filename"], batch_size=UPSERT_BATCH
+            parts,
+            ["stock_qty", "stock_by_warehouse", "stock_synced_at", "stock_source_filename"],
+            batch_size=UPSERT_BATCH,
         )
     zeroed = len(parts) - len(named)
     run.state["stock"] = {
@@ -630,8 +634,8 @@ def fetch_and_save_demon(
     file naming under 50% of active SKUs. ``apply_held_*`` applies the held file. An unrecognised stock file leaves
     stock unchanged and notifies staff (AC-20).
 
-    ``stock_file`` names a file already in the store to use as the stock file (the catalog has no stock pattern yet,
-    OQ-1; this is how staff and verification feed one). Without a pattern or this, stock stays untouched
+    ``stock_file`` names a file already in the store to use as the stock file instead of the newest one matching the
+    catalog's ``stock_file_pattern`` (staff and verification use it). With neither, stock stays untouched
     (``stock_qty`` NULL = "not reported yet").
 
     Raises ``DemonBrandResolutionError`` (nothing written) when the provider has not exactly one brand link.
@@ -989,7 +993,7 @@ def _propagate_parts(
                         warehouse_total_qty=part.stock_qty,
                         manufacturer_inventory=None,
                         manufacturer_esd=None,
-                        warehouse_availability=None,
+                        warehouse_availability=part.stock_by_warehouse or None,
                         last_synced_at=part.stock_synced_at or now,
                         updated_at=now,
                     )
@@ -1000,7 +1004,7 @@ def _propagate_parts(
                     src_models.ProviderPartInventory,
                     inventory,
                     unique_fields=["provider_part"],
-                    update_fields=["warehouse_total_qty", "last_synced_at", "updated_at"],
+                    update_fields=["warehouse_total_qty", "warehouse_availability", "last_synced_at", "updated_at"],
                 )
                 inventory_rows += len(inventory)
 

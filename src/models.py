@@ -4658,6 +4658,8 @@ class DirectBrandPart(django_db_models.Model):
     active = django_db_models.BooleanField(default=True)
     # NULL until the first stock file is applied; afterwards a full snapshot (0 when the file does not name the SKU).
     stock_qty = django_db_models.IntegerField(null=True, blank=True)
+    # {warehouse label: qty} from the same stock file when it has warehouse columns (stock_qty is their sum), else {}.
+    stock_by_warehouse = django_db_models.JSONField(default=dict, blank=True)
     stock_synced_at = django_db_models.DateTimeField(null=True, blank=True)
     stock_source_filename = django_db_models.CharField(max_length=255, null=True, blank=True)
     # MasterPart.id when this ingest created the master (purge marker); plain integer, no FK.

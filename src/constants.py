@@ -2969,11 +2969,11 @@ PROVIDER_CATALOG = [
         "direct_brand": True,
         "hidden": True,
         "product_lines": {"DEMON": "Demon", "RUGGED": "Rugged"},
-        # File-name patterns for the files in the house relay folder (price list, fitment); stock has no
-        # sample yet (stays None until one arrives).
+        # File-name patterns for the files in the house relay folder (price list, fitment, daily stock: Demon names it
+        # e.g. "2026-12-08-inventory.xlsx").
         "price_list_file_pattern": "Website Upload File*.xlsx",
         "fitment_file_patterns": {"DEMON": "Demon MC*.xlsx", "RUGGED": "Rugged MC*.xlsx"},
-        "stock_file_pattern": None,
+        "stock_file_pattern": "*inventory*",
         "connection_required_fields": [],
         "email_order_connection_required_fields": ["rep_email"],
         "email_order_connection_optional_fields": ["account_number", "cc_email", "reply_to_email"],
