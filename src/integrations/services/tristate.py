@@ -681,6 +681,14 @@ def fetch_tristate_inventory_and_pricing_for_company(
 
 def sync_tristate_company_pricing_for_company_provider(company_provider_id: int) -> None:
     """Entry point wired into integration_pricing_sync_jobs._fetch_raw_pricing."""
+    cp = src_models.CompanyProviders.objects.filter(id=company_provider_id).first()
+    if cp:
+        try:
+            tristate_client.TriStateApiClient(credentials=credentials_helper.get_order_credentials(cp))
+        except ValueError:
+            raise tristate_exceptions.TriStateFeedNotYetDeliveredException(
+                "No Tri-State file has been imported for this connection yet."
+            )
     fetch_tristate_inventory_and_pricing_for_company(company_provider_id)
 
 

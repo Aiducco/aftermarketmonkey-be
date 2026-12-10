@@ -41,6 +41,7 @@ from src.integrations import rate_limit as rate_limit_base
 from src.integrations.services import rough_country as rough_country_services
 from src.integrations.services import sb as sb_services
 from src.integrations.clients.the_wheel_group import exceptions as the_wheel_group_exceptions
+from src.integrations.clients.tristate import exceptions as tristate_exceptions
 from src.integrations.services import the_wheel_group as the_wheel_group_services
 from src.integrations.services import thoroughbred as thoroughbred_services
 from src.integrations.services import tirerack as tirerack_services
@@ -735,7 +736,10 @@ def run_integration_pricing_sync_job(job: src_models.IntegrationPricingSyncJob) 
         )
         return
 
-    except the_wheel_group_exceptions.TheWheelGroupFeedNotYetDeliveredException as e:
+    except (
+        the_wheel_group_exceptions.TheWheelGroupFeedNotYetDeliveredException,
+        tristate_exceptions.TriStateFeedNotYetDeliveredException,
+    ) as e:
         # Not a failure, and the rows this run already wrote (public mastersheet list pricing)
         # stay written -- see that exception's own docstring. Deferred an hour rather than
         # retried next cycle: nothing about this company's relay folder changes faster than that,
