@@ -31,7 +31,8 @@ DB_FIELDS = [
     "db_in_stock",
 ]
 FILTERABLE_ATTRIBUTES = ["brand_name", "fitment_keys", "distributor_names"] + DB_FIELDS
-MAX_VALUES_PER_FACET = 1000
+# make|model pairs: ~2,000+ distinct across Demon today; Meilisearch silently truncates a facet past this.
+MAX_VALUES_PER_FACET = 10000
 MAX_TOTAL_HITS = 5000
 BATCH_SIZE = 500
 
