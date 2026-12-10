@@ -127,11 +127,7 @@ def refresh_tse_brands_from_api(company_provider_id: int) -> int:
         logger.error("{} get_brands failed: {}".format(_LOG_PREFIX, e))
         return 0
 
-    by_aaia = {
-        b["aaia_brand_code"].upper(): b
-        for b in api_brands
-        if b.get("aaia_brand_code") and b.get("brand_code")
-    }
+    by_aaia = {b["aaia_brand_code"].upper(): b for b in api_brands if b.get("aaia_brand_code") and b.get("brand_code")}
     if not by_aaia:
         logger.info("{} get_brands returned no usable rows.".format(_LOG_PREFIX))
         return 0
@@ -191,9 +187,7 @@ def sync_unmapped_tse_brands_to_brands() -> int:
         kind=src_enums.BrandProviderKind.TRI_STATE.value,
     ).first()
 
-    mapped_tse_ids = set(
-        src_models.BrandTSEBrandMapping.objects.values_list("tse_brand_id", flat=True).distinct()
-    )
+    mapped_tse_ids = set(src_models.BrandTSEBrandMapping.objects.values_list("tse_brand_id", flat=True).distinct())
     unmapped = list(
         src_models.TSEBrand.objects.exclude(id__in=mapped_tse_ids)
         .exclude(aaia_code__isnull=True)
@@ -246,14 +240,10 @@ def sync_unmapped_tse_brands_to_brands() -> int:
             if (tb.name or "").strip().upper() in _FUZZY_MATCH_EXCLUSIONS:
                 continue
             parts = normalize_upper_words(tb.name or "").split()
-            candidates: typing.List[src_models.Brands] = (
-                list(brands_first_index.get(parts[0], ())) if parts else []
-            )
+            candidates: typing.List[src_models.Brands] = list(brands_first_index.get(parts[0], ())) if parts else []
             if not candidates:
                 if all_brands_fallback is None:
-                    all_brands_fallback = list(
-                        src_models.Brands.objects.only("id", "name", "aaia_code").order_by("id")
-                    )
+                    all_brands_fallback = list(src_models.Brands.objects.only("id", "name", "aaia_code").order_by("id"))
                 candidates = all_brands_fallback
             brand = best_fuzzy_brand_match(tb.name or "", candidates)
             if brand:
@@ -268,7 +258,8 @@ def sync_unmapped_tse_brands_to_brands() -> int:
     # Phase 4 -- create a new Brands row for anything still unresolved (excluding the hand-
     # verified collision in _FUZZY_MATCH_EXCLUSIONS, which stays unmapped on purpose).
     still_unresolved = [
-        tb for tb in unmapped
+        tb
+        for tb in unmapped
         if tb.id not in resolved_by_id and (tb.name or "").strip().upper() not in _FUZZY_MATCH_EXCLUSIONS
     ]
     created_brands = 0
@@ -281,9 +272,7 @@ def sync_unmapped_tse_brands_to_brands() -> int:
             new_name_to_aaia[name_upper] = (tb.aaia_code or "").strip().upper() or None
 
         existing_names = set(
-            src_models.Brands.objects.filter(name__in=list(new_name_to_aaia.keys())).values_list(
-                "name", flat=True
-            )
+            src_models.Brands.objects.filter(name__in=list(new_name_to_aaia.keys())).values_list("name", flat=True)
         )
         new_rows = [
             src_models.Brands(
@@ -299,10 +288,7 @@ def sync_unmapped_tse_brands_to_brands() -> int:
             src_models.Brands.objects.bulk_create(new_rows, ignore_conflicts=True)
             created_brands = len(new_rows)
 
-        by_name = {
-            b.name: b
-            for b in src_models.Brands.objects.filter(name__in=list(new_name_to_aaia.keys()))
-        }
+        by_name = {b.name: b for b in src_models.Brands.objects.filter(name__in=list(new_name_to_aaia.keys()))}
         for tb in still_unresolved:
             name_upper = (tb.name or "").strip().upper()
             brand = by_name.get(name_upper)
@@ -327,7 +313,8 @@ def sync_unmapped_tse_brands_to_brands() -> int:
         brand_ids = {b.id for b in resolved_by_id.values()}
         existing_bp_ids = set(
             src_models.BrandProviders.objects.filter(
-                provider=tse_provider, brand_id__in=brand_ids,
+                provider=tse_provider,
+                brand_id__in=brand_ids,
             ).values_list("brand_id", flat=True)
         )
         bp_to_create = [
@@ -338,16 +325,20 @@ def sync_unmapped_tse_brands_to_brands() -> int:
         if bp_to_create:
             src_models.BrandProviders.objects.bulk_create(bp_to_create, ignore_conflicts=True)
 
-    unresolved_names = [
-        "{} ({})".format(tb.name, tb.aaia_code) for tb in unmapped if tb.id not in resolved_by_id
-    ]
+    unresolved_names = ["{} ({})".format(tb.name, tb.aaia_code) for tb in unmapped if tb.id not in resolved_by_id]
     logger.info(
         "{} Mapped {}/{} unmapped TSE brands (aaia: {}, compact: {}, fuzzy: {}, created: {}); "
         "{} unresolved; {} BrandProviders created. Unresolved: {}".format(
-            _LOG_PREFIX, len(resolved_by_id), len(unmapped),
+            _LOG_PREFIX,
+            len(resolved_by_id),
+            len(unmapped),
             len(resolved_by_id) - compact_matches - fuzzy_matches - created_brands,
-            compact_matches, fuzzy_matches, created_brands,
-            len(unresolved_names), len(bp_to_create), ", ".join(unresolved_names[:20]),
+            compact_matches,
+            fuzzy_matches,
+            created_brands,
+            len(unresolved_names),
+            len(bp_to_create),
+            ", ".join(unresolved_names[:20]),
         )
     )
     return len(new_mappings)
@@ -374,8 +365,15 @@ def sync_tse_parts_from_tristate_part_seed() -> int:
             src_models.TriStatePart.objects.filter(id__gt=last_id)
             .order_by("id")
             .values(
-                "id", "aaia_brand_code", "part_number", "name", "description",
-                "pace_image", "aw_image", "tse_category", "tse_subcategory",
+                "id",
+                "aaia_brand_code",
+                "part_number",
+                "name",
+                "description",
+                "pace_image",
+                "aw_image",
+                "tse_category",
+                "tse_subcategory",
             )[:_CATALOG_SYNC_UPSERT_BATCH]
         )
         if not batch:
@@ -480,9 +478,7 @@ def fetch_tristate_inventory_and_pricing_for_company(
     CompanyProviders.status_reason as it runs -- see _report_sync_progress.
     """
     cp = (
-        src_models.CompanyProviders.objects.filter(id=company_provider_id)
-        .select_related("company", "provider")
-        .first()
+        src_models.CompanyProviders.objects.filter(id=company_provider_id).select_related("company", "provider").first()
     )
     if not cp:
         logger.warning("{} No CompanyProviders row id={}.".format(_LOG_PREFIX, company_provider_id))
@@ -504,17 +500,15 @@ def fetch_tristate_inventory_and_pricing_for_company(
     if resume_skip_hours:
         cutoff = timezone.now() - timezone.timedelta(hours=resume_skip_hours)
         already_fresh_ids = set(
-            src_models.TSECompanyPricing.objects.filter(
-                company_id=cp.company_id, updated_at__gte=cutoff
-            ).values_list("part_id", flat=True)
+            src_models.TSECompanyPricing.objects.filter(company_id=cp.company_id, updated_at__gte=cutoff).values_list(
+                "part_id", flat=True
+            )
         )
         if already_fresh_ids:
             already_fresh_count = len(already_fresh_ids)
             parts_qs = parts_qs.exclude(id__in=already_fresh_ids)
 
-    parts = list(
-        parts_qs.values("id", "part_number", "brand_id", "brand__warehouse_code", "brand__aaia_code")
-    )
+    parts = list(parts_qs.values("id", "part_number", "brand_id", "brand__warehouse_code", "brand__aaia_code"))
     if already_fresh_count:
         logger.info(
             "{} company_provider_id={}: skipping {} part(s) already synced in the last {}h "
@@ -587,9 +581,7 @@ def fetch_tristate_inventory_and_pricing_for_company(
             total_pricing_written += len(pricing_upserts)
             pricing_upserts = []
 
-    skip_note = (
-        " ({} part(s) already fresh, skipped)".format(already_fresh_count) if already_fresh_count else ""
-    )
+    skip_note = " ({} part(s) already fresh, skipped)".format(already_fresh_count) if already_fresh_count else ""
     _report_sync_progress(
         cp, "Tri-State sync starting: 0/{} batches ({} parts){}.".format(total_chunks, len(parts), skip_note)
     )
@@ -641,8 +633,12 @@ def fetch_tristate_inventory_and_pricing_for_company(
                 progress_message = (
                     "Tri-State sync in progress: {}/{} batches ({}%), {} items fetched, "
                     "{} TSEParts + {} TSECompanyPricing written so far.".format(
-                        chunks_done, total_chunks, pct,
-                        total_fetched, total_parts_written, total_pricing_written,
+                        chunks_done,
+                        total_chunks,
+                        pct,
+                        total_fetched,
+                        total_parts_written,
+                        total_pricing_written,
                     )
                 )
                 logger.info("{} company_provider_id={}: {}".format(_LOG_PREFIX, company_provider_id, progress_message))
@@ -652,9 +648,7 @@ def fetch_tristate_inventory_and_pricing_for_company(
 
     if brand_warehouse_code_updates:
         brands_to_update = []
-        existing = {
-            b.id: b for b in src_models.TSEBrand.objects.filter(id__in=brand_warehouse_code_updates.keys())
-        }
+        existing = {b.id: b for b in src_models.TSEBrand.objects.filter(id__in=brand_warehouse_code_updates.keys())}
         for brand_id, resolved_code in brand_warehouse_code_updates.items():
             brand = existing.get(brand_id)
             if brand and brand.warehouse_code != resolved_code:
@@ -802,9 +796,7 @@ def describe_tristate_relay_folder(
     try:
         client = tristate_sftp_client.TriStateSFTPClient(credentials=credentials_helper.get_feed_credentials(cp))
     except ValueError as e:
-        logger.warning(
-            "{} company_provider_id={}: no usable relay credentials ({}).".format(_LOG_PREFIX, cp.id, e)
-        )
+        logger.warning("{} company_provider_id={}: no usable relay credentials ({}).".format(_LOG_PREFIX, cp.id, e))
         return []
 
     entries = client.list_relay_files()
@@ -855,9 +847,7 @@ def fetch_and_save_tristate_catalog_and_inventory(force_download: bool = False) 
     except tristate_exceptions.TriStateFileNotFoundError as e:
         # Expected until a rep sets delivery up. Log what IS in the folder, so a file delivered
         # under an unexpected name shows up here instead of looking like nothing at all.
-        logger.info(
-            "{} company_provider_id={}: no feed delivered yet ({}).".format(_LOG_PREFIX, cp.id, e)
-        )
+        logger.info("{} company_provider_id={}: no feed delivered yet ({}).".format(_LOG_PREFIX, cp.id, e))
         try:
             describe_tristate_relay_folder(cp.id)
         except tristate_exceptions.TriStateException as inner:
@@ -870,8 +860,6 @@ def fetch_and_save_tristate_catalog_and_inventory(force_download: bool = False) 
     logger.warning(
         "{} company_provider_id={}: Tri-State feed files downloaded but NOT ingested -- the row "
         "parser is still a placeholder. The layouts logged just above are what it has to be "
-        "written against; nothing was written to TSEParts or TSECompanyPricing.".format(
-            _LOG_PREFIX, cp.id
-        )
+        "written against; nothing was written to TSEParts or TSECompanyPricing.".format(_LOG_PREFIX, cp.id)
     )
     return 0
