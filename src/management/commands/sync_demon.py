@@ -40,7 +40,7 @@ class Command(BaseCommand):
             "--stock-file",
             type=str,
             default=None,
-            help="Name of a file in the Demon store to use as the stock file (the catalog has no stock pattern yet).",
+            help="Name of a file in the Demon store to use as the stock file (default: the newest file matching the stock pattern).",
         )
 
     def handle(self, *args, **options):

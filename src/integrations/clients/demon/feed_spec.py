@@ -4,8 +4,9 @@ product line, Demon and Rugged layouts differ) and the daily stock file.
 
 Everything here takes bytes and returns plain Python values: no Django models, no network, no disk.
 Columns are resolved by header name (never by position), because Rugged's fitment SKU column sits in a
-different place from Demon's. The stock file has **no sample yet** (OQ-1): its parser accepts the header
-aliases below and raises ``DemonStockFormatError`` on anything else, so an unknown layout changes nothing.
+different place from Demon's. The stock file (first sample 2026-12-08: ``PDI P/No.``, ``Stock``, ``T1``, ``T7``,
+``T8``) is read by its SKU column and its warehouse columns; anything unrecognised raises ``DemonStockFormatError``,
+so an unknown layout changes nothing.
 """
 import csv
 import datetime
@@ -58,6 +59,10 @@ FITMENT_REQUIRED = ("year", "make", "model", "sku")
 STOCK_SKU_COLUMNS = ("sku", "part number", "part_number", "part #", "part no", "pdi p/no.", "item", "item number")
 STOCK_QTY_COLUMNS = ("qty", "quantity", "available", "available qty", "quantity available", "on hand", "stock")
 STOCK_MAX_HEADER_SCAN_ROWS = 10
+# Per-warehouse quantity columns (header -> label shown to shops). When any is present the SKU's total is the sum of
+# these columns and the file's own total column is ignored. Demon (sample 2026-12-08): T7 New York, T8 California; T1
+# not named yet, so it keeps its code as its label until Demon says what it is.
+STOCK_WAREHOUSE_COLUMNS: typing.Dict[str, str] = {"T1": "T1", "T7": "New York", "T8": "California"}
 
 _ALL_YEARS = {"all", "all year", "all years"}
 _RANGE_RE = re.compile(r"^(\d{4})\s*[-–—]\s*(\d{4})$")
@@ -347,6 +352,8 @@ def parse_fitment(data: bytes) -> FitmentResult:
 class StockResult(typing.NamedTuple):
     rows: typing.List[typing.Tuple[str, int]]
     skipped_qty: int
+    # {sku: {warehouse label: qty}} when the file has warehouse columns (STOCK_WAREHOUSE_COLUMNS), else empty.
+    warehouses: typing.Dict[str, typing.Dict[str, int]] = {}
 
 
 def _stock_raw_rows(data: bytes, filename: str) -> typing.List[tuple]:
@@ -377,35 +384,60 @@ def _stock_raw_rows(data: bytes, filename: str) -> typing.List[tuple]:
 
 def parse_stock(data: bytes, filename: str = "") -> StockResult:
     """
-    Stock file (xlsx or csv) -> ``[(sku, qty)]``. **Unconfirmed format** (no sample, OQ-1): a header row with a
-    SKU alias and a quantity alias (``STOCK_SKU_COLUMNS`` / ``STOCK_QTY_COLUMNS``, exact match) must appear in the
-    first rows; otherwise ``DemonStockFormatError`` is raised. Quantities are whole numbers (negative -> 0); a row
-    with an unreadable quantity is skipped and counted. A SKU named on several rows gets the sum.
+    Stock file (xlsx or csv) -> ``[(sku, qty)]`` plus, when present, per-warehouse quantities. A header row with a
+    SKU alias (``STOCK_SKU_COLUMNS``, exact match) and either warehouse columns (``STOCK_WAREHOUSE_COLUMNS``) or a
+    quantity alias (``STOCK_QTY_COLUMNS``) must appear in the first rows; otherwise ``DemonStockFormatError``. With
+    warehouse columns a SKU's total is the sum of its warehouses. Quantities are whole numbers (negative -> 0; a blank
+    warehouse cell is 0); a row with an unreadable quantity is skipped and counted. A SKU named on several rows gets
+    the sum.
     """
     raw = _stock_raw_rows(data, filename)
     header_at = sku_col = qty_col = None
+    warehouse_cols: typing.List[typing.Tuple[int, str]] = []
     for i, row in enumerate(raw[:STOCK_MAX_HEADER_SCAN_ROWS]):
         sku_idx = find_column(row, STOCK_SKU_COLUMNS)
+        if sku_idx is None:
+            continue
+        found = [(find_column(row, (code,)), label) for code, label in STOCK_WAREHOUSE_COLUMNS.items()]
+        found = [(idx, label) for idx, label in found if idx is not None and idx != sku_idx]
         qty_idx = find_column(row, STOCK_QTY_COLUMNS)
-        if sku_idx is not None and qty_idx is not None and sku_idx != qty_idx:
-            header_at, sku_col, qty_col = i, sku_idx, qty_idx
+        if found or (qty_idx is not None and qty_idx != sku_idx):
+            header_at, sku_col, qty_col, warehouse_cols = i, sku_idx, qty_idx, found
             break
     if header_at is None:
         raise exceptions.DemonStockFormatError(
-            "Stock file header not recognised (need a SKU column {} and a quantity column {})".format(
-                STOCK_SKU_COLUMNS, STOCK_QTY_COLUMNS
+            "Stock file header not recognised (need a SKU column {} and warehouse columns {} or a quantity column {})".format(
+                STOCK_SKU_COLUMNS, tuple(STOCK_WAREHOUSE_COLUMNS), STOCK_QTY_COLUMNS
             )
         )
 
     totals: typing.Dict[str, int] = {}
+    warehouses: typing.Dict[str, typing.Dict[str, int]] = {}
     skipped_qty = 0
     for row in raw[header_at + 1 :]:
         sku = _text(_cell(row, sku_col))
         if not sku:
+            continue
+        if warehouse_cols:
+            per: typing.Dict[str, int] = {}
+            for idx, label in warehouse_cols:
+                cell = _cell(row, idx)
+                qty = Decimal(0) if cell is None or _text(cell) == "" else _decimal(cell)
+                if qty is None or qty != qty.to_integral_value():
+                    per = {}
+                    break
+                per[label] = max(int(qty), 0)
+            if not per:
+                skipped_qty += 1
+                continue
+            into = warehouses.setdefault(sku, {})
+            for label, qty in per.items():
+                into[label] = into.get(label, 0) + qty
+            totals[sku] = totals.get(sku, 0) + sum(per.values())
             continue
         qty = _decimal(_cell(row, qty_col))
         if qty is None or qty != qty.to_integral_value():
             skipped_qty += 1
             continue
         totals[sku] = totals.get(sku, 0) + max(int(qty), 0)
-    return StockResult(list(totals.items()), skipped_qty)
+    return StockResult(list(totals.items()), skipped_qty, warehouses)
