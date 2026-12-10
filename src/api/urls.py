@@ -169,6 +169,7 @@ from src.api.views.parts import (
     PartDetailView,
     PartProviderRefreshInventoryView,
     PartsBulkPricingView,
+    PartsFitmentConditionsView,
     PartsSearchView,
 )
 from src.api.views.purchase_orders import (
@@ -441,6 +442,11 @@ urlpatterns = [
         "parts/bulk-pricing/",
         PartsBulkPricingView.as_view(),
         name="parts_bulk_pricing",
+    ),
+    path(
+        "parts/fitment-conditions/",
+        PartsFitmentConditionsView.as_view(),
+        name="parts_fitment_conditions",
     ),
     path(
         "parts/<int:id>/providers/<int:provider_id>/refresh-inventory/",

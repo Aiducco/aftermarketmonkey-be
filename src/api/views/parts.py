@@ -257,6 +257,78 @@ class PartsBulkPricingView(views.View):
         )
 
 
+class PartsFitmentConditionsView(views.View):
+    """
+    POST /parts/fitment-conditions/ - for a page of search results and the selected vehicle, the direct brand's
+    (Demon) position and note per part, so the results list can tell a stock axle from a lift-kit one. Body:
+    {"master_part_ids": [...], "year": 2019, "make": "Polaris", "model": "Ranger Crew XP 1000 EPS"}. Read-only, does
+    not count detail views. See parts_services.get_fitment_conditions.
+    """
+
+    def post(self, request: http.HttpRequest, *args: typing.Any, **kwargs: typing.Any) -> http.HttpResponse:
+        err, company_id = _auth_check(request)
+        if err:
+            return err
+        if not company_id:
+            return http.HttpResponse(
+                headers={"Content-Type": "application/json"},
+                content=simplejson.dumps({"message": "No company found in token"}),
+                status=400,
+            )
+
+        try:
+            body = simplejson.loads(request.body) if request.body else {}
+        except simplejson.JSONDecodeError:
+            return http.HttpResponse(
+                headers={"Content-Type": "application/json"},
+                content=simplejson.dumps({"message": "Invalid JSON body"}),
+                status=400,
+            )
+        if not isinstance(body, dict):
+            return http.HttpResponse(
+                headers={"Content-Type": "application/json"},
+                content=simplejson.dumps({"message": "Invalid JSON body"}),
+                status=400,
+            )
+
+        master_part_ids = body.get("master_part_ids")
+        if not isinstance(master_part_ids, list) or not all(
+            isinstance(mpid, int) and not isinstance(mpid, bool) for mpid in master_part_ids
+        ):
+            return http.HttpResponse(
+                headers={"Content-Type": "application/json"},
+                content=simplejson.dumps({"message": "master_part_ids must be a list of integers"}),
+                status=400,
+            )
+
+        try:
+            data = parts_services.get_fitment_conditions(
+                master_part_ids=master_part_ids,
+                year=body.get("year"),
+                make=body.get("make"),
+                model=body.get("model"),
+            )
+        except parts_services.PartsServiceError as e:
+            return http.HttpResponse(
+                headers={"Content-Type": "application/json"},
+                content=simplejson.dumps({"message": e.message}),
+                status=e.status,
+            )
+        except Exception as e:
+            logger.exception("{} Fitment conditions error: {}".format(_LOG_PREFIX, str(e)))
+            return http.HttpResponse(
+                headers={"Content-Type": "application/json"},
+                content=simplejson.dumps({"message": "Error fetching fitment conditions"}),
+                status=500,
+            )
+
+        return http.HttpResponse(
+            headers={"Content-Type": "application/json"},
+            content=simplejson.dumps({"data": data}),
+            status=200,
+        )
+
+
 class PartDetailView(views.View):
     """GET /parts/<id>/ - MasterPart plus per-provider rows; inventory/pricing only if company integrates that provider."""
 
