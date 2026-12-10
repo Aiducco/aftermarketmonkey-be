@@ -1705,6 +1705,13 @@ def _order_gating_feed_status_enum(
     return _status_enum_from_stored(company_provider.status)
 
 
+# TEMPORARY, with the Holley PROVIDER_CATALOG entry: the connection only collects the dealer's B2B
+# login and we can't reach their portal with it, so it must not read as connected.
+_HOLLEY_WAITING_REASON = (
+    "Your Holley details are saved. Portal access isn't available yet, so no Holley data is loaded."
+)
+
+
 def _connection_status_fields(
     status: typing.Optional["src_enums.CompanyProviderConnectionStatus"],
     reason: typing.Optional[str],
@@ -2322,6 +2329,10 @@ def _connect_company_provider(
         status_fields.update(_connection_status_fields(status_enum, status_reason))
     if order_fields_touched:
         status_fields.update(_order_connection_status_fields(order_status_enum, order_status_reason))
+    if provider.kind == src_enums.BrandProviderKind.HOLLEY_PERFORMANCE.value:
+        status_fields.update(
+            _connection_status_fields(src_enums.CompanyProviderConnectionStatus.WAITING, _HOLLEY_WAITING_REASON)
+        )
 
     # "order" is never persisted onto CompanyProviders.credentials — only "feed" lives there;
     # order credentials go to this connection's default CompanyProviderOrderAccount row instead
@@ -2525,6 +2536,10 @@ def update_connection(
         status_fields.update(_connection_status_fields(status_enum, status_reason))
     if order_fields_touched:
         status_fields.update(_order_connection_status_fields(order_status_enum, order_status_reason))
+    if cp.provider.kind == src_enums.BrandProviderKind.HOLLEY_PERFORMANCE.value:
+        status_fields.update(
+            _connection_status_fields(src_enums.CompanyProviderConnectionStatus.WAITING, _HOLLEY_WAITING_REASON)
+        )
     for field, value in status_fields.items():
         setattr(cp, field, value)
     cp.save()
