@@ -11,8 +11,10 @@ bank details are never asked for, so they are never stored.
 """
 
 import base64
+import concurrent.futures
 import io
 import logging
+import threading
 import typing
 from typing import Literal
 
@@ -28,6 +30,9 @@ SHORTLIST_BATCH = 100
 _TIMEOUT_SECONDS = 180
 _TEXT_MAX_CHARS = 15000
 _PDF_MAX_PAGES = 5
+# Claude calls in flight across every mailbox this process reads (the cron reads mailboxes in parallel).
+_CALL_SLOTS = threading.BoundedSemaphore(int(getattr(settings, "ORDER_EMAIL_AI_CONCURRENCY", 8)))
+_SHORTLIST_WORKERS = 3
 
 
 class OrderEmailAIError(Exception):
@@ -49,7 +54,8 @@ def _client() -> anthropic.Anthropic:
 
 def _call(**kwargs) -> typing.Any:
     try:
-        response = _client().messages.parse(**kwargs)
+        with _CALL_SLOTS:
+            response = _client().messages.parse(**kwargs)
     except anthropic.RateLimitError as e:
         logger.warning("Order email read rate limited: %s", e)
         raise OrderEmailAIError("rate limited") from e
@@ -96,12 +102,13 @@ def shortlist(rows: typing.Sequence[typing.Dict[str, str]]) -> typing.Tuple[typi
     shortlisted."""
     results: typing.List[typing.Dict] = [{"shortlist": False, "supplier": None} for _ in rows]
     usage = {"input_tokens": 0, "output_tokens": 0}
-    for start in range(0, len(rows), SHORTLIST_BATCH):
+
+    def one(start: int) -> typing.Tuple[int, typing.Any]:
         chunk = rows[start : start + SHORTLIST_BATCH]
         lines = "\n".join(
             "{}\t{}\t{}\t{}".format(i, row["from"], row.get("to", ""), row["subject"]) for i, row in enumerate(chunk)
         )
-        response = _call(
+        return start, _call(
             model=SHORTLIST_MODEL,
             max_tokens=16000,
             system=_SHORTLIST_SYSTEM,
@@ -114,6 +121,11 @@ def shortlist(rows: typing.Sequence[typing.Dict[str, str]]) -> typing.Tuple[typi
             ],
             output_format=_ShortlistBatch,
         )
+
+    with concurrent.futures.ThreadPoolExecutor(_SHORTLIST_WORKERS) as pool:
+        responses = list(pool.map(one, range(0, len(rows), SHORTLIST_BATCH)))
+    for start, response in responses:
+        chunk = rows[start : start + SHORTLIST_BATCH]
         usage["input_tokens"] += response.usage.input_tokens
         usage["output_tokens"] += response.usage.output_tokens
         for row in response.parsed_output.rows:

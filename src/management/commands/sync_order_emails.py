@@ -2,17 +2,22 @@
 Order emails (src.api.services.order_emails): read connected mailboxes' supplier order emails and fill order tracking.
 
 Cron, every 15 minutes, no arguments: for every connected mailbox whose first read was approved, read what arrived
-since the last run and apply it. A mailbox failing is logged and the others go on; one whose Google access was removed
-becomes needs_reconnect and is skipped until the shop reconnects. Runs only one at a time (a lock in the cache).
+since the last run (one batch, newest first) and apply it. Mailboxes are read in parallel (MAILBOX_WORKERS), each under
+its own lock in the cache, so a slow mailbox never holds up the others and a run still going is never doubled. A mailbox
+failing is logged and the others go on; one whose Google access was removed becomes needs_reconnect and is skipped
+until the shop reconnects.
 
 A new mailbox is turned on by a person, for one company:
-  --company <id> --read      read the last 90 days (Claude: this costs money) and store the reads; no order changes.
+  --company <id> --read      read the last 90 days (Claude: this costs money), batch after batch, newest first, each
+                             email stored as it is read; no order changes. Safe to stop and start again.
   --company <id> --dry-run   print what applying the stored reads would create and fill (nothing is written).
   --company <id> --approve   apply them and turn the cron on for this mailbox.
 """
 
+import concurrent.futures
 import logging
 
+from django import db
 from django.core.cache import cache
 from django.core.management.base import BaseCommand, CommandError
 
@@ -22,8 +27,9 @@ from src.integrations.services import order_email_ai
 
 logger = logging.getLogger(__name__)
 
-_LOCK_KEY = "sync_order_emails:lock"
+_LOCK_KEY = "sync_order_emails:lock:{}"  # per mailbox connection
 _LOCK_SECONDS = 3 * 60 * 60
+MAILBOX_WORKERS = 4
 # Sonnet 5.5 and Haiku 5.5 list prices per million tokens (input, output), for the cost line only.
 _PRICES = {"claude-sonnet-5-5": (2.0, 10.0)}
 
@@ -43,18 +49,32 @@ class Command(BaseCommand):
             raise CommandError("--read, --dry-run and --approve need --company.")
         if sum(bool(options[k]) for k in ("read", "dry_run", "approve")) > 1:
             raise CommandError("Pass one of --read, --dry-run, --approve.")
-        if not cache.add(_LOCK_KEY, "1", _LOCK_SECONDS):
-            self.stdout.write("Another sync_order_emails run is in progress; nothing to do.")
+        if not manual:
+            self._cron(options["company"])
+            return
+        connection = self._connection(options["company"])
+        if options["dry_run"]:
+            # Writes nothing, so it may run while the mailbox is being read: it shows what is stored so far.
+            self._apply(options["company"], dry_run=True)
+            return
+        if not self._lock(connection):
+            self.stdout.write("This mailbox is being read by another run; nothing to do.")
             return
         try:
             if options["read"]:
                 self._read(options["company"])
-            elif options["dry_run"] or options["approve"]:
-                self._apply(options["company"], dry_run=options["dry_run"])
             else:
-                self._cron(options["company"])
+                self._apply(options["company"], dry_run=options["dry_run"])
         finally:
-            cache.delete(_LOCK_KEY)
+            self._unlock(connection)
+
+    @staticmethod
+    def _lock(connection) -> bool:
+        return cache.add(_LOCK_KEY.format(connection.id), "1", _LOCK_SECONDS)
+
+    @staticmethod
+    def _unlock(connection) -> None:
+        cache.delete(_LOCK_KEY.format(connection.id))
 
     def _connection(self, company_id: int) -> src_models.MailboxConnection:
         connection = src_models.MailboxConnection.objects.filter(
@@ -70,14 +90,24 @@ class Command(BaseCommand):
         connection = self._connection(company_id)
         if not order_email_ai.is_configured():
             raise CommandError("ORDER_EMAIL_ANTHROPIC_API_KEY is not set.")
-        summary = order_emails.read_new(connection)
-        connection.refresh_from_db()
-        self._print_read(company_id, summary, connection.status)
+        while True:
+            summary = order_emails.read_new(connection)
+            connection.refresh_from_db()
+            self._print_read(company_id, summary, connection.status)
+            if not summary.deferred or connection.status != src_models.MailboxConnection.STATUS_CONNECTED:
+                break
+            if not (summary.read or summary.skipped or summary.failed):
+                self.stdout.write("No progress in this batch; stopping. Run --read again later.")
+                break
 
     def _print_read(self, company_id, summary, status) -> None:
+        self.stdout.write(self._read_line(company_id, summary, status))
+
+    @staticmethod
+    def _read_line(company_id, summary, status) -> str:
         price_in, price_out = _PRICES["claude-sonnet-5-5"]
         cost = summary.input_tokens / 1e6 * price_in + summary.output_tokens / 1e6 * price_out
-        self.stdout.write(
+        return (
             "company {}: {} listed, {} new, {} shortlisted, {} read ({} order emails, {} other), {} skipped, {} failed, "
             "{} left for the next run | ~${:.2f} ({} in / {} out tokens) | mailbox {}".format(
                 company_id,
@@ -125,18 +155,30 @@ class Command(BaseCommand):
         ).order_by("last_sync_at")
         if company_id:
             connections = connections.filter(company_id=company_id)
-        for connection in connections:
-            try:
-                summary, report = order_emails.sync(connection)
-            except Exception:
-                logger.exception("Order email sync failed for company %s", connection.company_id)
-                self.stdout.write("company {}: failed".format(connection.company_id))
-                continue
+        with concurrent.futures.ThreadPoolExecutor(MAILBOX_WORKERS) as pool:
+            lines = list(pool.map(self._cron_one, list(connections)))
+        for line in lines:
+            for text in line:
+                self.stdout.write(text)
+
+    def _cron_one(self, connection) -> list:
+        """One mailbox in its own thread (and DB connection); returns the lines to print."""
+        if not self._lock(connection):
+            return ["company {}: still being read by an earlier run; skipped".format(connection.company_id)]
+        try:
+            summary, report = order_emails.sync(connection)
             connection.refresh_from_db()
-            self._print_read(connection.company_id, summary, connection.status)
+            lines = [self._read_line(connection.company_id, summary, connection.status)]
             if report is not None:
-                self.stdout.write(
+                lines.append(
                     "company {}: applied {} order emails ({} events, {} new boxes, {} new orders)".format(
                         connection.company_id, report.messages, report.events, report.packages, len(report.created)
                     )
                 )
+            return lines
+        except Exception:
+            logger.exception("Order email sync failed for company %s", connection.company_id)
+            return ["company {}: failed".format(connection.company_id)]
+        finally:
+            self._unlock(connection)
+            db.connection.close()
