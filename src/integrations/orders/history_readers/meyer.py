@@ -267,8 +267,8 @@ class MeyerOrderHistoryReader(history.OrderHistoryReader):
         something better, and says it for almost every order: the literal "Delivered", or a date,
         or a business-day range, or "Unavailable" for a non-Meyer shipment it cannot see.
 
-        So status becomes Delivered where Meyer says so, and falls back to the listing's own
-        Invoiced/Open otherwise -- a billing fact, which is all there is to say until it arrives.
+        Its "Delivered" is not a delivery (it reads so on open, uninvoiced orders too), so the
+        status is the billing fact: Invoiced or Open.
 
         Best-effort: a failure leaves the order exactly as the listing described it."""
         try:
@@ -310,9 +310,9 @@ class MeyerOrderHistoryReader(history.OrderHistoryReader):
 
         # Status and ETA apply whether or not this order needed lines.
         eta_raw = (detail.get("DeliveryETA") or "").strip()
-        if eta_raw.lower() == "delivered":
-            result.status = "Delivered"
-        elif (detail.get("Invoiced") or "").strip().lower() == "yes":
+        # Meyer's "Delivered" is not a delivery (it reads so on open, uninvoiced orders too; see
+        # meyer_orders._meyer_ship_date): the status stays the billing fact.
+        if (detail.get("Invoiced") or "").strip().lower() == "yes":
             result.status = "Invoiced"
         elif detail.get("Invoiced"):
             result.status = "Open"
