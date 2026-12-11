@@ -75,6 +75,7 @@ from src.integrations.services import (
     wps,
     xdp,
 )
+from src.search import direct_brands_index
 from src.search.meilisearch_client import is_configured, reindex_all_master_parts_zero_downtime
 
 logger = logging.getLogger(__name__)
@@ -284,6 +285,16 @@ class Command(BaseCommand):
                 )
                 master_parts.sync_all_master_parts_global()
             self.stdout.write(self.style.SUCCESS("Master parts global sync completed."))
+
+            # Direct-brand search index (Demon's own filters on parts search): small, rebuilt right after the
+            # global sync so the hourly Demon import (stock, prices, fitment) shows up without the nightly reindex.
+            with self._audited_step(
+                "ingest_all_providers_direct_brand_index",
+                "Direct-brand search index rebuilt.",
+                continue_on_error=True,
+            ):
+                uploaded, deleted = direct_brands_index.reindex()
+                self._ingest_log("direct-brand search index: {} parts, {} removed".format(uploaded, deleted))
 
             # ----------------------------------------------------------------
             # Phase 3: Enqueue per-company pricing sync jobs.
