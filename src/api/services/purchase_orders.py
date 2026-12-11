@@ -2051,7 +2051,26 @@ def _claim_refresh_slot(purchase_order_id: int) -> bool:
 # -- Order tracking read side (tracked plans only; database only, never a distributor or carrier call) ------------
 
 _TRACKING_BACKORDERED = "backordered"
-_TRACKING_FILTER_VALUES = tracking_state_domain.DELIVERY_STATES + (_TRACKING_BACKORDERED,)
+# The list's filter pills follow the order's ONE status the screens show (fe orderStatusLabels.orderStatusLabel): the
+# fulfilment until the order ships, then the delivery state. "shipped" = shipped with no delivery word (awaiting a box
+# or delivery not tracked). The older delivery-state values stay accepted.
+_STATUS_PILLS = (
+    "confirmed",
+    _TRACKING_BACKORDERED,
+    "partially_shipped",
+    tracking_state_domain.STATE_IN_TRANSIT,
+    tracking_state_domain.STATE_OUT_FOR_DELIVERY,
+    tracking_state_domain.STATE_DELIVERED,
+    tracking_state_domain.STATE_EXCEPTION,
+    "shipped",
+)
+_TRACKING_FILTER_VALUES = tuple(dict.fromkeys(_STATUS_PILLS + tracking_state_domain.DELIVERY_STATES))
+_SHIPPED_DELIVERY_WORDS = (
+    tracking_state_domain.STATE_IN_TRANSIT,
+    tracking_state_domain.STATE_OUT_FOR_DELIVERY,
+    tracking_state_domain.STATE_DELIVERED,
+    tracking_state_domain.STATE_EXCEPTION,
+)
 _TRACKING_SUMMARY_KEYS = (
     "packages",
     "packages_in_transit",
@@ -2095,13 +2114,45 @@ def _tracking_row_fields(
     }
 
 
+def _fulfilment_q(model, fulfilment: str) -> Q:
+    """Orders with this fulfilment: a placed order's PO status, an external order's ``fulfillment_state``."""
+    if model is src_models.PurchaseOrder:
+        statuses = {
+            tracking_state_domain.FULFILMENT_CONFIRMED: src_enums.PurchaseOrderStatus.CONFIRMED,
+            tracking_state_domain.FULFILMENT_PARTIALLY_SHIPPED: src_enums.PurchaseOrderStatus.PARTIALLY_FULFILLED,
+            tracking_state_domain.FULFILMENT_SHIPPED: src_enums.PurchaseOrderStatus.FULFILLED,
+        }
+        return Q(status=statuses[fulfilment].value)
+    return Q(fulfillment_state=fulfilment)
+
+
+def _status_pill_q(model, pill: str) -> Q:
+    """The orders whose one status is this pill's (mutually exclusive, like the Status column)."""
+    confirmed = _fulfilment_q(model, tracking_state_domain.FULFILMENT_CONFIRMED)
+    partial = _fulfilment_q(model, tracking_state_domain.FULFILMENT_PARTIALLY_SHIPPED)
+    shipped = _fulfilment_q(model, tracking_state_domain.FULFILMENT_SHIPPED)
+    exception = Q(tracking_state=tracking_state_domain.STATE_EXCEPTION)
+    if pill == "confirmed":
+        return confirmed & Q(has_backorder=False)
+    if pill == _TRACKING_BACKORDERED:
+        return confirmed & Q(has_backorder=True)
+    if pill == "partially_shipped":
+        return partial & ~exception
+    if pill == tracking_state_domain.STATE_EXCEPTION:
+        return (shipped | partial) & exception
+    if pill == "shipped":
+        return shipped & ~Q(tracking_state__in=_SHIPPED_DELIVERY_WORDS)
+    return shipped & Q(tracking_state=pill)
+
+
 def _filter_by_tracking_state(qs, tracking_state: typing.Optional[str]):
-    """`tracking_state` list filter (tracked plans): a delivery state, or `backordered` (= `has_backorder`)."""
+    """`tracking_state` list filter (tracked plans): a status pill (``_STATUS_PILLS``), or one of the older
+    delivery-state values (awaiting_shipment, delivery_not_tracked)."""
     value = (tracking_state or "").strip().lower()
     if not value:
         return qs
-    if value == _TRACKING_BACKORDERED:
-        return qs.filter(has_backorder=True)
+    if value in _STATUS_PILLS:
+        return qs.filter(_status_pill_q(qs.model, value))
     if value in tracking_state_domain.DELIVERY_STATES:
         return qs.filter(tracking_state=value)
     raise PurchaseOrderServiceError(
@@ -2127,9 +2178,11 @@ def get_tracking_state_counts(
     else:
         raise PurchaseOrderServiceError("Unknown source '{}'. Valid values: placed, external.".format(source))
     counts = {"all": Count("id")}
-    for state in tracking_state_domain.DELIVERY_STATES:
+    for pill in _STATUS_PILLS:
+        counts[pill] = Count("id", filter=_status_pill_q(qs.model, pill))
+    # Older pill keys, for a page loaded before this release.
+    for state in (tracking_state_domain.STATE_AWAITING_SHIPMENT, tracking_state_domain.STATE_DELIVERY_NOT_TRACKED):
         counts[state] = Count("id", filter=Q(tracking_state=state))
-    counts[_TRACKING_BACKORDERED] = Count("id", filter=Q(has_backorder=True))
     return qs.order_by().aggregate(**counts)
 
 
