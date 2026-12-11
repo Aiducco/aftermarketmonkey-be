@@ -513,10 +513,13 @@ def upsert_packages(
             defaults={"company_id": owner.company_id, "items": info.items or [], **values},
             **owner_kw,
         )
+        # A distributor that now says "in transit" takes back an earlier delivered date it reported (Meyer: its
+        # "Delivered" was the ship date).
+        clear = {"distributor_delivered_at"} if info.delivery_status == "in_transit" else set()
         if not created:
             changed = []
             for field, value in values.items():
-                if value is not None and getattr(package, field) != value:
+                if (value is not None or field in clear) and getattr(package, field) != value:
                     setattr(package, field, value)
                     changed.append(field)
             if info.items and package.items != info.items:

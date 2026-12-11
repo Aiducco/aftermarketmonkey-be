@@ -143,16 +143,15 @@ def _summarize_meyer_tracking(
     rows: typing.List[typing.Dict],
 ) -> typing.Tuple[typing.Optional[datetime.date], typing.Optional[str]]:
     """Collapses GET /SalesTracking's per-tracking-number rows (one order can have several) into
-    one (estimated_delivery_date, delivery_status) pair for DistributorOrderStatus. Meyer only
-    ever populates DeliveryDate for a delivered Meyer Truck shipment (per its docs) — treated as
-    the strongest signal available; otherwise fall back to the earliest parsed DeliveryETA across
-    rows (reusing _parse_meyer_delivery, the same ETA-string parsing quote-time already uses) as
-    an in-transit estimate. Meyer never gives an actual ship date, only these two. DeliveryDate
-    counts only when it is a date: Meyer sends "Unavailable" for a box not delivered yet."""
+    one (estimated_delivery_date, delivery_status) pair for DistributorOrderStatus. Meyer's
+    "Delivered" + DeliveryDate is its ship date, not a delivery (see ``_meyer_ship_date``), so a
+    row with one is "in_transit"; otherwise the earliest parsed DeliveryETA across rows (reusing
+    _parse_meyer_delivery, the same ETA-string parsing quote-time already uses) is an in-transit
+    estimate."""
     if not rows:
         return None, None
-    if any(_meyer_literal_date(r.get("DeliveryDate")) for r in rows):
-        return None, "delivered"
+    if any(_meyer_ship_date(r) for r in rows):
+        return None, "in_transit"
     etas = [d for d, _ in (_parse_meyer_delivery(r.get("DeliveryETA")) for r in rows) if d]
     return (min(etas) if etas else None), ("in_transit" if etas else None)
 
@@ -297,15 +296,13 @@ def _meyer_literal_date(value: typing.Optional[str]) -> typing.Optional[datetime
     return None
 
 
-def _meyer_row_delivered(row: typing.Dict[str, typing.Any]) -> bool:
-    """SalesTracking: DeliveryDate holds a date for a delivered Meyer Truck shipment, and DeliveryETA reads "Delivered"
-    once a carrier shipment is delivered (confirmed on a live SalesOrderDetail, order C002193454). DeliveryDate also
-    reads "Unavailable" on a box not delivered yet (live order C002210100, FedEx label only): only a real date counts.
-    """
-    return (
-        _meyer_literal_date(row.get("DeliveryDate")) is not None
-        or (row.get("DeliveryETA") or "").strip().lower() == "delivered"
-    )
+def _meyer_ship_date(row: typing.Dict[str, typing.Any]) -> typing.Optional[datetime.date]:
+    """The day Meyer shipped a box. Meyer's SalesTracking "Delivered" + DeliveryDate is NOT a delivery: on all 10
+    Trident carrier orders of Nov 1-Dec 11 2026 DeliveryDate equals the invoice date to the day, and FedEx only picked
+    C002210100 up that evening (delivered two days later). Truck orders never have SalesTracking rows, and
+    SalesOrderDetail says "Delivered" even on an open, uninvoiced, editable order (A006030051). So Meyer never reports a
+    delivery: the carrier does (FedEx/UPS/USPS/OnTrac), else the box is "delivery not tracked" after 14 days."""
+    return _meyer_literal_date(row.get("DeliveryDate"))
 
 
 def build_tracked_status(
@@ -313,8 +310,8 @@ def build_tracked_status(
 ) -> base.DistributorOrderStatus:
     """One Meyer order for the order tracking writer, from its SalesOrderDetail entry and its SalesTracking rows (the
     latter may be empty, e.g. when that call failed). Meyer gives no per-line shipment detail, so no lines: the writer
-    decides on the whole order (tracking -> partially shipped; delivered or fully invoiced -> shipped). Kept from
-    SalesTracking: ETA, DeliveryDate, delivered, ShipMethod."""
+    decides on the whole order (tracking -> partially shipped; fully invoiced -> shipped). Kept from SalesTracking:
+    ETA, DeliveryDate (the ship date, ``_meyer_ship_date``), ShipMethod. Meyer never reports a delivery."""
     order_number = order.get("OrderNumber", "")
     ship_method = (order.get("ShipMethod") or "").strip() or None
     invoiced = order.get("Invoiced") == "Yes"
@@ -324,7 +321,6 @@ def build_tracked_status(
         if number:
             rows_by_number[number] = row
     numbers = sorted({t for t in (order.get("Tracking") or []) if t} | set(rows_by_number))
-    order_delivered = _meyer_row_delivered(order)
 
     packages: typing.List[base.PackageInfo] = []
     events: typing.List[base.StatusEvent] = []
@@ -343,52 +339,38 @@ def build_tracked_status(
         )
     box_keys = list(numbers)
     truck = "TRUCK" in (ship_method or "").upper()
-    if not numbers and truck and (invoiced or order_delivered or any(_meyer_row_delivered(r) for r in tracking_rows)):
-        box_keys = [None]  # a Meyer truck run has no carrier number until Meyer reports one: one truck box
-    all_delivered = bool(box_keys)
+    if not numbers and truck and invoiced:
+        # A Meyer truck run has no carrier number: one truck box once Meyer invoiced the order (it invoices the day the
+        # order leaves). An open order is not shipped, whatever its DeliveryETA says.
+        box_keys = [None]
     etas: typing.List[datetime.date] = []
     for number in box_keys:
         row = rows_by_number.get(number or "", {})
-        delivered = _meyer_row_delivered(row) or order_delivered
-        all_delivered = all_delivered and delivered
-        delivered_on = _meyer_literal_date(row.get("DeliveryDate"))
+        shipped_on = _meyer_ship_date(row)
         eta = _meyer_literal_date(row.get("DeliveryETA"))
-        if eta and not delivered:
+        if eta:
             etas.append(eta)
         key = number or "truck:{}".format(order_number)
         packages.append(
             base.PackageInfo(
                 tracking_number=number,
                 carrier_raw=(row.get("ShipMethod") or "").strip() or ship_method,
-                delivered_at=datetime.datetime.combine(delivered_on, datetime.time(0, 0)) if delivered_on else None,
-                delivery_status="delivered" if delivered else "in_transit",
+                ship_date=shipped_on,
+                delivery_status="in_transit",
                 is_distributor_truck=number is None,
             )
         )
         events.append(
             base.StatusEvent(
                 kind=src_enums.OrderEventKind.PACKAGE_SHIPPED,
+                occurred_at=datetime.datetime.combine(shipped_on, datetime.time(0, 0)) if shipped_on else None,
+                time_basis="date",
                 detail="Distributor truck" if number is None else "Tracking {}".format(number),
                 dedup_token=key,
                 tracking_number=key,
             )
         )
-        if delivered:
-            events.append(
-                base.StatusEvent(
-                    kind=src_enums.OrderEventKind.PACKAGE_DELIVERED,
-                    occurred_at=datetime.datetime.combine(delivered_on, datetime.time(0, 0)) if delivered_on else None,
-                    time_basis="date",
-                    dedup_token=key,
-                    tracking_number=key,
-                )
-            )
-    if all_delivered:
-        delivery_status: typing.Optional[str] = "delivered"
-    elif box_keys or order_delivered:
-        delivery_status = "in_transit"
-    else:
-        delivery_status = None
+    delivery_status: typing.Optional[str] = "in_transit" if box_keys else None
     return base.DistributorOrderStatus(
         distributor_order_number=order_number,
         status_code="INVOICED" if invoiced else "OPEN",
