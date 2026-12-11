@@ -186,6 +186,26 @@ def _date(value: typing.Optional[str], sent_on: datetime.date) -> typing.Optiona
     return parsed if abs((parsed - sent_on).days) <= _DATE_WINDOW_DAYS else None
 
 
+def _parts(lines: typing.Any) -> typing.Optional[typing.FrozenSet[typing.Tuple[str, float]]]:
+    """The (part number, quantity) pairs of a read's lines; None when a line has no part number."""
+    pairs = set()
+    for line in lines or []:
+        part = re.sub(r"[^A-Z0-9]", "", str(line.get("part_number") or "").upper())
+        if not part:
+            return None
+        try:
+            quantity = float(line.get("quantity") or 1)
+        except (TypeError, ValueError):
+            quantity = 1.0
+        pairs.add((part, quantity))
+    return frozenset(pairs) or None
+
+
+def _number_shape(number: str) -> typing.Tuple[int, str]:
+    """Numbers of one kind from one supplier share their length and first two characters (13055734 / 2002926636)."""
+    return len(number), number[:2]
+
+
 def _naive(value: datetime.datetime) -> datetime.datetime:
     if timezone.is_aware(value):
         return value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
@@ -547,6 +567,7 @@ class _Applier:
         self.domain_provider: typing.Dict[str, typing.Optional[int]] = {}
         self.email_rows: typing.Dict[int, src_models.ExternalPurchaseOrder] = {}
         self.index: typing.Dict[typing.Tuple[str, str], int] = {}
+        self.facts: typing.Dict[int, typing.Dict[str, set]] = {}
         for row in External.objects.filter(company_id=company_id, source=External.SOURCE_EMAIL):
             self._index(row)
         accounts: typing.Dict[str, typing.Counter] = collections.defaultdict(collections.Counter)
@@ -661,6 +682,72 @@ class _Applier:
         row = External.objects.filter(id=owner_id, company_id=self.company_id).first()
         return _Owner("ext", ext=row) if row else None
 
+    def _match_tracking(self, event: dict) -> typing.Optional[_Owner]:
+        """A tracking number already on one order of this company: the email is about that order."""
+        numbers = [t for t in (re.sub(r"\s+", "", t or "")[:64] for t in event.get("tracking_numbers") or []) if t]
+        if not numbers:
+            return None
+        owners = set(
+            src_models.OrderPackage.objects.filter(company_id=self.company_id, tracking_number__in=numbers).values_list(
+                "purchase_order_id", "external_purchase_order_id", "distributor_order_id"
+            )
+        )
+        if len(owners) != 1:
+            return None
+        po_id, ext_id, pdo_id = owners.pop()
+        if po_id:
+            po = src_models.PurchaseOrder.objects.filter(id=po_id).first()
+            if po is None:
+                return None
+            pdo = src_models.PurchaseOrderDistributorOrder.objects.filter(id=pdo_id).first() if pdo_id else None
+            return _Owner("po", po=po, pdo=pdo or po.distributor_orders.order_by("id").first())
+        row = self.email_rows.get(ext_id) or External.objects.filter(id=ext_id, company_id=self.company_id).first()
+        return _Owner("ext", ext=row) if row else None
+
+    def _facts(self, row: src_models.ExternalPurchaseOrder) -> typing.Dict[str, set]:
+        """An email order's supplier order numbers and its (day, amount, parts) signatures, from its email events."""
+        if row.id not in self.facts:
+            facts: typing.Dict[str, set] = {"orders": set(), "signatures": set()}
+            for occurred, data in row.events.filter(source=_EMAIL).values_list("occurred_at", "data"):
+                self._add_facts(facts, occurred.date(), data or {})
+            self.facts[row.id] = facts
+        return self.facts[row.id]
+
+    @staticmethod
+    def _add_facts(facts: typing.Dict[str, set], day: datetime.date, data: dict) -> None:
+        if norm(data.get("order")):
+            facts["orders"].add(norm(data["order"]))
+        amount, parts = _amount(data.get("amount")), _parts(data.get("lines"))
+        if amount is not None and parts and data.get("read_kind") in _ORDER_KINDS_FOR_TOTALS:
+            facts["signatures"].add((day, amount, parts))
+
+    def _match_twin(
+        self, supplier_key: str, event: dict, nums: typing.Dict[str, typing.Optional[str]], sent_on: datetime.date
+    ) -> typing.Optional[_Owner]:
+        """Some suppliers send two emails per order, each with its own number (Rough Country: the order email with
+        13xxxxxx and the shop's PO, and the website checkout email with 2002xxxxxx and no PO). Before a second order
+        is created: an email order of the same supplier, placed within a day, with the same amount and parts, and no
+        number of this kind yet, is the same order."""
+        number = norm(nums["order"])
+        amount = _amount(event.get("amount"))
+        parts = _parts(event.get("lines"))
+        if not number or amount is None or not parts or event.get("kind") not in _ORDER_KINDS_FOR_TOTALS:
+            return None
+        day = _date(event.get("event_date"), sent_on) or sent_on
+        wanted = {(day + datetime.timedelta(days=d), amount, parts) for d in (-1, 0, 1)}
+        candidates = []
+        for row in self.email_rows.values():
+            if row.supplier_key != supplier_key:
+                continue
+            facts = self._facts(row)
+            if any(_number_shape(n) == _number_shape(number) for n in facts["orders"]):
+                continue  # it already has a number of this kind: another order
+            if facts["signatures"] & wanted:
+                candidates.append(row)
+        if not candidates:
+            return None
+        return _Owner("ext", ext=min(candidates, key=lambda r: r.id))
+
     # -- one message -------------------------------------------------------------------------------------------------
 
     def apply_message(self, message: Message) -> bool:
@@ -694,6 +781,10 @@ class _Applier:
                 owner = self._match_email(key, refs) or self._match_invoice(nums["invoice"])
             if owner is None and not refs:
                 owner = self._match_thread(message)
+            if owner is None:
+                owner = self._match_tracking(event)
+            if owner is None and refs:
+                owner = self._match_twin(key, event, nums, message.sent_at.date())
             if owner is None and refs and event.get("kind") in _CREATING_KINDS:
                 if message.direction == "out" and event.get("kind") != "placed":
                     continue
@@ -893,6 +984,8 @@ class _Applier:
             "carrier": _clean(event.get("carrier"), 64),
         }
         owner_kw = {"purchase_order": owner.po} if owner.kind == "po" else {"external_purchase_order": owner.ext}
+        if owner.is_email and owner.ext.id in self.facts:
+            self._add_facts(self.facts[owner.ext.id], occurred.date(), data)
         package_events = [
             (number, packages.get(number[:64]))
             for number in tracking
@@ -955,7 +1048,11 @@ def refresh_email_order(row: src_models.ExternalPurchaseOrder) -> None:
     if not events:
         return
     datas = [(e, e.data or {}) for e in events]
-    order_numbers = [d["order"] for _, d in datas if d.get("order")]
+    # The number an email with the shop's PO gives comes first: of a supplier's two numbers for one order (Rough
+    # Country's order no. and its website checkout no.), it is the one the shop knows.
+    order_numbers = [d["order"] for _, d in datas if d.get("order") and d.get("po")] + [
+        d["order"] for _, d in datas if d.get("order") and not d.get("po")
+    ]
     pos = [d["po"] for _, d in datas if d.get("po")]
     totals = [d["amount"] for _, d in datas if d.get("amount") and d.get("read_kind") in _ORDER_KINDS_FOR_TOTALS]
     lines = [d["lines"] for _, d in datas if d.get("lines") and d.get("read_kind") in _ORDER_KINDS_FOR_TOTALS] or [
@@ -998,7 +1095,9 @@ def refresh_email_order(row: src_models.ExternalPurchaseOrder) -> None:
     }
     # An order first known by its PO (or invoice) takes the supplier's order number once an email gives one.
     if order_numbers and row.distributor_order_number != order_numbers[0]:
-        if norm(row.distributor_order_number) not in {norm(n) for n in order_numbers}:
+        # Taken unless the row's number is already one of its order numbers from an email with the PO.
+        with_po = {norm(n) for _, dd in datas if dd.get("po") for n in [dd.get("order")] if n}
+        if norm(row.distributor_order_number) not in with_po:
             taken = External.objects.filter(
                 company_id=row.company_id,
                 source=External.SOURCE_EMAIL,
