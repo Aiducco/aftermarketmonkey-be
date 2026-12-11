@@ -1007,14 +1007,36 @@ _CARRIER_LIVE_STATUSES = ("label_created", "in_transit", "out_for_delivery", "ex
 _CARRIER_ENDED_REASONS = ("expired", "not_found", "invalid")
 
 
-def _package_delivered(pkg: src_models.OrderPackage) -> bool:
-    """A delivered signal from the distributor or from the carrier (OQ-10: a carrier "delivered" counts)."""
+def carrier_watches(pkg: src_models.OrderPackage) -> bool:
+    """The carrier tracks this box for us: carrier tracking is on, its carrier is one we poll, its number is valid and
+    polling did not end without an answer (not found, expired, invalid) or for the plan. Only the carrier then says
+    it is delivered: distributors report "delivered" too early (Meyer's DeliveryETA reads "Delivered" once FedEx has
+    the label, order C002210100, before the pickup)."""
+    # Imported here: the registry reads settings at call time; carrier_tracking imports this module.
+    from src.integrations.carrier_tracking import registry as carrier_registry
+    from src.integrations.services import carrier_tracking
+
     return (
-        pkg.distributor_delivered_at is not None
-        or pkg.distributor_status == "delivered"
-        or pkg.carrier_delivered_at is not None
-        or pkg.carrier_status == "delivered"
+        bool(settings.CARRIER_TRACKING_ENABLED)
+        and pkg.carrier_code in carrier_registry.tracked_carrier_codes()
+        and carrier_tracking.valid_number(pkg.tracking_number)
+        and not (
+            pkg.carrier_stopped_at is not None
+            and pkg.carrier_stopped_reason in _CARRIER_ENDED_REASONS + ("not_in_plan",)
+        )
     )
+
+
+def distributor_delivered(pkg: src_models.OrderPackage) -> bool:
+    """The distributor reports the box delivered."""
+    return pkg.distributor_delivered_at is not None or pkg.distributor_status == "delivered"
+
+
+def _package_delivered(pkg: src_models.OrderPackage) -> bool:
+    """A delivered signal from the carrier, or from the distributor for a box no carrier tracks for us (OQ-10)."""
+    if pkg.carrier_delivered_at is not None or pkg.carrier_status == "delivered":
+        return True
+    return distributor_delivered(pkg) and not carrier_watches(pkg)
 
 
 def _package_facts(
@@ -1055,7 +1077,8 @@ def _package_facts(
         live_carrier=live,
     )
     eta = pkg.carrier_eta if pkg.carrier_eta and not delivered and live else distributor_eta
-    return ts.PackageFacts(state=state, eta=eta, delivered_at=pkg.carrier_delivered_at or pkg.distributor_delivered_at)
+    delivered_at = pkg.carrier_delivered_at or (pkg.distributor_delivered_at if delivered else None)
+    return ts.PackageFacts(state=state, eta=eta, delivered_at=delivered_at)
 
 
 # ---------------------------------------------------------------------------
