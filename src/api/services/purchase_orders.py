@@ -2324,7 +2324,17 @@ def _tracking_detail(
         "refresh_available_at": refresh_available_at,
     }
     package_ids = {pkg.id for pkg in pkgs}
-    timeline = [_serialize_timeline_event(event, package_ids) for event in events]
+    # A box the carrier tracks shows the carrier's delivered, never the distributor's (often reported at pickup).
+    carrier_boxes = {pkg.id for pkg in pkgs if order_tracking_services.carrier_watches(pkg)}
+    timeline = [
+        _serialize_timeline_event(event, package_ids)
+        for event in events
+        if not (
+            event.kind == src_enums.OrderEventKind.PACKAGE_DELIVERED.value
+            and event.source == src_enums.OrderEventSource.DISTRIBUTOR.value
+            and event.package_id in carrier_boxes
+        )
+    ]
     return tracking, packages, timeline, pkgs
 
 
