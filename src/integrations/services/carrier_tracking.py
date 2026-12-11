@@ -141,16 +141,15 @@ def _configured_carrier_codes() -> typing.List[str]:
 
 
 def _candidates(now: datetime.datetime) -> typing.List[src_models.OrderPackage]:
-    """Due UPS/FedEx boxes of tracked companies inside the 30-day window, never-checked first (distributor-delivered
-    boxes are stopped by ``stop_delivered_boxes``; boxes of other companies by ``stop_not_in_plan``)."""
+    """Due boxes of tracked companies inside the 30-day window, never-checked first (boxes of other companies are
+    stopped by ``stop_not_in_plan``). A box the distributor calls delivered is still asked about: only the carrier's
+    delivered stops it (``order_tracking.carrier_watches``)."""
     candidates = (
         src_models.OrderPackage.objects.filter(
             carrier_code__in=_configured_carrier_codes(),
             carrier_stopped_at__isnull=True,
             tracking_number__isnull=False,
-            distributor_delivered_at__isnull=True,
         )
-        .exclude(distributor_status="delivered")
         .filter(Q(carrier_next_check_at__isnull=True) | Q(carrier_next_check_at__lte=now))
         .order_by(F("carrier_next_check_at").asc(nulls_first=True), "id")
     )
@@ -198,18 +197,6 @@ def _stop(pkg: src_models.OrderPackage, now: datetime.datetime, reason: str, cha
     pkg.save(update_fields=fields)
 
 
-def stop_delivered_boxes(now: datetime.datetime) -> int:
-    """Stop (reason ``delivered``) UPS/FedEx boxes the distributor already reports delivered: nothing to poll."""
-    boxes = src_models.OrderPackage.objects.filter(
-        carrier_code__in=registry.tracked_carrier_codes(), carrier_stopped_at__isnull=True
-    ).filter(Q(distributor_delivered_at__isnull=False) | Q(distributor_status="delivered"))
-    count = 0
-    for pkg in boxes:
-        _stop(pkg, now, "delivered")
-        count += 1
-    return count
-
-
 def stop_not_in_plan(now: datetime.datetime) -> int:
     """Stop (reason ``not_in_plan``) every polled-carrier box of a company without order tracking (Scout, Tracker), so
     the next runs do not load them again. The rollup ignores this stop (order_tracking._CARRIER_ENDED_REASONS)."""
@@ -244,18 +231,16 @@ def reactivate_upgraded(now: datetime.datetime) -> int:
 
 
 def reactivate_undelivered(now: datetime.datetime) -> int:
-    """Boxes stopped ``delivered`` on the distributor's word that the distributor no longer reports delivered (a wrong
-    report it later corrected, e.g. Meyer's DeliveryDate "Unavailable") and the carrier never saw delivered: the stop
-    is cleared, so they are polled again (``expire_old_boxes`` still stops them past the 30-day window)."""
+    """Boxes stopped ``delivered`` that the carrier never saw delivered (stopped on the distributor's word, which no
+    longer stops a box): the stop is cleared, so they are polled again (``expire_old_boxes`` still stops them past the
+    30-day window, and the distributor's delivered then counts again)."""
     return (
         src_models.OrderPackage.objects.filter(
             carrier_code__in=registry.tracked_carrier_codes(),
             carrier_stopped_reason="delivered",
             carrier_stopped_at__isnull=False,
-            distributor_delivered_at__isnull=True,
             carrier_delivered_at__isnull=True,
         )
-        .exclude(distributor_status="delivered")
         .exclude(carrier_status="delivered")
         .update(carrier_stopped_at=None, carrier_stopped_reason=None, carrier_next_check_at=None, updated_at=now)
     )
@@ -550,7 +535,7 @@ def run(now: typing.Optional[datetime.datetime] = None, limit: typing.Optional[i
     started = time.monotonic()
     summary = RunSummary()
     owners_to_roll: typing.Set[typing.Tuple[str, int]] = set()
-    for step in (stop_delivered_boxes, stop_not_in_plan, reactivate_upgraded, reactivate_undelivered):
+    for step in (stop_not_in_plan, reactivate_upgraded, reactivate_undelivered):
         try:
             step(now)
         except Exception:
@@ -819,9 +804,9 @@ def catch_up(company_id: int, days: int, now: typing.Optional[datetime.datetime]
                     try:
                         with transaction.atomic():
                             changed, created = apply_result(pkg, provider.key, result, now)
-                            if pkg.carrier_stopped_at is None:
-                                # Distributor-delivered but recent and still moving per the carrier: keep it stopped
-                                # as it was; the distributor's delivered stands.
+                            if pkg.carrier_stopped_at is None and reason != "delivered":
+                                # Recent and still moving per the carrier: keep it stopped as it was. A box stopped
+                                # on the distributor's delivered stays open, so the regular run polls it.
                                 _stop(pkg, now, reason)
                     except Exception:
                         summary.failed += 1
