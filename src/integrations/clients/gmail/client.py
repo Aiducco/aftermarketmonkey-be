@@ -22,6 +22,9 @@ _TIMEOUT_SECONDS = 30
 # refused Trident's mailbox under 6 parallel calls. Such answers are retried with backoff (1, 2, 4 ... 60 s).
 _RETRY_STATUSES = frozenset({403, 429, 500, 502, 503, 504})
 _MAX_ATTEMPTS = 7
+# A steady pace per mailbox (seconds between calls) instead of full speed then backing off: ~5 calls a second stays
+# well inside Gmail's per-user quota (250 units/s; a message get is 5).
+_DEFAULT_MIN_INTERVAL_SECONDS = 0.2
 
 
 class GmailError(Exception):
@@ -95,6 +98,8 @@ class GmailClient:
         self._access_token: str | None = None
         # One Gmail call at a time per mailbox, even when callers use threads (the AI reads stay parallel).
         self._lock = threading.Lock()
+        self._last_call = 0.0
+        self._min_interval = float(getattr(settings, "GMAIL_MIN_INTERVAL_SECONDS", _DEFAULT_MIN_INTERVAL_SECONDS))
 
     def _token(self) -> str:
         if self._access_token is None:
@@ -113,6 +118,10 @@ class GmailClient:
         url = "{}/users/me/{}".format(settings.GMAIL_API_BASE_URL.rstrip("/"), path)
         with self._lock:
             for attempt in range(_MAX_ATTEMPTS):
+                wait = self._last_call + self._min_interval - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+                self._last_call = time.monotonic()
                 try:
                     response = requests.get(
                         url,

@@ -47,6 +47,9 @@ BACKFILL_DAYS = 90
 FALLBACK_DAYS = 30
 MAX_MESSAGES_PER_RUN = 5000
 MAX_READS_PER_RUN = 1500
+# Headers looked at per run, newest first. A first read of a busy mailbox takes several runs; each run saves what it
+# read, so the next one goes on where it stopped (and a crash loses at most the reads in flight).
+MAX_NEW_PER_RUN = 400
 MAX_READ_ATTEMPTS = 3
 # An order from a connected distributor whose API can report it is not created from email until this long after the
 # email: the API sync usually finds it first, and the email then only fills it in.
@@ -338,9 +341,11 @@ def _read_one(client: gmail.GmailClient, mailbox_address: str, candidate: _Candi
         return {"error": str(e)}
 
 
-def read_new(connection: Connection, max_reads: int = MAX_READS_PER_RUN) -> ReadSummary:
-    """Downloads and reads what arrived since the last run (first run: the last BACKFILL_DAYS) and stores the reads.
-    Writes no order. Raises nothing for a revoked mailbox: it is marked needs_reconnect."""
+def read_new(connection: Connection, max_reads: int = MAX_READS_PER_RUN, max_new: int = MAX_NEW_PER_RUN) -> ReadSummary:
+    """Reads one batch of mail not read yet, newest first: on the first read the last BACKFILL_DAYS, after that what
+    arrived since the last history id. Each email is stored as soon as it is read. ``summary.deferred`` counts what is
+    left for the next run; the history id only moves once nothing is left. Writes no order. Raises nothing for a
+    revoked mailbox: it is marked needs_reconnect."""
     summary = ReadSummary()
     if connection.status != Connection.STATUS_CONNECTED or not order_email_ai.is_configured():
         return summary
@@ -349,6 +354,7 @@ def read_new(connection: Connection, max_reads: int = MAX_READS_PER_RUN) -> Read
         _mark_reconnect(connection, "No stored access")
         return summary
     client = gmail.GmailClient(token)
+    remaining = 0
     try:
         latest_history = client.profile().get("historyId")
         if connection.history_id is None:
@@ -361,11 +367,13 @@ def read_new(connection: Connection, max_reads: int = MAX_READS_PER_RUN) -> Read
                     raise
                 ids = client.list_message_ids(_query(FALLBACK_DAYS), limit=MAX_MESSAGES_PER_RUN)
         summary.listed = len(ids)
-        done = set(
-            Message.objects.filter(connection=connection, message_id__in=ids)
-            .exclude(outcome=Message.OUTCOME_FAILED, attempts__lt=MAX_READ_ATTEMPTS)
-            .values_list("message_id", flat=True)
-        )
+        done = set()
+        for start in range(0, len(ids), 1000):
+            done.update(
+                Message.objects.filter(connection=connection, message_id__in=ids[start : start + 1000])
+                .exclude(outcome=Message.OUTCOME_FAILED, attempts__lt=MAX_READ_ATTEMPTS)
+                .values_list("message_id", flat=True)
+            )
         retry = list(
             Message.objects.filter(
                 connection=connection, outcome=Message.OUTCOME_FAILED, attempts__lt=MAX_READ_ATTEMPTS
@@ -373,8 +381,9 @@ def read_new(connection: Connection, max_reads: int = MAX_READS_PER_RUN) -> Read
         )
         new_ids = list(dict.fromkeys([i for i in ids if i not in done] + retry))
         summary.new = len(new_ids)
-        with concurrent.futures.ThreadPoolExecutor(_WORKERS) as pool:
-            metas = list(pool.map(client.message_headers, new_ids))
+        batch, remaining = new_ids[:max_new], max(0, len(new_ids) - max_new)
+        # One Gmail call at a time per mailbox (the client paces and serializes them anyway).
+        metas = [client.message_headers(message_id) for message_id in batch]
         learned = _learned_domains(connection)
         candidates = [_candidate(meta, connection.email, learned) for meta in metas if meta.get("id")]
 
@@ -399,57 +408,61 @@ def read_new(connection: Connection, max_reads: int = MAX_READS_PER_RUN) -> Read
         excluded = set(connection.excluded_suppliers or [])
         skipped += [c for c in to_read if c.supplier_key in excluded]
         to_read = [c for c in to_read if c.supplier_key not in excluded]
-        to_read.sort(key=lambda c: c.sent_at)
+        to_read.sort(key=lambda c: c.sent_at, reverse=True)  # newest first: the shop sees this week first
         deferred = to_read[max_reads:]
         to_read = to_read[:max_reads]
-        summary.deferred = len(deferred)
+        summary.deferred = len(deferred) + remaining
 
         for candidate in skipped:
             _store(connection, candidate, Message.OUTCOME_SKIPPED)
         summary.skipped = len(skipped)
         with concurrent.futures.ThreadPoolExecutor(_WORKERS) as pool:
-            results = list(pool.map(lambda c: _read_one(client, connection.email, c), to_read))
+            futures = {pool.submit(_read_one, client, connection.email, c): c for c in to_read}
+            for future in concurrent.futures.as_completed(futures):
+                _store_result(connection, futures[future], future.result(), summary)
     except gmail.GmailError as e:
         if e.revoked:
             _mark_reconnect(connection, "Google access was removed")
             return summary
         raise
 
-    for candidate, result in zip(to_read, results):
-        if "error" in result:
-            _store(connection, candidate, Message.OUTCOME_FAILED, failed=True)
-            summary.failed += 1
-            continue
-        read, usage = result["read"], result["usage"]
-        summary.read += 1
-        summary.input_tokens += usage["input_tokens"]
-        summary.output_tokens += usage["output_tokens"]
-        is_order = bool(read.get("is_supplier_purchase") and read.get("events"))
-        if candidate.supplier_key is None or candidate.supplier_key.startswith("n:"):
-            candidate.supplier_key = _name_key(read.get("supplier_name")) or candidate.supplier_key
-        candidate.supplier_name = candidate.supplier_name or _clean(read.get("supplier_name"))
-        _store(
-            connection,
-            candidate,
-            Message.OUTCOME_ORDER if is_order else Message.OUTCOME_NOT_ORDER,
-            read=read if is_order else None,
-            usage=usage,
-        )
-        if is_order:
-            summary.orders += 1
-        else:
-            summary.not_orders += 1
-
-    # With reads left for the next run, keep the history id: the next run lists the same mail again and skips what
+    # With mail left for the next run, keep the history id: the next run lists the same mail again and skips what
     # is stored.
     update = {"last_sync_at": timezone.now()}
-    if not deferred:
+    if not summary.deferred:
         update["history_id"] = latest_history or connection.history_id
     update["messages_read"] = Message.objects.filter(connection=connection, outcome=Message.OUTCOME_ORDER).count()
     Connection.objects.filter(id=connection.id).update(**update)
     for name, value in update.items():
         setattr(connection, name, value)
     return summary
+
+
+def _store_result(connection: Connection, candidate: _Candidate, result: typing.Dict, summary: ReadSummary) -> None:
+    """Stores one finished read (in the calling thread) and counts it."""
+    if "error" in result:
+        _store(connection, candidate, Message.OUTCOME_FAILED, failed=True)
+        summary.failed += 1
+        return
+    read, usage = result["read"], result["usage"]
+    summary.read += 1
+    summary.input_tokens += usage["input_tokens"]
+    summary.output_tokens += usage["output_tokens"]
+    is_order = bool(read.get("is_supplier_purchase") and read.get("events"))
+    if candidate.supplier_key is None or candidate.supplier_key.startswith("n:"):
+        candidate.supplier_key = _name_key(read.get("supplier_name")) or candidate.supplier_key
+    candidate.supplier_name = candidate.supplier_name or _clean(read.get("supplier_name"))
+    _store(
+        connection,
+        candidate,
+        Message.OUTCOME_ORDER if is_order else Message.OUTCOME_NOT_ORDER,
+        read=read if is_order else None,
+        usage=usage,
+    )
+    if is_order:
+        summary.orders += 1
+    else:
+        summary.not_orders += 1
 
 
 def _store(
