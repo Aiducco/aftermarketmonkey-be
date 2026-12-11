@@ -1074,7 +1074,9 @@ def _package_facts(
         signal=signal,
         delivered=delivered,
         carrier_tracked=carrier_known,
-        ship_date=pkg.ship_date,
+        # No ship date reported (a Meyer truck): the day we first stored the box, so it still ages into
+        # "delivery not tracked".
+        ship_date=pkg.ship_date or (pkg.created_at.date() if pkg.created_at else None),
         polling_stopped=resolved and (not polled_code or carrier_stopped),
         today=today,
         live_carrier=live,
@@ -1211,12 +1213,12 @@ def external_fulfillment_state(
 ) -> typing.Optional[str]:
     """confirmed | partially_shipped | shipped | cancelled | None (unknown evidence), per the external mapping table
     (plan, Status vocabulary). Per-line distributors (Turn 14, Keystone, Premier) decide on line quantities; Meyer
-    (no line detail) on tracking, invoices and Delivered."""
+    (no line detail) on its invoice: Meyer invoices an order the day it ships (its "Delivered" means the same)."""
     raw_status = (row.distributor_status or "").strip().lower()
     if raw_status in ("cancelled", "canceled"):
         return ts.FULFILMENT_CANCELLED
     if kind == _K.MEYER.value:
-        if status.delivery_status == "delivered" or raw_status == "delivered" or status.fully_invoiced:
+        if raw_status in ("delivered", "invoiced") or status.fully_invoiced or status.closed:
             return ts.FULFILMENT_SHIPPED
         if status.tracking_numbers or status.closed:
             return ts.FULFILMENT_PARTIALLY_SHIPPED
