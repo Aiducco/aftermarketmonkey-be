@@ -195,7 +195,10 @@ def enqueue_all_active_company_provider_pricing_jobs() -> int:
             logger.info(
                 "{} Skipping company_provider_id={} (kind={}): recurring pricing sync not due "
                 "yet (min interval {}).".format(
-                    _LOG_PREFIX, cp_id, kind, _RECURRING_PRICING_MIN_INTERVAL.get(kind),
+                    _LOG_PREFIX,
+                    cp_id,
+                    kind,
+                    _RECURRING_PRICING_MIN_INTERVAL.get(kind),
                 )
             )
             continue
@@ -207,9 +210,7 @@ def enqueue_all_active_company_provider_pricing_jobs() -> int:
             "yet due for a recurring pricing sync.".format(_LOG_PREFIX, skipped_not_due)
         )
     logger.info(
-        "{} enqueue_all_active_company_provider_pricing_jobs: enqueued {} job(s).".format(
-            _LOG_PREFIX, enqueued
-        )
+        "{} enqueue_all_active_company_provider_pricing_jobs: enqueued {} job(s).".format(_LOG_PREFIX, enqueued)
     )
     return enqueued
 
@@ -569,9 +570,7 @@ def cleanup_stale_running_jobs(max_age_minutes: typing.Optional[int] = None) -> 
     if not stale_jobs:
         return 0
 
-    src_models.IntegrationPricingSyncJob.objects.filter(
-        id__in=[j.id for j in stale_jobs]
-    ).update(
+    src_models.IntegrationPricingSyncJob.objects.filter(id__in=[j.id for j in stale_jobs]).update(
         status=src_enums.IntegrationPricingSyncJobStatus.FAILED.value,
         status_name=src_enums.IntegrationPricingSyncJobStatus.FAILED.name,
         error_message=(
@@ -616,20 +615,15 @@ def claim_next_open_job() -> typing.Optional[src_models.IntegrationPricingSyncJo
     rate-limited distributor, doubling the request rate for that one credential right when it's
     most likely to trip a burst-shaped 429.
     """
-    running_company_provider_ids = (
-        src_models.IntegrationPricingSyncJob.objects
-        .filter(status=src_enums.IntegrationPricingSyncJobStatus.RUNNING.value)
-        .values_list("company_provider_id", flat=True)
-    )
+    running_company_provider_ids = src_models.IntegrationPricingSyncJob.objects.filter(
+        status=src_enums.IntegrationPricingSyncJobStatus.RUNNING.value
+    ).values_list("company_provider_id", flat=True)
     with transaction.atomic():
         job = (
             src_models.IntegrationPricingSyncJob.objects.select_for_update(skip_locked=True)
             .filter(status=src_enums.IntegrationPricingSyncJobStatus.OPEN.value)
             .exclude(company_provider_id__in=running_company_provider_ids)
-            .filter(
-                django_db_models.Q(not_before__isnull=True)
-                | django_db_models.Q(not_before__lte=timezone.now())
-            )
+            .filter(django_db_models.Q(not_before__isnull=True) | django_db_models.Q(not_before__lte=timezone.now()))
             .order_by("id")
             .first()
         )
@@ -641,9 +635,7 @@ def claim_next_open_job() -> typing.Optional[src_models.IntegrationPricingSyncJo
         job.started_at = now
         job.message = None
         job.error_message = None
-        job.save(
-            update_fields=["status", "status_name", "started_at", "message", "error_message", "updated_at"]
-        )
+        job.save(update_fields=["status", "status_name", "started_at", "message", "error_message", "updated_at"])
         return job
 
 
@@ -681,9 +673,7 @@ def run_integration_pricing_sync_job(job: src_models.IntegrationPricingSyncJob) 
         job.status_name = src_enums.IntegrationPricingSyncJobStatus.COMPLETED.name
         job.message = "Skipped: provider kind has no pricing sync handler."
         job.completed_at = timezone.now()
-        job.save(
-            update_fields=["status", "status_name", "message", "completed_at", "updated_at"]
-        )
+        job.save(update_fields=["status", "status_name", "message", "completed_at", "updated_at"])
         return
 
     # Metered so the job row records what the sync actually cost in requests and wall-clock,
@@ -695,17 +685,13 @@ def run_integration_pricing_sync_job(job: src_models.IntegrationPricingSyncJob) 
         if not job.skip_raw_fetch:
             logger.info(
                 "{} Job id={} company_provider={} provider={}: fetching raw pricing data "
-                "(use_delta_fetch={}).".format(
-                    _LOG_PREFIX, job.id, cp.id, cp.provider.kind, job.use_delta_fetch
-                )
+                "(use_delta_fetch={}).".format(_LOG_PREFIX, job.id, cp.id, cp.provider.kind, job.use_delta_fetch)
             )
             _fetch_raw_pricing(cp, use_delta_fetch=job.use_delta_fetch)
 
         logger.info(
             "{} Job id={} company_provider={} provider={}: syncing master pricing layer "
-            "(skip_raw_fetch={}).".format(
-                _LOG_PREFIX, job.id, cp.id, cp.provider.kind, job.skip_raw_fetch
-            )
+            "(skip_raw_fetch={}).".format(_LOG_PREFIX, job.id, cp.id, cp.provider.kind, job.skip_raw_fetch)
         )
         _sync_master_pricing(cp)
 
@@ -716,9 +702,7 @@ def run_integration_pricing_sync_job(job: src_models.IntegrationPricingSyncJob) 
         # window -- never to retry into the ceiling. Back to OPEN, deferred until then.
         meter.__exit__(None, None, None)
         retry_at = timezone.now() + datetime.timedelta(seconds=e.retry_after_seconds)
-        logger.warning(
-            "{} Job id={} deferred until {}: {}".format(_LOG_PREFIX, job.id, retry_at, e)
-        )
+        logger.warning("{} Job id={} deferred until {}: {}".format(_LOG_PREFIX, job.id, retry_at, e))
         job.status = src_enums.IntegrationPricingSyncJobStatus.OPEN.value
         job.status_name = src_enums.IntegrationPricingSyncJobStatus.OPEN.name
         job.message = "Deferred: {} || {}".format(e, meter.summary("api_usage"))[:4000]
@@ -795,9 +779,7 @@ def run_integration_pricing_sync_job(job: src_models.IntegrationPricingSyncJob) 
     )
     job.completed_at = timezone.now()
     job.not_before = None
-    job.save(
-        update_fields=["status", "status_name", "message", "not_before", "completed_at", "updated_at"]
-    )
+    job.save(update_fields=["status", "status_name", "message", "not_before", "completed_at", "updated_at"])
 
     # `cp` was fetched once at the top of this function; a disconnect (credentials.feed cleared
     # to {}, initial_sync_completed reset to False) can land concurrently while this job was
@@ -808,9 +790,7 @@ def run_integration_pricing_sync_job(job: src_models.IntegrationPricingSyncJob) 
     if not credentials_helper.get_feed_credentials(cp):
         logger.info(
             "{} Job id={}: company_provider_id={} succeeded but feed credentials are now empty "
-            "(disconnected while this job was running) -- not flipping to CONNECTED.".format(
-                _LOG_PREFIX, job.id, cp.id
-            )
+            "(disconnected while this job was running) -- not flipping to CONNECTED.".format(_LOG_PREFIX, job.id, cp.id)
         )
         return
 
