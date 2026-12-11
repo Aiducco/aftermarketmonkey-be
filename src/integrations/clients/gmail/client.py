@@ -7,6 +7,8 @@ results, never a message.
 
 import base64
 import logging
+import threading
+import time
 import urllib.parse
 
 import requests
@@ -16,6 +18,10 @@ logger = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly", "openid", "email"]
 _TIMEOUT_SECONDS = 30
+# Gmail answers 403 (rateLimitExceeded / userRateLimitExceeded), 429 or 5xx when a mailbox is read too fast; it
+# refused Trident's mailbox under 6 parallel calls. Such answers are retried with backoff (1, 2, 4 ... 60 s).
+_RETRY_STATUSES = frozenset({403, 429, 500, 502, 503, 504})
+_MAX_ATTEMPTS = 7
 
 
 class GmailError(Exception):
@@ -87,6 +93,8 @@ class GmailClient:
     def __init__(self, refresh_token: str):
         self._refresh_token = refresh_token
         self._access_token: str | None = None
+        # One Gmail call at a time per mailbox, even when callers use threads (the AI reads stay parallel).
+        self._lock = threading.Lock()
 
     def _token(self) -> str:
         if self._access_token is None:
@@ -103,12 +111,21 @@ class GmailClient:
 
     def _get(self, path: str, params: dict | None = None) -> dict:
         url = "{}/users/me/{}".format(settings.GMAIL_API_BASE_URL.rstrip("/"), path)
-        try:
-            response = requests.get(
-                url, params=params, headers={"Authorization": "Bearer " + self._token()}, timeout=_TIMEOUT_SECONDS
-            )
-        except requests.RequestException as e:
-            raise GmailError("Gmail could not be reached") from e
+        with self._lock:
+            for attempt in range(_MAX_ATTEMPTS):
+                try:
+                    response = requests.get(
+                        url,
+                        params=params,
+                        headers={"Authorization": "Bearer " + self._token()},
+                        timeout=_TIMEOUT_SECONDS,
+                    )
+                except requests.RequestException as e:
+                    raise GmailError("Gmail could not be reached") from e
+                if response.status_code not in _RETRY_STATUSES or attempt == _MAX_ATTEMPTS - 1:
+                    break
+                logger.info("Gmail GET %s answered %s; retrying", path, response.status_code)
+                time.sleep(min(2**attempt, 60))
         if response.status_code == 401:
             raise GmailError("Gmail no longer accepts this connection", revoked=True, status=401)
         if response.status_code == 404:
